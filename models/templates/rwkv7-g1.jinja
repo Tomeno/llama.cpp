@@ -3,7 +3,8 @@
     plain content. Thinking is on by default ("Assistant: <think>"); enable_thinking=false gives the fake think
     "Assistant: <think></think>" (the answer right away). Earlier answers render without their thinking; an assistant
     message after the last user message keeps its reasoning_content, so that llama-server can continue it and an agent
-    loop keeps its reasoning between tool calls. A ✿ inside a message becomes ❀, so that it cannot end a turn.
+    loop keeps its reasoning between tool calls; with enable_thinking=false such a message keeps the empty
+    "<think></think>" it was generated after, so the loop's history matches what the model produced. A ✿ inside a message becomes ❀, so that it cannot end a turn.
 
     Tools (the G1 training format, see the BlinkDL/rwkv7-g1 model card): the tool list goes to the first System turn;
     the assistant calls them with one <tool_call> block per call (a JSON {"name", "arguments"} object), and the results
@@ -70,6 +71,8 @@
 {%- endif %}
 {%- if loop.index0 > ns.last_user and message.reasoning_content is defined and message.reasoning_content %}
 {{- 'Assistant: <think>\n' + message.reasoning_content | trim + '\n</think>\n' + body + '\n\n✿' }}
+{%- elif loop.index0 > ns.last_user and enable_thinking is defined and enable_thinking is false %}
+{{- 'Assistant: <think></think>\n' + body + '\n\n✿' }}
 {%- else %}
 {{- 'Assistant: ' + body + '\n\n✿' }}
 {%- endif %}
