@@ -88,9 +88,9 @@ def load_examples(eng: Engine, path: str, max_len: int) -> list[tuple[np.ndarray
             cut += 1
             keep = max(0, max_len + 1 - len(post))
             resp, mask = resp[:keep], mask[:keep]
-        if len(post) and len(resp) and mask.sum() > 0:
+        if len(post) and len(resp) and (mask != 0).any():
             out.append((post, resp, mask))
-    log(f"{path}: {len(out)} examples ({cut} cut at {max_len} tokens), {int(sum(m.sum() for _, _, m in out))} trained tokens, "
+    log(f"{path}: {len(out)} examples ({cut} cut at {max_len} tokens), {int(sum((m != 0).sum() for _, _, m in out))} trained tokens, "
         f"{sum(len(p) + len(r) for p, r, _ in out)} in all")
     return out
 
@@ -173,7 +173,7 @@ def main():
         if not val:
             return float("nan")
         lp = eng.score(th, [0] * len(val), [p for p, _, _ in val], [r for _, r, _ in val], states=st)
-        return float(-sum((x * m).sum() for x, (_, _, m) in zip(lp, val)) / sum(m.sum() for _, _, m in val))
+        return float(-sum((x * m).sum() for x, (_, _, m) in zip(lp, val)) / sum((m != 0).sum() for _, _, m in val))
 
     params = {i: eng.lora_get(i) for i in trained}
     m = {i: np.zeros_like(p) for i, p in params.items()}
@@ -216,7 +216,7 @@ def main():
                 order, cursor = rng.permutation(len(train)), 0
             batch.append(train[order[cursor]])
             cursor += 1
-        n_tok = int(sum(m.sum() for _, _, m in batch))
+        n_tok = int(sum((m != 0).sum() for _, _, m in batch))
         n_all = sum(len(p) + len(r) for p, r, _ in batch)
         eng.lora_grad_clear()
         lp, _ = eng.state_grad(st, [0] * len(batch), [p for p, _, _ in batch], [r for _, r, _ in batch],
