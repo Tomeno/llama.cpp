@@ -12,7 +12,9 @@ state); --max-len cuts longer ones. Long examples: --bptt-chunk N backpropagates
 The loss is the mean NLL per response token of a batch (--batch-examples); AdamW with warmup and cosine decay, global
 gradient-norm clipping. One log line per step (stderr). Saves OUT (best validation loss, or the last without --val),
 OUT.last and OUT.opt.npz (optimizer state, for --resume) at every eval and every --ckpt-every steps; the files are
-replaced atomically. SIGTERM / SIGINT (systemctl stop, Ctrl-C) finish the current step, save OUT.last + OUT.opt.npz and
+replaced atomically. --train-state LR also trains the initial state of --state (jointly with the adapter, Adam on
+per-matrix scaled offsets as in train_state.py --opt grad, the same warmup / cosine schedule): saved as OUT.state,
+OUT.last.state (soft prompt files with the state, for --soft-prompt). SIGTERM / SIGINT (systemctl stop, Ctrl-C) finish the current step, save OUT.last + OUT.opt.npz and
 exit 0: continue with --adapter OUT.last --resume (same data and options).
 
     lora_train.py -m MODEL.gguf --adapter INIT.gguf --train train.jsonl [--val val.jsonl] -o OUT.gguf --lr 1e-4 --steps 500
@@ -25,7 +27,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "gguf-py"))
 import gguf
-from softprompt import Engine, load_state, read_jsonl
+from softprompt import Engine, load_soft_prompt, load_state, read_jsonl, save_state, state_head_dim
 
 
 def log(s: str):
@@ -103,6 +105,9 @@ def main():
     ap.add_argument("--val")
     ap.add_argument("-o", "--out", required=True)
     ap.add_argument("--state", help="frozen initial state (a soft prompt file with a state, e.g. a chat state)")
+    ap.add_argument("--train-state", type=float, default=0.0,
+                    help="learning rate of the initial state of --state, trained with the adapter (0: frozen)")
+    ap.add_argument("--state-scale-floor", type=float, default=0.1, help="minimum state matrix scale, relative to the median")
     ap.add_argument("--steps", type=int, default=0, help="optimizer steps (default: --epochs over the training set)")
     ap.add_argument("--epochs", type=float, default=1.0)
     ap.add_argument("--batch-examples", type=int, default=8, help="examples per optimizer step")
@@ -153,6 +158,23 @@ def main():
         log(f"BPTT in chunks of {args.bptt_chunk} tokens ({'truncated' if args.truncate else 'exact'})")
     st = load_state(args.state)
     st = np.zeros((1, eng.n_state), np.float32) if st is None else st.reshape(1, -1)
+    if args.train_state:
+        head = state_head_dim(args.model)
+        if not args.state or eng.n_state % (head * head):
+            sys.exit("--train-state needs --state with a stack of square state matrices")
+        sp_theta, sp_tpl, _ = load_soft_prompt(args.state)
+        s0 = st.reshape(-1, head, head).copy()
+        sscale = np.sqrt(np.mean(np.square(s0, dtype=np.float64), axis=(1, 2))).astype(np.float32)
+        sscale = np.maximum(sscale, args.state_scale_floor * float(np.median(sscale)))
+        z = np.zeros_like(s0)
+        mz, vz = np.zeros_like(z), np.zeros_like(z)
+        log(f"training the state of {args.state} too: {len(s0)} matrices of {head}x{head}, lr {args.train_state:g}, "
+            f"scale median {np.median(sscale):.2e}")
+
+        def save_st(path: str, step: int, vl: float):
+            save_state(path + ".tmp", sp_theta, (s0 + sscale[:, None, None] * z).reshape(-1), sp_tpl,
+                       {"step": step, "val_loss": vl, "train": args.train, "init": args.state, "adapter": args.out})
+            os.replace(path + ".tmp", path)
     train = load_examples(eng, args.train, args.max_len)
     val = load_examples(eng, args.val, args.max_len) if args.val else []
     if args.n_val:
@@ -182,21 +204,26 @@ def main():
     order, cursor, step0 = rng.permutation(len(train)), 0, 0
     best_saved = None
     if args.resume:
-        z = np.load(args.out + ".opt.npz")
+        zf = np.load(args.out + ".opt.npz")
         for i in trained:
-            m[i], v[i] = z[f"m{i}"], z[f"v{i}"]
-        order, cursor, step0 = z["order"], int(z["cursor"]), int(z["step"])
-        best_saved = float(z["best"]) if "best" in z else None
+            m[i], v[i] = zf[f"m{i}"], zf[f"v{i}"]
+        order, cursor, step0 = zf["order"], int(zf["cursor"]), int(zf["step"])
+        best_saved = float(zf["best"]) if "best" in zf else None
+        if args.train_state:
+            z, mz, vz = zf["z"], zf["mz"], zf["vz"]
+            st = (s0 + sscale[:, None, None] * z).reshape(1, -1)
         rng = np.random.default_rng(args.seed + step0)
         log(f"resumed at step {step0}")
 
     def save(path: str, step: int, vl: float):
         save_adapter(path, eng, meta, {"step": step, "val_loss": vl, "train": args.train, "lr": args.lr, "base": args.model})
+        if args.train_state:
+            save_st(path + ".state", step, vl)
 
     def save_opt(step: int):
         tmp = args.out + ".opt.tmp.npz"
         np.savez(tmp, step=step, order=order, cursor=cursor, best=best, **{f"m{i}": m[i] for i in trained},
-                 **{f"v{i}": v[i] for i in trained})
+                 **{f"v{i}": v[i] for i in trained}, **({"z": z, "mz": mz, "vz": vz} if args.train_state else {}))
         os.replace(tmp, args.out + ".opt.npz")
 
     stop = []
@@ -219,7 +246,7 @@ def main():
         n_tok = int(sum((m != 0).sum() for _, _, m in batch))
         n_all = sum(len(p) + len(r) for p, r, _ in batch)
         eng.lora_grad_clear()
-        lp, _ = eng.state_grad(st, [0] * len(batch), [p for p, _, _ in batch], [r for _, r, _ in batch],
+        lp, gst = eng.state_grad(st, [0] * len(batch), [p for p, _, _ in batch], [r for _, r, _ in batch],
                                [m / n_tok for _, _, m in batch])
         loss = float(-sum((x * m).sum() for x, (_, _, m) in zip(lp, batch)) / n_tok)
         # the gradient of the mean log-prob; the loss is its negative
@@ -237,9 +264,17 @@ def main():
                 params[i] *= 1 - lr * args.wd
             params[i] -= lr * mh / (np.sqrt(vh) + 1e-8)
             eng.lora_set(i, params[i])
+        sinfo = ""
+        if args.train_state:
+            gz = -gst[0].reshape(z.shape) * sscale[:, None, None]
+            mz = b1 * mz + (1 - b1) * gz
+            vz = b2 * vz + (1 - b2) * gz * gz
+            z -= args.train_state * (lr / args.lr) * (mz / (1 - b1 ** step)) / (np.sqrt(vz / (1 - b2 ** step)) + 1e-8)
+            st = (s0 + sscale[:, None, None] * z).reshape(1, -1)
+            sinfo = f", state |g| {np.linalg.norm(gz):.3e} |z| {np.linalg.norm(z):.3e}"
         tok_tot += n_all
         dt = time.time() - t0
-        log(f"step {step:5d}: train {loss:.5f}, |g| {gn:.3e}, lr {lr:.2e}, {n_tok} trained of {n_all} tokens, {dt:.1f} s "
+        log(f"step {step:5d}: train {loss:.5f}, |g| {gn:.3e}, lr {lr:.2e}{sinfo}, {n_tok} trained of {n_all} tokens, {dt:.1f} s "
             f"({n_all / dt:.0f} tok/s)")
         if step % args.eval_every == 0 or step == steps:
             vl = val_loss()
