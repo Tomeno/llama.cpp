@@ -441,7 +441,8 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_ne
     const int64_t n_seq_tokens = q->ne[2];
 
     if (n_seq_tokens == 1) {
-        if (cparams.fused_gdn_ar) {
+        // state_grad: the fused op has no backward pass (a 1-token chunk of a BPTT pass lands here)
+        if (cparams.fused_gdn_ar && !cparams.state_grad) {
             return build_delta_net_fused(q, k, v, g, b, s, il);
         }
         return build_delta_net_autoregressive(q, k, v, g, b, s, il);
