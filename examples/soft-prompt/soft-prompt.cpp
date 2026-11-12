@@ -58,6 +58,10 @@ struct sp_ctx {
     std::vector<float>       init; // recurrent state before the prefix (empty: zero)
 
     std::vector<std::pair<int32_t, int64_t>> state_layers; // (layer, floats) of the recurrent states
+    // SP_FULL_STATE=1: the state of a layer is [token shift row (shift_n floats), recurrent state] (RWKV7: the exact
+    // full sequence state); default: the recurrent state only, the token shift is not part of it
+    bool                 full = false;
+    std::vector<int64_t> shift_n;
     int64_t n_state = 0;
 
     llama_adapter_lora * lora = nullptr; // sp_lora_load
@@ -177,7 +181,14 @@ static void decode_soft(sp_ctx * c, const std::vector<llama_seq_id> & seqs, cons
 
 // replaces the recurrent state of sequence s ([n_state] floats, layer after layer)
 static void set_state(sp_ctx * c, llama_seq_id s, const float * state) {
-    for (auto [il, n] : c->state_layers) {
+    for (size_t k = 0; k < c->state_layers.size(); ++k) {
+        auto [il, n] = c->state_layers[k];
+        if (c->full) {
+            if (llama_memory_seq_shift_set(c->ctx, s, il, state) != c->shift_n[k]) {
+                throw std::runtime_error("failed to set the token shift of layer " + std::to_string(il));
+            }
+            state += c->shift_n[k];
+        }
         if (llama_memory_seq_state_set(c->ctx, s, il, state) != n) {
             throw std::runtime_error("failed to set the state of layer " + std::to_string(il));
         }
@@ -442,6 +453,18 @@ SP_API sp_ctx * sp_init(const char * model_path, int32_t n_gpu_layers, int32_t n
                 c->n_state += n;
             }
         }
+        if (const char * e = getenv("SP_FULL_STATE"); e && atoi(e) >= 1) {
+            c->full = true;
+            for (auto [il, n] : c->state_layers) {
+                GGML_UNUSED(n);
+                const int64_t nr = llama_memory_seq_shift_get(c->ctx, 0, il, nullptr);
+                if (nr <= 0) {
+                    throw std::runtime_error("SP_FULL_STATE: layer " + std::to_string(il) + " has no token shift");
+                }
+                c->shift_n.push_back(nr);
+                c->n_state += nr;
+            }
+        }
         return c;
     } catch (const std::exception & e) {
         g_error = e.what();
@@ -475,7 +498,14 @@ SP_API int32_t sp_get_state(sp_ctx * c, const float * theta, int32_t n_soft, flo
             std::fill(out, out + c->n_state, 0.0f);
             return 0;
         }
-        for (auto [il, n] : c->state_layers) {
+        for (size_t k = 0; k < c->state_layers.size(); ++k) {
+            auto [il, n] = c->state_layers[k];
+            if (c->full) {
+                if (llama_memory_seq_shift_get(c->ctx, 0, il, out) != c->shift_n[k]) {
+                    throw std::runtime_error("failed to get the token shift of layer " + std::to_string(il));
+                }
+                out += c->shift_n[k];
+            }
             if (llama_memory_seq_state_get(c->ctx, 0, il, out) != n) {
                 throw std::runtime_error("failed to get the state of layer " + std::to_string(il));
             }
@@ -723,6 +753,9 @@ SP_API int32_t sp_state_grad(sp_ctx * c, const float * states, const int32_t * s
                              const int32_t * resp, const int64_t * resp_off, const int32_t * resp_len,
                              const float * w, float temp, float * logp, float * grad) {
     try {
+        if (c->full) {
+            throw std::runtime_error("sp_state_grad does not support SP_FULL_STATE yet");
+        }
         if (!(temp > 0.0f)) {
             throw std::runtime_error("sp_state_grad needs temp > 0");
         }
