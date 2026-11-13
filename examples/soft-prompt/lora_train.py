@@ -67,10 +67,11 @@ def save_adapter(path: str, eng: Engine, meta: dict, info: dict):
     os.replace(tmp, path)
 
 
-def load_examples(eng: Engine, path: str, max_len: int) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
-    """(prompt tokens, response tokens, response mask: 1 = trained)"""
+def load_examples(eng: Engine, path: str, max_len: int, records: list | None = None, quiet: bool = False
+                  ) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """(prompt tokens, response tokens, response mask: 1 = trained); records: parsed lines instead of reading path"""
     out, cut = [], 0
-    for r in read_jsonl(path):
+    for r in (read_jsonl(path) if records is None else records):
         if "segments" in r:
             segs = r["segments"]
             if not segs or segs[0][1]:
@@ -92,6 +93,8 @@ def load_examples(eng: Engine, path: str, max_len: int) -> list[tuple[np.ndarray
             resp, mask = resp[:keep], mask[:keep]
         if len(post) and len(resp) and (mask != 0).any():
             out.append((post, resp, mask))
+    if quiet:
+        return out
     log(f"{path}: {len(out)} examples ({cut} cut at {max_len} tokens), {int(sum((m != 0).sum() for _, _, m in out))} trained tokens, "
         f"{sum(len(p) + len(r) for p, r, _ in out)} in all")
     return out
@@ -132,6 +135,9 @@ def main():
     ap.add_argument("--resume", action="store_true", help="continue from OUT.opt.npz (the adapter: --adapter OUT.last)")
     ap.add_argument("--train-a", type=int, choices=[0, 1], help="override the adapter's choice")
     ap.add_argument("--train-b", type=int, choices=[0, 1])
+    ap.add_argument("--follow", action="store_true",
+                    help="the --train file grows while training (a producer appends whole lines): new examples are read "
+                         "every step and join the not-yet-seen pool of the current epoch; needs --steps")
     ap.add_argument("-ngl", "--n-gpu-layers", type=int, default=999)
     ap.add_argument("-t", "--threads", type=int, default=0)
     ap.add_argument("--seed", type=int, default=1234)
@@ -175,7 +181,15 @@ def main():
             save_state(path + ".tmp", sp_theta, (s0 + sscale[:, None, None] * z).reshape(-1), sp_tpl,
                        {"step": step, "val_loss": vl, "train": args.train, "init": args.state, "adapter": args.out})
             os.replace(path + ".tmp", path)
-    train = load_examples(eng, args.train, args.max_len)
+    if args.follow:
+        if not args.steps:
+            sys.exit("--follow needs --steps (the training set grows)")
+        with open(args.train, "rb") as f:
+            data = f.read()
+        follow_off = data.rfind(b"\n") + 1  # only whole lines
+        train = load_examples(eng, args.train, args.max_len, [json.loads(l) for l in data[:follow_off].decode().splitlines() if l.strip()])
+    else:
+        train = load_examples(eng, args.train, args.max_len)
     val = load_examples(eng, args.val, args.max_len) if args.val else []
     if args.n_val:
         val = val[:args.n_val]
@@ -202,12 +216,20 @@ def main():
     v = {i: np.zeros_like(p) for i, p in params.items()}
     rng = np.random.default_rng(args.seed)
     order, cursor, step0 = rng.permutation(len(train)), 0, 0
+    unseen = list(range(len(train)))  # --follow: the pool of the current epoch
     best_saved = None
     if args.resume:
         zf = np.load(args.out + ".opt.npz")
         for i in trained:
             m[i], v[i] = zf[f"m{i}"], zf[f"v{i}"]
         order, cursor, step0 = zf["order"], int(zf["cursor"]), int(zf["step"])
+        if args.follow:
+            # re-read the examples the run had seen so far (the file is append-only)
+            follow_old = int(zf["follow_off"])
+            with open(args.train, "rb") as f:
+                data = f.read(follow_old)
+            train = load_examples(eng, args.train, args.max_len, [json.loads(l) for l in data.decode().splitlines() if l.strip()])
+            follow_off, unseen = follow_old, [int(x) for x in zf["unseen"]]
         best_saved = float(zf["best"]) if "best" in zf else None
         if args.train_state:
             z, mz, vz = zf["z"], zf["mz"], zf["vz"]
@@ -220,9 +242,25 @@ def main():
         if args.train_state:
             save_st(path + ".state", step, vl)
 
+    def follow_read():
+        nonlocal follow_off
+        with open(args.train, "rb") as f:
+            f.seek(follow_off)
+            data = f.read()
+        end = data.rfind(b"\n") + 1
+        if end <= 0:
+            return
+        new = load_examples(eng, args.train, args.max_len, [json.loads(l) for l in data[:end].decode().splitlines() if l.strip()], quiet=True)
+        follow_off += end
+        unseen.extend(range(len(train), len(train) + len(new)))
+        train.extend(new)
+        if new:
+            log(f"follow: +{len(new)} examples ({len(train)} in all, {len(unseen)} unseen this epoch)")
+
     def save_opt(step: int):
         tmp = args.out + ".opt.tmp.npz"
-        np.savez(tmp, step=step, order=order, cursor=cursor, best=best, **{f"m{i}": m[i] for i in trained},
+        fx = {"follow_off": follow_off, "unseen": np.array(unseen, np.int64)} if args.follow else {}
+        np.savez(tmp, step=step, order=order, cursor=cursor, best=best, **fx, **{f"m{i}": m[i] for i in trained},
                  **{f"v{i}": v[i] for i in trained}, **({"z": z, "mz": mz, "vz": vz} if args.train_state else {}))
         os.replace(tmp, args.out + ".opt.npz")
 
@@ -238,7 +276,15 @@ def main():
     for step in range(step0 + 1, steps + 1):
         t0 = time.time()
         batch = []
+        if args.follow:
+            follow_read()
         for _ in range(bs):
+            if args.follow:
+                if not unseen:
+                    unseen.extend(range(len(train)))
+                    log(f"follow: new epoch over {len(train)} examples")
+                batch.append(train[unseen.pop(int(rng.integers(len(unseen))))])
+                continue
             if cursor >= len(order):
                 order, cursor = rng.permutation(len(train)), 0
             batch.append(train[order[cursor]])
