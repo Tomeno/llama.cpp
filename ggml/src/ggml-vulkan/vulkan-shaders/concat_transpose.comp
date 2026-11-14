@@ -3,57 +3,37 @@
 #include "types.glsl"
 #include "generic_binary_head.glsl"
 
-// concat along dim 0 when a source has dim 1 innermost (a transposed view): 32x32 tiles of dst go through shared
-// memory as in copy_transpose.comp, read with consecutive threads on dim 1 and written with them on dim 0, so
-// neither side strides through memory one element per thread
 #define TILE_DIM 32
-layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+layout(local_size_x = TILE_DIM, local_size_y = 8, local_size_z = 1) in;
 
-shared uint sh[TILE_DIM][TILE_DIM + 1];
+// 33 columns (not 32) pads away shared-memory bank conflicts.
+shared A_TYPE tile[TILE_DIM][TILE_DIM + 1];
 
-void iter(uvec3 wg_id) {
-    const uint tid_col = gl_LocalInvocationID.x;
-    const uint tid_row = gl_LocalInvocationID.y;
+void main() {
+    const uint tid_x = gl_LocalInvocationID.x;
+    const uint tid_y = gl_LocalInvocationID.y;
 
-    const uint i2 = wg_id.z % p.ne22;
-    const uint i3 = wg_id.z / p.ne22;
+    // workgroup x walks rows (src1's contiguous dim1) so consecutive workgroups stream src1, y walks dst columns
+    const uint row0 = gl_WorkGroupID.x * TILE_DIM;
+    const uint col0 = (gl_WorkGroupID.z * gl_NumWorkGroups.y + gl_WorkGroupID.y) * TILE_DIM;
 
-    [[unroll]] for (uint y = 0; y < 4; ++y) {
-        const uint i0 = wg_id.x * TILE_DIM + tid_row + 8 * y;
-        const uint i1 = wg_id.y * TILE_DIM + tid_col;
-        if (i0 < p.ne20 && i1 < p.ne21) {
-            if (i0 < p.ne00) {
-                sh[tid_row + 8 * y][tid_col] = uint(data_a[get_aoffset() + i0*p.nb00 + i1*p.nb01 + i2*p.nb02 + i3*p.nb03]);
-            } else {
-                sh[tid_row + 8 * y][tid_col] = uint(data_b[get_boffset() + (i0 - p.ne00)*p.nb10 + i1*p.nb11 + i2*p.nb12 + i3*p.nb13]);
-            }
+    const uint i1 = row0 + tid_x;
+    [[unroll]] for (uint j = 0; j < TILE_DIM; j += gl_WorkGroupSize.y) {
+        const uint i0 = col0 + tid_y + j;
+        if (i0 >= p.ne00 && i0 - p.ne00 < p.ne10 && i1 < p.ne11) {
+            tile[tid_y + j][tid_x] = A_TYPE(data_b[get_boffset() + (i0 - p.ne00)*p.nb10 + i1*p.nb11]);
         }
     }
 
     barrier();
 
-    [[unroll]] for (uint y = 0; y < 4; ++y) {
-        const uint i0 = wg_id.x * TILE_DIM + tid_col;
-        const uint i1 = wg_id.y * TILE_DIM + tid_row + 8 * y;
-        if (i0 < p.ne20 && i1 < p.ne21) {
-            data_d[get_doffset() + i0*p.nb20 + i1*p.nb21 + i2*p.nb22 + i3*p.nb23] = D_TYPE(sh[tid_col][tid_row + 8 * y]);
-        }
-    }
-}
-
-#define CEIL_DIV(a, b) (((a) + (b) - 1) / (b))
-
-void main() {
-    bool need_barrier = false;
-    for (uint z = gl_WorkGroupID.z; z < p.ne22 * p.ne23; z += gl_NumWorkGroups.z) {
-        for (uint y = gl_WorkGroupID.y; y < CEIL_DIV(p.ne21, TILE_DIM); y += gl_NumWorkGroups.y) {
-            for (uint x = gl_WorkGroupID.x; x < CEIL_DIV(p.ne20, TILE_DIM); x += gl_NumWorkGroups.x) {
-                if (need_barrier) {
-                    barrier();
-                }
-                need_barrier = true;
-                iter(uvec3(x, y, z));
-            }
+    const uint d0 = col0 + tid_x;
+    [[unroll]] for (uint j = 0; j < TILE_DIM; j += gl_WorkGroupSize.y) {
+        const uint d1 = row0 + tid_y + j;
+        if (d0 < p.ne20 && d1 < p.ne21) {
+            data_d[get_doffset() + d1*p.nb21 + d0*p.nb20] = d0 < p.ne00
+                ? D_TYPE(data_a[get_aoffset() + d1*p.nb01 + d0*p.nb00])
+                : D_TYPE(tile[tid_x][tid_y + j]);
         }
     }
 }

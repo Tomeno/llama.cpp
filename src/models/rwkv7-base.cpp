@@ -76,9 +76,8 @@ public:
     ggml_tensor * g = nullptr; // F32 [n, n_seqs]
 };
 
-llm_build_rwkv7_base::llm_build_rwkv7_base(const llama_model & model, const llm_graph_params & params) :
-    llm_graph_context(params),
-    model(model) {}
+llm_build_rwkv7_base::llm_build_rwkv7_base(const llm_graph_params & params) :
+    llm_graph_context(params) {}
 
 ggml_tensor * llm_build_rwkv7_base::build_seg_host(const std::vector<float> * data, int64_t ne2) const {
     auto inp = std::make_unique<llm_graph_input_rwkv_seg_host>(data);
