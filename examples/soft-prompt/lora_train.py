@@ -27,7 +27,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "gguf-py"))
 import gguf
-from softprompt import Engine, load_soft_prompt, load_state, read_jsonl, save_state, state_head_dim
+from softprompt import Engine, Template, load_soft_prompt, load_state, read_jsonl, save_state, state_head_dim
 
 
 def log(s: str):
@@ -110,6 +110,8 @@ def main():
     ap.add_argument("--state", help="frozen initial state (a soft prompt file with a state, e.g. a chat state)")
     ap.add_argument("--train-state", type=float, default=0.0,
                     help="learning rate of the initial state of --state, trained with the adapter (0: frozen)")
+    ap.add_argument("--state-scale-text", help="--train-state without --state: start from the zero state; the per-matrix "
+                    "scales are those of the state after this text (as train_state.py --scale-text)")
     ap.add_argument("--state-scale-floor", type=float, default=0.1, help="minimum state matrix scale, relative to the median")
     ap.add_argument("--steps", type=int, default=0, help="optimizer steps (default: --epochs over the training set)")
     ap.add_argument("--epochs", type=float, default=1.0)
@@ -166,15 +168,22 @@ def main():
     st = np.zeros((1, eng.n_state), np.float32) if st is None else st.reshape(1, -1)
     if args.train_state:
         head = state_head_dim(args.model)
-        if not args.state or eng.n_state % (head * head):
-            sys.exit("--train-state needs --state with a stack of square state matrices")
-        sp_theta, sp_tpl, _ = load_soft_prompt(args.state)
+        if not (args.state or args.state_scale_text) or eng.n_state % (head * head):
+            sys.exit("--train-state needs --state or --state-scale-text and a stack of square state matrices")
         s0 = st.reshape(-1, head, head).copy()
-        sscale = np.sqrt(np.mean(np.square(s0, dtype=np.float64), axis=(1, 2))).astype(np.float32)
+        if args.state:
+            sp_theta, sp_tpl, _ = load_soft_prompt(args.state)
+            ref = s0
+        else:
+            sp_theta, sp_tpl = np.zeros((0, eng.n_embd), np.float32), Template("", "", "")
+            eng.set_before(eng.tokenize(args.state_scale_text))
+            ref = eng.get_state(np.zeros((0, eng.n_embd), np.float32)).reshape(s0.shape)
+            eng.set_before([])
+        sscale = np.sqrt(np.mean(np.square(ref, dtype=np.float64), axis=(1, 2))).astype(np.float32)
         sscale = np.maximum(sscale, args.state_scale_floor * float(np.median(sscale)))
         z = np.zeros_like(s0)
         mz, vz = np.zeros_like(z), np.zeros_like(z)
-        log(f"training the state of {args.state} too: {len(s0)} matrices of {head}x{head}, lr {args.train_state:g}, "
+        log(f"training the state of {args.state or 'zero'} too: {len(s0)} matrices of {head}x{head}, lr {args.train_state:g}, "
             f"scale median {np.median(sscale):.2e}")
 
         def save_st(path: str, step: int, vl: float):
