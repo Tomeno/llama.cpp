@@ -138,6 +138,8 @@ struct llm_build_rwkv7_base : public llm_graph_context {
 
     // the fused ops can be used for this layer
     bool rwkv7_fused(const llama_layer & layer) const;
+    // w2 * tanh(w1 * xw) (+ the decay-bias LoRA on w0), the decay before w0 and the sigmoid; w1/w2 take LoRAs
+    ggml_tensor * build_rwkv7_decay_pre(const llama_layer & layer, ggml_tensor * xw) const;
 
     ggml_tensor * build_rwkv7_time_mix_fused(llm_graph_input_rs * inp,
                                              ggml_tensor *        cur,

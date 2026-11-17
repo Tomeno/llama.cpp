@@ -21,7 +21,7 @@ exit 0: continue with --adapter OUT.last --resume (same data and options).
 """
 from __future__ import annotations
 
-import argparse, json, math, os, signal, sys, time
+import argparse, json, math, os, re, signal, sys, time
 from pathlib import Path
 import numpy as np
 
@@ -135,6 +135,8 @@ def main():
                     help="save OUT.last + OUT.opt.npz every N steps (for --resume; 0: only at evals)")
     ap.add_argument("--save-every", type=int, default=0, help="also save OUT.stepN every N steps")
     ap.add_argument("--resume", action="store_true", help="continue from OUT.opt.npz (the adapter: --adapter OUT.last)")
+    ap.add_argument("--train-only", default="", help="regex: train only the adapter tensors whose names match (the rest frozen)")
+    ap.add_argument("--lr-mult", action="append", default=[], help="REGEX=X: lr times X for the matching tensors (repeatable)")
     ap.add_argument("--train-a", type=int, choices=[0, 1], help="override the adapter's choice")
     ap.add_argument("--train-b", type=int, choices=[0, 1])
     ap.add_argument("--follow", action="store_true",
@@ -158,6 +160,14 @@ def main():
     eng.set_grad_chunk(args.bptt_chunk, not args.truncate)
     names = eng.lora_load(args.adapter, 1.0, meta["train_a"], meta["train_b"])
     trained = [i for i, n in enumerate(names) if (meta["train_a"] if n.endswith(".lora_a") else meta["train_b"])]
+    if args.train_only:
+        trained = [i for i in trained if re.search(args.train_only, names[i])]
+    lr_mult = {i: 1.0 for i in trained}
+    for spec in args.lr_mult:
+        pat, x = spec.rsplit("=", 1)
+        for i in trained:
+            if re.search(pat, names[i]):
+                lr_mult[i] = float(x)
     n_par = sum(int(np.prod(eng.lora_shapes[i])) for i in trained)
     log(f"adapter {args.adapter}: {meta['method']}, alpha {meta['alpha']:g}, {len(names) // 2} weights, "
         f"trained {'A' if meta['train_a'] else ''}{'B' if meta['train_b'] else ''}: {n_par / 1e6:.2f} M parameters")
@@ -317,7 +327,7 @@ def main():
             mh, vh = m[i] / (1 - b1 ** step), v[i] / (1 - b2 ** step)
             if args.wd:
                 params[i] *= 1 - lr * args.wd
-            params[i] -= lr * mh / (np.sqrt(vh) + 1e-8)
+            params[i] -= lr * lr_mult[i] * mh / (np.sqrt(vh) + 1e-8)
             eng.lora_set(i, params[i])
         sinfo = ""
         if args.train_state:

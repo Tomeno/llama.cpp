@@ -147,6 +147,21 @@ bool llm_build_rwkv7_base::rwkv7_fused(const llama_layer & layer) const {
     return layer.time_mix_g1 && layer.time_mix_g2 && layer.time_mix_ln && layer.time_mix_ln_b;
 }
 
+ggml_tensor * llm_build_rwkv7_base::build_rwkv7_decay_pre(const llama_layer & layer, ggml_tensor * xw) const {
+    ggml_tensor * pre = build_lora_mm(layer.time_mix_w2, ggml_tanh(ctx0, build_lora_mm(layer.time_mix_w1, xw)));
+    // a LoRA "pair" on the w0 vector is a per-channel offset of the decay bias: a [n_embd, 1] * b [1, 1] * scale.
+    // It is added here, not to w0, because the fused decay op has no gradient for w0 (same value either way).
+    for (const auto & lora : *loras) {
+        llama_adapter_lora_weight * lw = lora.first->get_weight(layer.time_mix_w0);
+        if (lw == nullptr) {
+            continue;
+        }
+        ggml_tensor * d = ggml_mul(ctx0, ggml_reshape_2d(ctx0, lw->a, lw->a->ne[0], 1), lw->b);
+        pre = ggml_add(ctx0, pre, ggml_scale(ctx0, d, lw->get_scale(lora.first->alpha, lora.second)));
+    }
+    return pre;
+}
+
 ggml_tensor * llm_build_rwkv7_base::build_rwkv7_time_mix(llm_graph_input_rs * inp,
                                                          ggml_tensor *        cur,
                                                          ggml_tensor *        x_prev,
@@ -185,9 +200,7 @@ ggml_tensor * llm_build_rwkv7_base::build_rwkv7_time_mix(llm_graph_input_rs * in
                      nullptr;
 
     ggml_tensor * r = build_lora_mm(layer.time_mix_receptance, xr);
-    ggml_tensor * w = ggml_add(
-        ctx0, ggml_mul_mat(ctx0, layer.time_mix_w2, ggml_tanh(ctx0, ggml_mul_mat(ctx0, layer.time_mix_w1, xw))),
-        layer.time_mix_w0);
+    ggml_tensor * w = ggml_add(ctx0, build_rwkv7_decay_pre(layer, xw), layer.time_mix_w0);
     w = ggml_exp(ctx0, ggml_scale(ctx0, ggml_sigmoid(ctx0, w), -0.606531));
 
     ggml_tensor * k = build_lora_mm(layer.time_mix_key, xk);
@@ -318,8 +331,7 @@ ggml_tensor * llm_build_rwkv7_base::build_rwkv7_time_mix_fused(llm_graph_input_r
     auto lerp = [&](int i) { return ggml_view_2d(ctx0, xxx, n_embd, n_tokens, xxx->nb[1], i * n_embd * n_tokens * sizeof(float)); };
 
     ggml_tensor * r = build_lora_mm(layer.time_mix_receptance, lerp(0));
-    ggml_tensor * w = ggml_rwkv7_decay(ctx0,
-        ggml_mul_mat(ctx0, layer.time_mix_w2, ggml_tanh(ctx0, ggml_mul_mat(ctx0, layer.time_mix_w1, lerp(1)))), layer.time_mix_w0);
+    ggml_tensor * w = ggml_rwkv7_decay(ctx0, build_rwkv7_decay_pre(layer, lerp(1)), layer.time_mix_w0);
     ggml_tensor * k = build_lora_mm(layer.time_mix_key, lerp(2));
     ggml_tensor * v = build_lora_mm(layer.time_mix_value, lerp(3));
     if (first_layer_value == nullptr) {
