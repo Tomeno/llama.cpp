@@ -3,6 +3,10 @@
 #include "llama-memory-hybrid-iswa.h"
 
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+#include <vector>
 
 // EdgeRock: Qwen3.5 with sliding window attention layers, each paired with a Retained Memory Attention (RMA) module.
 // RMA keeps up to n_mem_capacity K/V records per KV head. Every token writes a pending record with a learned
@@ -121,6 +125,37 @@ public:
     const std::vector<float> * data;
 
     ggml_tensor * t = nullptr;
+};
+
+// experiments: removes linear subspaces from the layer outputs, x -> x - U U^T x, per layer. EDGEROCK_ABLATE names a raw f32
+// file [n_layer, rank, n_embd] (rank from EDGEROCK_ABLATE_RANK); scaled rows give partial removal, zero rows none
+static const std::vector<float> * ablate_basis(int64_t n_layer, int64_t rank, int64_t n_embd) {
+    static const std::vector<float> * basis = [&]() -> const std::vector<float> * {
+        const char * path = getenv("EDGEROCK_ABLATE");
+        if (!path) {
+            return nullptr;
+        }
+        auto * b = new std::vector<float>(n_layer*rank*n_embd);
+        FILE * f = fopen(path, "rb");
+        GGML_ASSERT(f && fread(b->data(), sizeof(float), b->size(), f) == b->size());
+        fclose(f);
+        return b;
+    }();
+    return basis;
+}
+
+class llm_graph_input_ablate : public llm_graph_input_i {
+public:
+    llm_graph_input_ablate(const float * data) : data(data) {}
+
+    void set_input(const llama_ubatch * ubatch) override {
+        GGML_UNUSED(ubatch);
+        ggml_backend_tensor_set(u, data, 0, ggml_nbytes(u));
+    }
+
+    const float * data;
+
+    ggml_tensor * u = nullptr; // F32 [n_embd, rank]
 };
 
 // true if the ubatch moves or clears recurrent states (then every state goes through the gather in build_rs)
@@ -479,6 +514,18 @@ llama_model_edgerock::graph::graph(const llama_model & model, const llm_graph_pa
         cb(cur, "post_ffn", il);
 
         cur = build_cvec(cur, il);
+
+        static const int64_t ablate_rank = getenv("EDGEROCK_ABLATE_RANK") ? atoll(getenv("EDGEROCK_ABLATE_RANK")) : 1;
+        if (const auto * basis = ablate_basis(n_layer, ablate_rank, n_embd)) {
+            auto inp_u = std::make_unique<llm_graph_input_ablate>(basis->data() + il*ablate_rank*n_embd);
+            inp_u->u = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd, ablate_rank);
+            ggml_set_input(inp_u->u);
+            ggml_tensor * u = inp_u->u;
+            res->add_input(std::move(inp_u));
+            // [n_embd, rank] x [n_embd, n_tokens] -> coefficients [rank, n_tokens] -> [n_embd, n_tokens]
+            ggml_tensor * c = ggml_mul_mat(ctx0, u, cur);
+            cur = ggml_sub(ctx0, cur, ggml_mul_mat(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, u)), c));
+        }
         cb(cur, "l_out", il);
 
         inpL = cur;

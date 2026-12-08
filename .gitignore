@@ -149,6 +149,9 @@ flake.lock
 # emscripten
 a.out.*
 
+# Mine
+/runs/
+
 # AGENTS
 
 AGENTS.local.md
