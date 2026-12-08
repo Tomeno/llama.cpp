@@ -160,7 +160,7 @@ public:
 
 // true if the ubatch moves or clears recurrent states (then every state goes through the gather in build_rs)
 static bool rs_moves(const llama_memory_recurrent_context * mctx) {
-    return !mctx->is_in_place();
+    return !mctx->get_rs_in_place();
 }
 
 // gather indices and masks of the commits that fall inside the ubatch, computed from the positions
@@ -551,7 +551,7 @@ llama_model_edgerock::graph::graph(const llama_model & model, const llm_graph_pa
     res->t_embd = cur;
 
     // LM head
-    cur = build_lora_mm(model.output, cur, model.output_s);
+    cur = build_lora_mm(model.output, cur);
 
     cb(cur, "result_output", -1);
     res->t_logits = cur;
@@ -600,9 +600,9 @@ ggml_tensor * llama_model_edgerock::graph::build_layer_mem(
 
     // records written by this ubatch: the writer MLP refines the input before the K/V projections
     ggml_tensor * z = build_ffn(u,
-            mem.write_up,   nullptr, nullptr,
-            mem.write_gate, nullptr, nullptr,
-            mem.write_down, nullptr, nullptr,
+            mem.write_up,   nullptr,
+            mem.write_gate, nullptr,
+            mem.write_down, nullptr,
             nullptr,
             LLM_FFN_SILU, LLM_FFN_PAR, il);
     z = ggml_add(ctx0, z, u);
@@ -632,8 +632,9 @@ ggml_tensor * llama_model_edgerock::graph::build_layer_mem(
     ggml_tensor * r_all = mctx_cur->get_r_l(il);
     ggml_tensor * s_all = mctx_cur->get_s_l(il);
 
-    ggml_tensor * pend = build_rs(inp_rs, r_all, hparams.n_embd_r(il), S); // [n_embd_r, S]
-    ggml_tensor * comm = inp_mem->use_comm ? build_rs(inp_rs, s_all, hparams.n_embd_s(il), S) : nullptr; // [n_embd_s, S]
+    // moves: a gathered copy, since the records are stored back into the cells below while still being read
+    ggml_tensor * pend = build_rs(inp_rs, r_all, hparams.n_embd_r(il), S, nullptr, inp_mem->moves); // [n_embd_r, S]
+    ggml_tensor * comm = inp_mem->use_comm ? build_rs(inp_rs, s_all, hparams.n_embd_s(il), S, nullptr, inp_mem->moves) : nullptr; // [n_embd_s, S]
 
     ggml_tensor * pend_k = ggml_view_4d(ctx0, pend, D, P, G, S, D*esz, D*P*esz, pend->nb[1], 0);
     ggml_tensor * pend_v = ggml_view_4d(ctx0, pend, D, P, G, S, D*esz, D*P*esz, pend->nb[1], D*P*G*esz);
@@ -847,11 +848,11 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_edgerock::graph::build_qkvz(
     const int64_t n_seqs       = ubatch.n_seqs;
     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
 
-    ggml_tensor * qkv_mixed = build_lora_mm(model.layers[il].wqkv, input, model.layers[il].wqkv_s);
+    ggml_tensor * qkv_mixed = build_lora_mm(model.layers[il].wqkv, input);
     qkv_mixed = ggml_reshape_3d(ctx0, qkv_mixed, qkv_mixed->ne[0], n_seq_tokens, n_seqs);
     cb(qkv_mixed, "linear_attn_qkv_mixed", il);
 
-    ggml_tensor * z = build_lora_mm(model.layers[il].wqkv_gate, input, model.layers[il].wqkv_gate_s);
+    ggml_tensor * z = build_lora_mm(model.layers[il].wqkv_gate, input);
     cb(z, "z", il);
 
     return { qkv_mixed, z };
@@ -936,7 +937,7 @@ ggml_tensor * llama_model_edgerock::graph::build_layer_attn(
         cur = build_attn_grad(Qcur, Kcur, Vcur, kq_scale);
     } else {
         cur = build_attn(inp,
-                    nullptr, nullptr, nullptr,
+                    nullptr, nullptr,
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
     }
     cb(cur, "attn_pregate", il);
@@ -947,7 +948,7 @@ ggml_tensor * llama_model_edgerock::graph::build_layer_attn(
     cur = ggml_mul(ctx0, cur, gate_sigmoid);
     cb(cur, "attn_gated", il);
 
-    cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);
+    cur = build_lora_mm(model.layers[il].wo, cur);
     cb(cur, "attn_output", il);
 
     return cur;
@@ -997,14 +998,14 @@ ggml_tensor * llama_model_edgerock::graph::build_layer_attn_linear(
     ggml_tensor * qkv_mixed = qkvz.first;
     ggml_tensor * z         = qkvz.second;
 
-    ggml_tensor * beta = build_lora_mm(model.layers[il].ssm_beta, cur, model.layers[il].ssm_beta_s);
+    ggml_tensor * beta = build_lora_mm(model.layers[il].ssm_beta, cur);
     beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
     cb(beta, "beta", il);
 
     beta = ggml_sigmoid(ctx0, beta);
     cb(beta, "beta_sigmoid", il);
 
-    ggml_tensor * alpha = build_lora_mm(model.layers[il].ssm_alpha, cur, model.layers[il].ssm_alpha_s);
+    ggml_tensor * alpha = build_lora_mm(model.layers[il].ssm_alpha, cur);
     alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);
     cb(alpha, "alpha", il);
 
@@ -1112,7 +1113,7 @@ ggml_tensor * llama_model_edgerock::graph::build_layer_attn_linear(
     cb(final_output, "final_output", il);
 
     // Output projection
-    cur = build_lora_mm(model.layers[il].ssm_out, final_output, model.layers[il].ssm_out_s);
+    cur = build_lora_mm(model.layers[il].ssm_out, final_output);
     cb(cur, "linear_attn_out", il);
 
     return cur;
@@ -1120,9 +1121,9 @@ ggml_tensor * llama_model_edgerock::graph::build_layer_attn_linear(
 
 ggml_tensor * llama_model_edgerock::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
     cur = build_ffn(cur,
-        model.layers[il].ffn_up, NULL, model.layers[il].ffn_up_s,
-        model.layers[il].ffn_gate, NULL, model.layers[il].ffn_gate_s,
-        model.layers[il].ffn_down, NULL, model.layers[il].ffn_down_s,
+        model.layers[il].ffn_up, NULL,
+        model.layers[il].ffn_gate, NULL,
+        model.layers[il].ffn_down, NULL,
         NULL,
         LLM_FFN_SILU, LLM_FFN_PAR, il);
     cb(cur, "ffn_out", il);

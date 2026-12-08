@@ -212,16 +212,16 @@ ggml_tensor * llm_build_rwkv7_base::build_rwkv7_time_mix(llm_graph_input_rs * in
         v = ggml_add(ctx0, v,
                      ggml_mul(ctx0, ggml_sub(ctx0, first_layer_value, v),
                               ggml_sigmoid(ctx0, ggml_add(ctx0,
-                                                          ggml_mul_mat(ctx0, layer.time_mix_v2,
-                                                                       ggml_mul_mat(ctx0, layer.time_mix_v1, xv)),
+                                                          build_lora_mm(layer.time_mix_v2,
+                                                                       build_lora_mm(layer.time_mix_v1, xv)),
                                                           layer.time_mix_v0))));
     }
     ggml_tensor * g = nullptr;
     if (layer.time_mix_g1 && layer.time_mix_g2) {
-        g = ggml_mul_mat(ctx0, layer.time_mix_g2, ggml_sigmoid(ctx0, ggml_mul_mat(ctx0, layer.time_mix_g1, xg)));
+        g = build_lora_mm(layer.time_mix_g2, ggml_sigmoid(ctx0, build_lora_mm(layer.time_mix_g1, xg)));
     }
     ggml_tensor * a = ggml_sigmoid(
-        ctx0, ggml_add(ctx0, ggml_mul_mat(ctx0, layer.time_mix_a2, ggml_mul_mat(ctx0, layer.time_mix_a1, xa)),
+        ctx0, ggml_add(ctx0, build_lora_mm(layer.time_mix_a2, build_lora_mm(layer.time_mix_a1, xa)),
                        layer.time_mix_a0));
 
     ggml_tensor * kk = ggml_reshape_3d(ctx0, ggml_mul(ctx0, k, layer.time_mix_k_k), head_size, head_count, n_tokens);
@@ -290,8 +290,8 @@ ggml_tensor * llm_build_rwkv7_base::build_rwkv7_wkv(llm_graph_input_rs * inp,
         wkv_state = build_rs(inp, mctx_cur->get_s_l(il), hparams.n_embd_s(), n_seqs);
     }
 
-    // states read in place (the cache rows themselves): the new state is written over them
-    if (!cparams.state_grad && inp->in_place) {
+    // the states are a view of the cache rows of the ubatch (see build_rs): the new state is written over them
+    if (!cparams.state_grad && !mctx_cur->get_rs_snapshots()) {
         return ggml_rwkv_wkv7_inplace(ctx0, r, w, k, v, a, b, wkv_state);
     }
 
