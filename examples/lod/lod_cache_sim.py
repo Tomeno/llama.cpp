@@ -83,6 +83,9 @@ def main() -> None:
     ap.add_argument("--token-bytes", type=float, default=0.0,
                     help="bytes of one token's K+V for one KV head, to report transfer volume")
     ap.add_argument("--layers", default="", help="comma-separated layers to simulate (default all traced)")
+    ap.add_argument("--groups", default="1,2,3",
+                    help="also simulate caches partitioned into groups of this many consecutive traced "
+                         "layers (each group its own LRU), with equal and optimized budget splits")
     ap.add_argument("--budgets", default="0.01,0.02,0.05,0.1,0.2,0.5",
                     help="cache budgets as fractions of the final archive size (archived tokens)")
     args = ap.parse_args()
@@ -144,6 +147,7 @@ def main() -> None:
     acc_mass: list[float] = []
     acc_pos: list[int] = []
     acc_size: list[int] = []
+    acc_layer: list[int] = []
     final_tokens = 0
     last_pos = max(k[0] for k in keys)
     for pos, il, kvh in keys:
@@ -158,6 +162,7 @@ def main() -> None:
                 acc_mass.append(share * members / count)
                 acc_pos.append(pos)
                 acc_size.append(members)
+                acc_layer.append(il)
     for pos, il, h, R, cov, *_ in recs:
         if pos == last_pos and h % gqa == 0:
             final_tokens += cov
@@ -167,20 +172,7 @@ def main() -> None:
     print(f"\n{N} page accesses over {len(set(acc_pos))} tokens, mean page {size.mean():.1f} members; "
           f"final archive {final_tokens} tokens (summed over traced layers and KV heads)")
 
-    # LRU stack distances
-    fw = Fenwick(N)
-    last: dict[int, int] = {}
-    dist = np.empty(N, dtype=np.int64)
-    for t, key in enumerate(acc_key):
-        lt = last.get(key)
-        if lt is None:
-            dist[t] = -1  # first touch
-        else:
-            # tokens of the distinct pages used since this page's last use, plus its own
-            dist[t] = fw.prefix(t) - fw.prefix(lt + 1) + acc_size[t]
-            fw.add(lt, -acc_size[lt])
-        fw.add(t, acc_size[t])
-        last[key] = t
+    dist = stack_distances(acc_key, acc_size)
     mass = np.array(acc_mass)
     first = dist < 0
     n_tok = len(set(acc_pos))
@@ -198,6 +190,88 @@ def main() -> None:
             line += f" | {fetched * args.token_bytes / 2**20:8.2f}"
         line += f" | {mass[miss].sum() / total_mass:.4f}"
         print(line)
+
+    # ---- partitioned caches: groups of consecutive traced layers, each with its own LRU ----
+    budgets = [float(x) for x in args.budgets.split(",")]
+    layer_arr = np.array(acc_layer)
+    print("\nshared vs partitioned caches (mass on summaries, lenient; miss rate in parentheses)")
+    print("  equal: budget split evenly over groups; opt: best split on a grid (fitted to this trace)")
+    head = f"  {'budget':>7} | {'shared':>15}"
+    rows = {b: [f"  {b:7.1%} | {mass[first | (dist > max(1, int(b * final_tokens)))].sum() / total_mass:.4f} "
+                f"({(first | (dist > max(1, int(b * final_tokens)))).mean():5.1%})"] for b in budgets}
+    for gs in [int(x) for x in args.groups.split(",") if x]:
+        parts = [layers[i:i + gs] for i in range(0, len(layers), gs)]
+        if len(parts) < 2:
+            continue
+        curves = []
+        for part in parts:
+            idx = np.flatnonzero(np.isin(layer_arr, part))
+            d = stack_distances([acc_key[i] for i in idx], [acc_size[i] for i in idx])
+            curves.append(MissCurve(d, mass[idx]))
+        head += f" | {f'groups of {gs}: equal':>22} {'opt':>15}"
+        for b in budgets:
+            B = max(1, int(b * final_tokens))
+            eq = [c.at(B // len(parts)) for c in curves]
+            lost_eq = sum(x[0] for x in eq) / total_mass
+            miss_eq = sum(x[1] for x in eq) / N
+            lost_opt, miss_opt = best_split(curves, B)
+            rows[b].append(f"{lost_eq:.4f} ({miss_eq:5.1%})       {lost_opt / total_mass:.4f} ({miss_opt / N:5.1%})")
+    print(head)
+    for b in budgets:
+        print(" | ".join(rows[b]))
+
+
+def stack_distances(keys: list[int], sizes: list[int]) -> np.ndarray:
+    """LRU stack distance of each access in tokens (-1 for a first touch): the
+    tokens of the distinct pages used since the page's last use, plus its own.
+    An LRU cache of B tokens hits exactly when 0 <= distance <= B."""
+    N = len(keys)
+    fw = Fenwick(N)
+    last: dict[int, int] = {}
+    dist = np.empty(N, dtype=np.int64)
+    for t, key in enumerate(keys):
+        lt = last.get(key)
+        if lt is None:
+            dist[t] = -1
+        else:
+            dist[t] = fw.prefix(t) - fw.prefix(lt + 1) + sizes[t]
+            fw.add(lt, -sizes[lt])
+        fw.add(t, sizes[t])
+        last[key] = t
+    return dist
+
+
+class MissCurve:
+    """Lost mass and misses of one LRU cache as a function of its budget."""
+
+    def __init__(self, dist: np.ndarray, mass: np.ndarray) -> None:
+        first = dist < 0
+        self.first_mass = float(mass[first].sum())
+        self.first_n = int(first.sum())
+        o = np.argsort(dist[~first])
+        self.d = dist[~first][o]
+        m = mass[~first][o]
+        # suffix sums: mass and count of accesses with distance > d[i - 1]
+        self.tail_mass = np.concatenate([np.cumsum(m[::-1])[::-1], [0.0]])
+        self.n = len(self.d)
+
+    def at(self, budget: int) -> tuple[float, int]:
+        i = int(np.searchsorted(self.d, budget, side="right"))  # accesses with d > budget start at i
+        return self.first_mass + float(self.tail_mass[i]), self.first_n + (self.n - i)
+
+
+def best_split(curves: list[MissCurve], B: int, steps: int = 100) -> tuple[float, int]:
+    """Minimum total lost mass over splits of B into multiples of B/steps (DP)."""
+    unit = B / steps
+    table = [[c.at(int(k * unit)) for k in range(steps + 1)] for c in curves]
+    best = [(table[0][k][0], table[0][k][1]) for k in range(steps + 1)]  # best[k]: budget k units
+    for g in range(1, len(curves)):
+        nb = []
+        for k in range(steps + 1):
+            nb.append(min(((best[k - j][0] + table[g][j][0], best[k - j][1] + table[g][j][1])
+                           for j in range(k + 1)), key=lambda x: x[0]))
+        best = nb
+    return best[steps]
 
 
 if __name__ == "__main__":
