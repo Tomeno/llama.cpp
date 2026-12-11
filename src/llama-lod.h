@@ -41,6 +41,15 @@ struct llama_lod_params {
     int32_t exact_decode_limit = 2048;  // dense attention up to this many tokens
     bool    route_norm_query   = true;  // rank regions by query direction
     bool    open_all           = false; // open every region (must equal dense attention)
+
+    // closed-region mass estimate: the paper's s(q, mean k) + log n is a Jensen lower bound on the
+    // region's log-mass; add the second-order term v = scale^2 q^T Cov(k) q / 2, with Cov(k)
+    // approximated per region by its diagonal (summary=2) or by its trace (summary=1, isotropic),
+    // applied as summary_gamma * v / (1 + v / summary_soft) (no saturation when summary_soft = 0)
+    int32_t summary            = 0;
+    float   summary_gamma      = 1.0f;
+    float   summary_soft       = 0.0f;
+    bool    summary_route      = false; // also use the corrected mass for routing
     bool    stats              = false; // print per-layer statistics when the context is freed
 
     // parse "key=value,key=value"; returns false and sets err on failure

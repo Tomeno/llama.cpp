@@ -92,7 +92,13 @@ LLAMA_LOD="open_all=1"                       # open every region: equals dense a
 
 Keys: `chunk_size`, `local_window`, `state_growth`, `state_min_size`,
 `route_count`, `max_region_size`, `exact_decode_limit`, `route_norm_query`,
-`open_all`, `stats` and `scale` (as in `lod_eval.py`).
+`open_all`, `stats` and `scale` (as in `lod_eval.py`), and the summary
+correction: `summary=mean|iso|diag` adds the second-order term
+`v = scale^2 q^T Cov(k) q / 2` to each closed region's logit, with the key
+covariance approximated by its diagonal (`diag`, one vector per region) or its
+trace (`iso`, one number per region), damped by `summary_gamma` and
+`summary_soft` as in `lod_eval.py`; `summary_route=1` also routes by the
+corrected mass.
 
 Limitations: CPU only, one sequence per context with consecutive positions,
 no KV cache edits, flash attention required (`-fa on`), and a ubatch must not

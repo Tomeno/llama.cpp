@@ -45,6 +45,15 @@ bool llama_lod_params::parse(const std::string & spec, std::string & err) {
             else if (key == "route_norm_query")   { route_norm_query   = std::stoi(val) != 0; }
             else if (key == "open_all")           { open_all           = std::stoi(val) != 0; }
             else if (key == "stats")              { stats              = std::stoi(val) != 0; }
+            else if (key == "summary") {
+                if      (val == "mean" || val == "0") { summary = 0; }
+                else if (val == "iso"  || val == "1") { summary = 1; }
+                else if (val == "diag" || val == "2") { summary = 2; }
+                else { err = "summary must be mean, iso or diag"; return false; }
+            }
+            else if (key == "summary_gamma")      { summary_gamma      = std::stof(val); }
+            else if (key == "summary_soft")       { summary_soft       = std::stof(val); }
+            else if (key == "summary_route")      { summary_route      = std::stoi(val) != 0; }
             else if (key == "scale") {
                 // scale every context-length setting, and the growth factor by sqrt(scale)
                 const float s = std::stof(val);
@@ -75,7 +84,8 @@ std::string llama_lod_params::to_string() const {
        << ",state_growth=" << state_growth << ",state_min_size=" << state_min_size
        << ",route_count=" << route_count << ",max_region_size=" << max_region_size
        << ",exact_decode_limit=" << exact_decode_limit << ",route_norm_query=" << route_norm_query
-       << ",open_all=" << open_all;
+       << ",open_all=" << open_all << ",summary=" << (summary == 0 ? "mean" : summary == 1 ? "iso" : "diag")
+       << ",summary_gamma=" << summary_gamma << ",summary_soft=" << summary_soft << ",summary_route=" << summary_route;
     return os.str();
 }
 
@@ -88,6 +98,8 @@ namespace {
 // one KV head of one layer: the online semantic regions over archived keys
 struct lod_head {
     std::vector<float>   ksum;    // [R, dk]
+    std::vector<float>   ksq;     // [R, dk] sums of squared keys
+    std::vector<float>   kvar;    // [R, dk] per-dimension key variance, refreshed after each update
     std::vector<float>   vsum;    // [R, dv]
     std::vector<float>   count;   // [R]
     std::vector<std::vector<int32_t>> members; // region -> positions
@@ -240,6 +252,9 @@ static void append_state(const llama_lod & lod, lod_layer & L, int kvh, int64_t 
 
     auto new_region = [&](int64_t p) {
         h.ksum.insert(h.ksum.end(), key(p), key(p) + dk);
+        for (int d = 0; d < dk; ++d) {
+            h.ksq.push_back(key(p)[d] * key(p)[d]);
+        }
         h.vsum.insert(h.vsum.end(), val(p), val(p) + dv);
         h.count.push_back(1.0f);
         h.members.push_back({ (int32_t) p });
@@ -325,8 +340,9 @@ static void append_state(const llama_lod & lod, lod_layer & L, int kvh, int64_t 
         const float * k = key(p0 + i);
         const float * v = val(p0 + i);
         float * ks = h.ksum.data() + (size_t) r * dk;
+        float * kq = h.ksq.data()  + (size_t) r * dk;
         float * vs = h.vsum.data() + (size_t) r * dv;
-        for (int d = 0; d < dk; ++d) { ks[d] += k[d]; }
+        for (int d = 0; d < dk; ++d) { ks[d] += k[d]; kq[d] += k[d] * k[d]; }
         for (int d = 0; d < dv; ++d) { vs[d] += v[d]; }
         h.count[r] += 1.0f;
         h.members[r].push_back((int32_t) (p0 + i));
@@ -380,6 +396,18 @@ static void lod_update_op(ggml_tensor * dst, int ith, int nth, void * userdata) 
     if (target > L.coverage) {
         for (int h = 0; h < nkv; ++h) {
             append_state(lod, L, h, L.coverage + 1, target + 1, first_total);
+            if (lod.params.summary != 0) {
+                lod_head & hs = L.heads[h];
+                const int R = hs.n_regions();
+                hs.kvar.resize((size_t) R * dk);
+                for (int r = 0; r < R; ++r) {
+                    const float inv = 1.0f / hs.count[r];
+                    for (int d = 0; d < dk; ++d) {
+                        const float mu = hs.ksum[(size_t) r * dk + d] * inv;
+                        hs.kvar[(size_t) r * dk + d] = std::max(0.0f, hs.ksq[(size_t) r * dk + d] * inv - mu * mu);
+                    }
+                }
+            }
         }
         L.coverage = target;
     }
@@ -403,7 +431,7 @@ static void lod_attn_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
     const int64_t n    = lod.pimpl->ubatch_n;
     GGML_ASSERT(q->ne[2] == n);
 
-    std::vector<float> qv(dk), acc(dv), coarse, route, mean_v(dv);
+    std::vector<float> qv(dk), acc(dv), coarse, route, mean_v(dv), q2;
     std::vector<int> order;
     std::vector<char> opened;
 
@@ -451,11 +479,33 @@ static void lod_attn_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
             coarse.resize(R);
             route.resize(R);
             const float qr = P.route_norm_query ? rms(qv.data(), dk) : 1.0f;
+            if (P.summary != 0) {
+                q2.resize(dk);
+                for (int d = 0; d < dk; ++d) { q2[d] = qv[d] * qv[d]; }
+            }
+            const float q2_mean = P.summary == 1 ? dot(qv.data(), qv.data(), dk) / dk : 0.0f;
             for (int r = 0; r < R; ++r) {
                 const float logn = std::log(hs.count[r]);
                 const float d = dot(qv.data(), hs.ksum.data() + (size_t) r * dk, dk) / hs.count[r] * scale;
-                coarse[r] = d + logn;
-                route[r]  = d / qr + logn;
+                float corr = 0.0f;
+                if (P.summary != 0 && hs.count[r] > 1.0f) {
+                    const float * kv = hs.kvar.data() + (size_t) r * dk;
+                    float spread;
+                    if (P.summary == 2) {
+                        spread = dot(q2.data(), kv, dk);
+                    } else {
+                        float tr = 0.0f;
+                        for (int i = 0; i < dk; ++i) { tr += kv[i]; }
+                        spread = q2_mean * tr;
+                    }
+                    float v = 0.5f * scale * scale * spread;
+                    if (P.summary_soft > 0.0f) {
+                        v = v / (1.0f + v / P.summary_soft);
+                    }
+                    corr = P.summary_gamma * v;
+                }
+                coarse[r] = d + logn + corr;
+                route[r]  = d / qr + logn + (P.summary_route ? corr / qr : 0.0f);
             }
             opened.assign(R, 0);
             if (P.open_all) {
