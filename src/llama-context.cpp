@@ -610,7 +610,14 @@ llama_context::llama_context(
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
         }
 
-        lod = llama_lod_from_env(model.hparams.n_layer(), model.hparams.n_head(), model.hparams.n_head_kv(),
+        // hybrid models (LFM2/3, Qwen3.5) have layers without attention heads: use the
+        // attention layers' geometry
+        uint32_t lod_n_head = 0, lod_n_head_kv = 0;
+        for (uint32_t il = 0; il < model.hparams.n_layer(); ++il) {
+            lod_n_head    = std::max(lod_n_head,    model.hparams.n_head(il));
+            lod_n_head_kv = std::max(lod_n_head_kv, model.hparams.n_head_kv(il));
+        }
+        lod = llama_lod_from_env(model.hparams.n_layer(), lod_n_head, lod_n_head_kv,
                                  model.hparams.n_embd_head_k(), model.hparams.n_embd_head_v());
         if (lod) {
             if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_ENABLED) {

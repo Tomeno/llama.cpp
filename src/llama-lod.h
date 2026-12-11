@@ -51,6 +51,10 @@ struct llama_lod_params {
     float   summary_soft       = 0.0f;
     bool    summary_route      = false; // also use the corrected mass for routing
     bool    stats              = false; // print per-layer statistics when the context is freed
+    // route trace for paging/cache simulation (examples/lod/lod_cache_sim.py): every LoD query
+    // whose position is a multiple of trace_every writes one record to the file named by trace
+    std::string trace;
+    int32_t     trace_every    = 1;
 
     // parse "key=value,key=value"; returns false and sets err on failure
     bool parse(const std::string & spec, std::string & err);

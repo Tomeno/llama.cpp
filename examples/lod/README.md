@@ -129,3 +129,36 @@ LOD_KLD_SPEC=1 LOD_KLD_NTOK=16384 ./build/bin/llama-lod-kld \
 llama.cpp's two dense attention paths, a floor for any LoD comparison: for
 Llama-3.2-1B Q8_0 it is a mean KL of about 5e-4, the same as between
 `LLAMA_LOD=open_all=1` and dense attention.
+
+## 5. Route traces and paging simulation
+
+Add `trace=FILE` to the LoD settings to log, for every LoD query (or every
+`trace_every`-th position), the regions it opened with their member counts and
+the share of the query's attention mass on each, on the closed summaries and on
+the sink + local window. With `llama-lod-kld` the trace comes for free with a KL
+run:
+
+```bash
+LOD_KLD_SPEC="1,trace=llama.trace" LOD_KLD_NTOK=8192 ./build/bin/llama-lod-kld \
+  -m Llama-3.2-1B-Instruct-Q8_0.gguf -f wikitext-2-raw/wiki.test.raw \
+  -c 8192 -b 256 -ub 256 -fa on
+python3 examples/lod/lod_cache_sim.py llama.trace --token-bytes 256
+```
+
+`lod_cache_sim.py` models a VRAM/RAM split: the sink, local window and region
+summaries always stay in VRAM; exact archived K/V lives in RAM in append-only
+pages of 16 members of a region, and an LRU cache of pages (budget in tokens,
+shared by all layers and KV heads) holds the hot ones in VRAM. It reports:
+
+- where the attention mass goes (opened regions, the best single region,
+  summaries, sink + local window), per layer
+- route stability: Jaccard similarity of a KV head's opened regions between
+  consecutive tokens (what a "reuse the previous token's routes" prefetcher
+  can hope for)
+- for a range of cache budgets: page miss rate, tokens fetched per decoded
+  token (and MB with `--token-bytes`, the K+V bytes of one token for one KV
+  head: `2 * head_dim * bytes_per_element`), and the attention mass a
+  "lenient" cache would replace by summaries (a miss uses the region's summary
+  for that token and fetches the page for the next one)
+
+The trace format is documented next to the writer in `src/llama-lod.cpp`.

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -45,6 +46,8 @@ bool llama_lod_params::parse(const std::string & spec, std::string & err) {
             else if (key == "route_norm_query")   { route_norm_query   = std::stoi(val) != 0; }
             else if (key == "open_all")           { open_all           = std::stoi(val) != 0; }
             else if (key == "stats")              { stats              = std::stoi(val) != 0; }
+            else if (key == "trace")              { trace              = val; }
+            else if (key == "trace_every")        { trace_every        = std::max(1, std::stoi(val)); }
             else if (key == "summary") {
                 if      (val == "mean" || val == "0") { summary = 0; }
                 else if (val == "iso"  || val == "1") { summary = 1; }
@@ -86,6 +89,9 @@ std::string llama_lod_params::to_string() const {
        << ",exact_decode_limit=" << exact_decode_limit << ",route_norm_query=" << route_norm_query
        << ",open_all=" << open_all << ",summary=" << (summary == 0 ? "mean" : summary == 1 ? "iso" : "diag")
        << ",summary_gamma=" << summary_gamma << ",summary_soft=" << summary_soft << ",summary_route=" << summary_route;
+    if (!trace.empty()) {
+        os << ",trace=" << trace << ",trace_every=" << trace_every;
+    }
     return os.str();
 }
 
@@ -172,6 +178,7 @@ struct llama_lod::impl {
     std::vector<llama_lod_layer_op> ops;
     std::vector<lod_stats>          stats;
     std::mutex                      stats_mutex;
+    FILE *                          trace = nullptr; // guarded by stats_mutex
 
     int64_t ubatch_pos0 = 0;
     int64_t ubatch_n    = 0;
@@ -188,9 +195,22 @@ llama_lod::llama_lod(const llama_lod_params & params, int n_layer, int n_head, i
         pimpl->ops[il].lod = this;
         pimpl->ops[il].il  = il;
     }
+    if (!params.trace.empty()) {
+        pimpl->trace = std::fopen(params.trace.c_str(), "wb");
+        if (!pimpl->trace) {
+            GGML_ABORT("LoD: cannot open trace file %s", params.trace.c_str());
+        }
+        // header: magic, version, n_layer, n_head, n_head_kv, chunk_size, local_window
+        const int32_t hdr[8] = { 0x54444f4c /* "LODT" */, 1, n_layer, n_head, n_head_kv,
+                                 params.chunk_size, params.local_window, params.route_count };
+        std::fwrite(hdr, sizeof(hdr), 1, pimpl->trace);
+    }
 }
 
 llama_lod::~llama_lod() {
+    if (pimpl->trace) {
+        std::fclose(pimpl->trace);
+    }
     if (!params.stats) {
         return;
     }
@@ -437,6 +457,11 @@ static void lod_attn_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
 
     double n_jobs = 0, n_lod = 0, n_exact = 0, n_coarse = 0;
 
+    // trace records of this thread, written under the mutex at the end
+    std::vector<uint8_t> trace_buf;
+    std::vector<float>   reg_m, reg_s; // per opened region: running max and sum of exp(logit - max)
+    std::vector<int>     open_list;
+
     for (int64_t job = ith; job < n * H; job += nth) {
         const int64_t t = job / H;
         const int     h = (int) (job % H);
@@ -448,6 +473,12 @@ static void lod_attn_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
         // online softmax
         float m = -std::numeric_limits<float>::infinity(), s = 0.0f;
         std::fill(acc.begin(), acc.end(), 0.0f);
+        // logsumexp of the closed summaries and of sink + local window, for the trace
+        float closed_m = -std::numeric_limits<float>::infinity(), closed_s = 0.0f;
+        float local_m  = -std::numeric_limits<float>::infinity(), local_s  = 0.0f;
+        auto lse_add = [](float & lm, float & ls, float x) {
+            if (x > lm) { ls = ls * std::exp(lm - x) + 1.0f; lm = x; } else { ls += std::exp(x - lm); }
+        };
         // adds exp(logit) * value (a summary's count is folded into its logit)
         auto add = [&](float logit, const float * value) {
             if (logit > m) {
@@ -463,7 +494,9 @@ static void lod_attn_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
         auto add_key = [&](int64_t p) {
             const float * kp = L.k.data() + ((size_t) p * nkv + kvh) * dk;
             const float * vp = L.v.data() + ((size_t) p * nkv + kvh) * dv;
-            add(dot(qv.data(), kp, dk) * scale, vp);
+            const float logit = dot(qv.data(), kp, dk) * scale;
+            add(logit, vp);
+            return logit;
         };
 
         const bool dense = !L.lod_ready || pos + 1 <= P.exact_decode_limit;
@@ -523,24 +556,57 @@ static void lod_attn_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
                 }
             }
 
+            const bool tracing = lod.pimpl->trace && pos % P.trace_every == 0;
+            open_list.clear(); reg_m.clear(); reg_s.clear();
             for (int r = 0; r < R; ++r) {
                 if (opened[r]) {
+                    float rm = -std::numeric_limits<float>::infinity(), rs = 0.0f;
                     for (int32_t p : hs.members[r]) {
-                        add_key(p);
+                        const float logit = add_key(p);
+                        if (tracing) { lse_add(rm, rs, logit); }
                     }
                     n_exact += hs.members[r].size();
+                    if (tracing) { open_list.push_back(r); reg_m.push_back(rm); reg_s.push_back(rs); }
                 } else {
                     const float inv = 1.0f / hs.count[r];
                     const float * vs = hs.vsum.data() + (size_t) r * dv;
                     for (int d = 0; d < dv; ++d) { mean_v[d] = vs[d] * inv; }
                     add(coarse[r], mean_v.data());
+                    if (tracing) { lse_add(closed_m, closed_s, coarse[r]); }
                     n_coarse += 1;
                 }
             }
             // sink and local window
-            add_key(0);
+            {
+                const float logit = add_key(0);
+                if (tracing) { lse_add(local_m, local_s, logit); }
+            }
             for (int64_t p = L.coverage + 1; p <= pos; ++p) {
-                add_key(p);
+                const float logit = add_key(p);
+                if (tracing) { lse_add(local_m, local_s, logit); }
+            }
+            if (tracing) {
+                // record: int32 pos, int16 layer, int16 head, int32 n_regions, int32 coverage,
+                // int32 n_open, float closed_share, float local_share,
+                // then n_open x { int32 region, int32 count, float share }
+                // shares are fractions of this query's (LoD) attention mass
+                const float inv_s = 1.0f / s;
+                const float closed_share = closed_s * std::exp(closed_m - m) * inv_s;
+                const float local_share  = local_s  * std::exp(local_m  - m) * inv_s;
+                const int32_t hdr_i[2] = { (int32_t) pos, (int32_t) ((op->il & 0xffff) | (h << 16)) };
+                const int32_t hdr_j[3] = { R, (int32_t) L.coverage, (int32_t) open_list.size() };
+                const float   hdr_f[2] = { closed_share, local_share };
+                auto put = [&](const void * p, size_t nb) {
+                    const uint8_t * b = (const uint8_t *) p;
+                    trace_buf.insert(trace_buf.end(), b, b + nb);
+                };
+                put(hdr_i, sizeof(hdr_i)); put(hdr_j, sizeof(hdr_j)); put(hdr_f, sizeof(hdr_f));
+                for (size_t i = 0; i < open_list.size(); ++i) {
+                    const int r = open_list[i];
+                    const int32_t rc[2] = { r, (int32_t) hs.members[r].size() };
+                    const float share = reg_s[i] * std::exp(reg_m[i] - m) * inv_s;
+                    put(rc, sizeof(rc)); put(&share, sizeof(share));
+                }
             }
             n_exact += 1 + (pos - L.coverage);
             n_lod += 1;
@@ -553,6 +619,10 @@ static void lod_attn_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
         }
     }
 
+    if (!trace_buf.empty()) {
+        std::lock_guard<std::mutex> lock(lod.pimpl->stats_mutex);
+        std::fwrite(trace_buf.data(), 1, trace_buf.size(), lod.pimpl->trace);
+    }
     if (P.stats) {
         std::lock_guard<std::mutex> lock(lod.pimpl->stats_mutex);
         auto & st = lod.pimpl->stats[op->il];
