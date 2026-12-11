@@ -115,6 +115,9 @@ llama_model_lfm3::graph<decision>::graph(const llm_graph_params & params) :
 
         q = build_rope(q, inp_pos, il);
         k = build_rope(k, inp_pos, il);
+        cb(q, "Qcur", il);
+        cb(k, "Kcur", il);
+        cb(v, "Vcur", il);
 
         ggml_tensor * attn_out = build_attn(inp_attn,
                 NULL, NULL,

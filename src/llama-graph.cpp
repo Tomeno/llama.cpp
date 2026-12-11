@@ -3857,24 +3857,37 @@ static ggml_tensor * build_attn_iswa_impl(
     const bool store_kv = !use_kv_cur || hparams.n_layer_kv_from_start >= 0;
 
     // optionally store to KV cache
+    ggml_tensor * k_cpy = nullptr;
+    ggml_tensor * v_cpy = nullptr;
+
     if (store_kv && k_cur) {
         const auto & k_idxs = is_swa ? inp->get_k_idxs_swa() : inp->get_k_idxs();
 
-        ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
+        k_cpy = mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il);
+        ggml_build_forward_expand(gf, k_cpy);
     }
 
     if (store_kv && v_cur) {
         const auto & v_idxs = is_swa ? inp->get_v_idxs_swa() : inp->get_v_idxs();
 
-        ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
+        v_cpy = mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il);
+        ggml_build_forward_expand(gf, v_cpy);
     }
 
     ggml_tensor * q = q_cur;
     ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
 
-    ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
-            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+    ggml_tensor * cur;
+    if (cparams.lod && !is_swa && !use_kv_cur) {
+        // Level-of-Detail attention (CPU reference) on the full-attention layers only
+        GGML_ASSERT(bias == nullptr && sinks == nullptr && !k_rot && !v_rot && k_cpy && v_cpy &&
+                    "LoD: attention biases, sinks, KV rotation and shared KV layers are not supported");
+        cur = static_cast<llama_lod *>(cparams.lod)->build_attn(ctx0, q, k, v, k_cpy, v_cpy, kq_scale, il);
+    } else {
+        cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
+                mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+    }
     gctx.cb(cur, "kqv_out", il);
 
     if (v_rot) {

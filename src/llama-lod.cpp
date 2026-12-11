@@ -210,7 +210,7 @@ llama_lod::~llama_lod() {
 }
 
 void llama_lod::begin_ubatch(const llama_ubatch & ubatch) {
-    GGML_ASSERT(ubatch.n_pos == 1 && "LoD: multi-dimensional positions are not supported");
+    // multi-section (M-RoPE) positions: the first n_tokens entries are the sequential positions
     GGML_ASSERT(ubatch.n_seqs_unq <= 1 && "LoD: one sequence per context");
     const int64_t pos0 = ubatch.pos[0];
     for (uint32_t i = 1; i < ubatch.n_tokens; ++i) {
