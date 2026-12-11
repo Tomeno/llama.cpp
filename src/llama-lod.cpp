@@ -201,7 +201,7 @@ llama_lod::llama_lod(const llama_lod_params & params, int n_layer, int n_head, i
             GGML_ABORT("LoD: cannot open trace file %s", params.trace.c_str());
         }
         // header: magic, version, n_layer, n_head, n_head_kv, chunk_size, local_window
-        const int32_t hdr[8] = { 0x54444f4c /* "LODT" */, 1, n_layer, n_head, n_head_kv,
+        const int32_t hdr[8] = { 0x54444f4c /* "LODT" */, 2, n_layer, n_head, n_head_kv,
                                  params.chunk_size, params.local_window, params.route_count };
         std::fwrite(hdr, sizeof(hdr), 1, pimpl->trace);
     }
@@ -588,8 +588,10 @@ static void lod_attn_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
             if (tracing) {
                 // record: int32 pos, int16 layer, int16 head, int32 n_regions, int32 coverage,
                 // int32 n_open, float closed_share, float local_share,
-                // then n_open x { int32 region, int32 count, float share }
-                // shares are fractions of this query's (LoD) attention mass
+                // then n_open x { int32 region, int32 count, float share, float est_share }
+                // shares are fractions of this query's (LoD) attention mass; est_share is what the
+                // region's summary (its coarse logit) predicts it would have carried, i.e. the
+                // estimate a runtime has before reading the region's exact keys
                 const float inv_s = 1.0f / s;
                 const float closed_share = closed_s * std::exp(closed_m - m) * inv_s;
                 const float local_share  = local_s  * std::exp(local_m  - m) * inv_s;
@@ -604,8 +606,9 @@ static void lod_attn_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
                 for (size_t i = 0; i < open_list.size(); ++i) {
                     const int r = open_list[i];
                     const int32_t rc[2] = { r, (int32_t) hs.members[r].size() };
-                    const float share = reg_s[i] * std::exp(reg_m[i] - m) * inv_s;
-                    put(rc, sizeof(rc)); put(&share, sizeof(share));
+                    const float sh[2] = { reg_s[i] * std::exp(reg_m[i] - m) * inv_s,
+                                          std::exp(coarse[r] - m) * inv_s };
+                    put(rc, sizeof(rc)); put(sh, sizeof(sh));
                 }
             }
             n_exact += 1 + (pos - L.coverage);

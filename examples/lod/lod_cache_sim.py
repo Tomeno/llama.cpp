@@ -39,17 +39,18 @@ def read_trace(path: str):
     hdr = struct.unpack_from("<8i", data, 0)
     if hdr[0] != 0x54444F4C:
         sys.exit(f"{path}: not a LoD trace")
-    meta = dict(n_layer=hdr[2], n_head=hdr[3], n_head_kv=hdr[4], chunk_size=hdr[5],
+    version = hdr[1]
+    meta = dict(version=version, n_layer=hdr[2], n_head=hdr[3], n_head_kv=hdr[4], chunk_size=hdr[5],
                 local_window=hdr[6], route_count=hdr[7])
     off = 32
     recs = []
     rec_hdr = struct.Struct("<ii3i2f")
-    ent = struct.Struct("<iif")
+    ent = struct.Struct("<iif" if version < 2 else "<iiff")
     n = len(data)
     while off < n:
         pos, lh, R, cov, n_open, closed, local = rec_hdr.unpack_from(data, off)
         off += rec_hdr.size
-        opens = [ent.unpack_from(data, off + i * ent.size) for i in range(n_open)]
+        opens = [ent.unpack_from(data, off + i * ent.size)[:3] for i in range(n_open)]
         off += n_open * ent.size
         recs.append((pos, lh & 0xFFFF, lh >> 16, R, cov, closed, local, opens))
     return meta, recs
