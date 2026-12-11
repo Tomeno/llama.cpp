@@ -66,3 +66,12 @@ quality at full scale.
 
 `--check` opens every region, which must reproduce dense attention up to
 rounding.
+
+### Closed-region mass estimate
+
+The paper scores a closed region with `s(q, mean k) + log n`, a Jensen lower
+bound on its true log-mass `log sum_i exp(s(q, k_i))`. `--summary diag|full`
+adds the second-order term `v = Var(s)/2 = scale^2 q^T Cov(k) q / 2` from the
+diagonal or full key covariance of each region. The term overshoots the true
+gap for high-variance regions, so it can be damped: `--summary-gamma g` uses
+`g * v`, and `--summary-soft c` uses `v / (1 + v/c)`.
