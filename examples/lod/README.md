@@ -75,3 +75,51 @@ adds the second-order term `v = Var(s)/2 = scale^2 q^T Cov(k) q / 2` from the
 diagonal or full key covariance of each region. The term overshoots the true
 gap for high-variance regions, so it can be damped: `--summary-gamma g` uses
 `g * v`, and `--summary-soft c` uses `v / (1 + v/c)`.
+
+## 3. LoD inside llama.cpp (CPU reference)
+
+`src/llama-lod.{h,cpp}` implements the two-tier LoD frontier with the decode
+schedule of the paper's reference engine, as two ggml custom ops per layer
+(one updates the regions, one computes attention). It is enabled per context
+with the `LLAMA_LOD` environment variable:
+
+```bash
+LLAMA_LOD=1                                  # paper settings
+LLAMA_LOD="scale=0.125"                      # scaled-down settings
+LLAMA_LOD="local_window=1024,route_count=16" # any override
+LLAMA_LOD="open_all=1"                       # open every region: equals dense attention
+```
+
+Keys: `chunk_size`, `local_window`, `state_growth`, `state_min_size`,
+`route_count`, `max_region_size`, `exact_decode_limit`, `route_norm_query`,
+`open_all`, `stats` and `scale` (as in `lod_eval.py`).
+
+Limitations: CPU only, one sequence per context with consecutive positions,
+no KV cache edits, flash attention required (`-fa on`), and a ubatch must not
+cross a chunk boundary (use `-ub` equal to the chunk size, 256 by default).
+
+## 4. End-to-end comparison: KL divergence
+
+`llama-lod-kld` loads a model once and runs a dense and a LoD context over
+the same tokens in lockstep. For each scored position it reports
+`KL(dense || LoD)` of the next-token distributions, top-1 agreement and the
+perplexity of both.
+
+```bash
+LOD_KLD_SPEC=1 LOD_KLD_NTOK=16384 ./build/bin/llama-lod-kld \
+  -m Llama-3.2-1B-Instruct-Q8_0.gguf -f wikitext-2-raw/wiki.test.raw \
+  -c 16384 -b 256 -ub 256 -fa on
+```
+
+| Variable | Meaning |
+|---|---|
+| `LOD_KLD_SPEC` | LoD settings (`LLAMA_LOD` syntax; `0` runs two dense contexts) |
+| `LOD_KLD_NTOK` | tokens to evaluate |
+| `LOD_KLD_START` | first scored position (default: where LoD starts, `exact_decode_limit`) |
+| `LOD_KLD_EVERY` | print running results every this many tokens |
+| `LOD_KLD_DENSE_NOFA` | run the dense context without flash attention |
+
+`LOD_KLD_SPEC=0 LOD_KLD_DENSE_NOFA=1` measures the numeric noise between
+llama.cpp's two dense attention paths, a floor for any LoD comparison: for
+Llama-3.2-1B Q8_0 it is a mean KL of about 5e-4, the same as between
+`LLAMA_LOD=open_all=1` and dense attention.
