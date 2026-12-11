@@ -1,0 +1,68 @@
+# Level-of-Detail attention experiments
+
+Tools for evaluating [Level of Detail (LoD) Attention](https://arxiv.org/abs/2612.06330)
+on models run by llama.cpp, before LoD itself is implemented in ggml.
+
+The workflow is offline: run a long prompt through a model once, save every
+layer's post-RoPE Q, K and V, then replay attention on those tensors with the
+paper's PyTorch reference engine and compare it against dense attention.
+
+## 1. Dump Q/K/V
+
+```bash
+cmake --build build --target llama-lod-dump
+LOD_DUMP_DIR=dumps/wt16k LOD_DUMP_NTOK=16384 \
+  ./build/bin/llama-lod-dump -m Llama-3.2-1B-Instruct-Q8_0.gguf \
+  -f wikitext-2-raw/wiki.test.raw -c 16384 -b 2048 -ub 512 -fa on
+```
+
+Environment variables:
+
+| Variable | Meaning |
+|---|---|
+| `LOD_DUMP_DIR` | output directory (default `lod-dump`) |
+| `LOD_DUMP_NTOK` | truncate the tokenized prompt to this many tokens |
+| `LOD_DUMP_LAYERS` | comma-separated layers to dump (default: all) |
+| `LOD_DUMP_OUT` | also dump llama.cpp's attention output, to validate the replay |
+
+Files: `meta.json`, `tokens.i32`, and `{q,k,v,o}_<layer>.f32` as row-major
+float32 `[n_tokens, n_heads, head_dim]`. A 16K-token dump of Llama-3.2-1B is
+about 3.2 GB.
+
+## 2. Replay attention with LoD
+
+`lod_eval.py` needs `torch` and a checkout of
+[featherless-ai/LoD-paper](https://github.com/featherless-ai/LoD-paper)
+(`--lod-repo`, or the `LOD_PAPER_DIR` environment variable, pointing at its
+`language-lod` directory).
+
+```bash
+python3 examples/lod/lod_eval.py dumps/wt16k --path both            # paper settings
+python3 examples/lod/lod_eval.py dumps/wt16k --check                # must match dense
+python3 examples/lod/lod_eval.py dumps/wt1k --scale 0.0625          # scaled-down toy
+```
+
+It reports the per-row relative L2 error of LoD against dense attention for
+each layer:
+
+* `decode`: builds the LoD cache for the first `N - D` tokens, as prefill does,
+  then decodes the last `D` tokens (`--decode-tokens`) one at a time.
+* `prefill`: evaluates one later prefill block of `--prefill-block` queries
+  with LoD over the remote prefix.
+
+Every setting of the paper's `PytorchLODConfig` can be overridden
+(`--local-window`, `--chunk-size`, `--prefill-block-size`, `--prefill-lookback`,
+`--state-growth-factor`, `--state-min-size`, `--route-count`,
+`--max-region-size`, `--page-size`, `--exact-decode-limit`), and `--mode`
+selects `two-tier` or `three-tier-bf16`.
+
+`--scale s` multiplies every context-length setting by `s` and the region
+growth factor by `sqrt(s)`. A context of `s * N` tokens then has the same
+ratios as the paper's defaults at `N`: the same share of exact local tokens,
+the same number of keys per region and the same number of routed regions.
+The model's own attention locality does not scale with it, so the scaled-down
+settings overstate the error; use them to compare variants, not to predict
+quality at full scale.
+
+`--check` opens every region, which must reproduce dense attention up to
+rounding.
