@@ -39,6 +39,9 @@ struct lod_dump_state {
     std::vector<int64_t> o_ubatch; // same for the attention output
     std::vector<uint8_t> host;
     std::vector<float>   out;
+    // geometry observed from the dumped tensors (the model's n_embd/n_head is not
+    // the head size for every architecture, e.g. Qwen3.5)
+    int64_t q_heads = 0, kv_heads = 0, head_dim = 0;
 };
 
 static bool parse_name(const char * name, char & kind, int & il) {
@@ -114,6 +117,8 @@ static bool cb_eval(ggml_tensor * t, bool ask, void * user_data) {
 
     const bool    two_d = ggml_n_dims(t) == 2;
     const int64_t d = t->ne[0], h = two_d ? 1 : t->ne[1], n = two_d ? t->ne[1] : t->ne[2];
+    if (kind == 'q') { st->q_heads = h; st->head_dim = d; }
+    if (kind == 'k') { st->kv_heads = h; }
     const size_t  nb1 = two_d ? 0 : t->nb[1], nb2 = two_d ? t->nb[1] : t->nb[2];
     st->out.resize((size_t) d * h * n);
     size_t o = 0;
@@ -224,8 +229,10 @@ int main(int argc, char ** argv) {
         std::fprintf(f,
             "{\"n_tokens\": %zu, \"n_layer\": %d, \"n_head\": %d, \"n_head_kv\": %d, "
             "\"head_dim\": %d, \"n_embd\": %d}\n",
-            tokens.size(), llama_model_n_layer(model), llama_model_n_head(model),
-            llama_model_n_head_kv(model), llama_model_n_embd(model) / llama_model_n_head(model),
+            tokens.size(), llama_model_n_layer(model),
+            st.q_heads  ? (int) st.q_heads  : llama_model_n_head(model),
+            st.kv_heads ? (int) st.kv_heads : llama_model_n_head_kv(model),
+            st.head_dim ? (int) st.head_dim : llama_model_n_embd(model) / llama_model_n_head(model),
             llama_model_n_embd(model));
         std::fclose(f);
     }
