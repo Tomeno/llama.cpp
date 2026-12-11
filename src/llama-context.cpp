@@ -4,6 +4,7 @@
 #include "llama-arch.h"
 #include "llama-graph.h"
 #include "llama-impl.h"
+#include "llama-lod.h"
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
@@ -607,6 +608,15 @@ llama_context::llama_context(
 
         if (cparams.moe_cache_size > 0) {
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
+        }
+
+        lod = llama_lod_from_env(model.hparams.n_layer(), model.hparams.n_head(), model.hparams.n_head_kv(),
+                                 model.hparams.n_embd_head_k(), model.hparams.n_embd_head_v());
+        if (lod) {
+            if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_ENABLED) {
+                throw std::runtime_error("LLAMA_LOD requires flash attention to be enabled (-fa on)");
+            }
+            cparams.lod = lod.get();
         }
 
         sched_reserve();
@@ -1893,6 +1903,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         res->set_inputs(&ubatch);
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+    }
+
+    if (lod) {
+        lod->begin_ubatch(ubatch);
     }
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);

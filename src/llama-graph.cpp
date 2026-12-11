@@ -1,6 +1,7 @@
 #include "llama-graph.h"
 
 #include "llama-impl.h"
+#include "llama-lod.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
 #include "llama-batch.h"
@@ -3547,6 +3548,8 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * q = q_cur;
     ggml_tensor * k;
     ggml_tensor * v;
+    ggml_tensor * k_cpy = nullptr;
+    ggml_tensor * v_cpy = nullptr;
 
     if (cparams.training) {
         GGML_ASSERT(mctx_cur->get_n_kv() == n_tokens);
@@ -3558,8 +3561,10 @@ ggml_tensor * llm_graph_context::build_attn(
             const auto & k_idxs = inp->get_k_idxs();
             const auto & v_idxs = inp->get_v_idxs();
 
-            ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
-            ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
+            k_cpy = mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il);
+            v_cpy = mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il);
+            ggml_build_forward_expand(gf, k_cpy);
+            ggml_build_forward_expand(gf, v_cpy);
         }
 
         k = mctx_cur->get_k(ctx0, il);
@@ -3569,8 +3574,16 @@ ggml_tensor * llm_graph_context::build_attn(
     const auto & kq_mask = inp->self_attn_mask.raw;
     const auto & kv_rows = inp->self_attn_mask.rows;
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
-            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+    ggml_tensor * cur;
+    if (cparams.lod && !cparams.training) {
+        // Level-of-Detail attention (CPU reference): replaces the dense attention of this layer
+        GGML_ASSERT(kq_b == nullptr && sinks == nullptr && !inp->self_k_rot[il] && !inp->self_v_rot[il] &&
+                    "LoD: attention biases, sinks and KV rotation are not supported");
+        cur = static_cast<llama_lod *>(cparams.lod)->build_attn(ctx0, q, k, v, k_cpy, v_cpy, kq_scale, il);
+    } else {
+        cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
+                mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+    }
     cb(cur, "kqv_out", il);
 
     if (inp->self_v_rot[il]) {

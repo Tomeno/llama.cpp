@@ -1,0 +1,195 @@
+// lod-kld: compare Level-of-Detail attention with dense attention end to end.
+//
+// Loads a model once and runs two contexts over the same tokens in lockstep:
+// one with dense attention and one with LoD (LLAMA_LOD, see src/llama-lod.h).
+// For every scored position it computes the KL divergence KL(dense || LoD) of
+// the next-token distributions, whether the top-1 tokens agree, and the
+// negative log-likelihood of the actual next token under both, so the
+// perplexities come for free.
+//
+// Environment:
+//   LOD_KLD_SPEC   LoD settings for the LoD context (default "1": paper settings)
+//   LOD_KLD_NTOK   number of tokens to evaluate (default: the context size)
+//   LOD_KLD_START  first scored position (default: exact_decode_limit of the spec,
+//                  i.e. where LoD starts to differ from dense attention)
+//   LOD_KLD_EVERY  print running results every this many tokens (default 1024)
+//   LOD_KLD_DENSE_NOFA  if set, the dense context runs without flash attention;
+//                  with LOD_KLD_SPEC=0 this measures the numeric noise between the
+//                  two attention implementations as a baseline
+//
+// Use -c for the context size, -ub/-b for the ubatch (it must not cross a LoD
+// chunk boundary: use the chunk size, 256 by default) and -fa on.
+
+#include "arg.h"
+#include "common.h"
+#include "log.h"
+#include "llama.h"
+
+#include <algorithm>
+#include <clocale>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+#ifdef _WIN32
+static void set_env(const char * k, const char * v) { _putenv_s(k, v ? v : ""); }
+#else
+static void set_env(const char * k, const char * v) { if (v) { setenv(k, v, 1); } else { unsetenv(k); } }
+#endif
+
+struct log_softmax {
+    std::vector<double> lp;
+    void compute(const float * logits, int n) {
+        lp.resize(n);
+        double mx = -INFINITY;
+        for (int i = 0; i < n; ++i) { mx = std::max(mx, (double) logits[i]); }
+        double s = 0;
+        for (int i = 0; i < n; ++i) { s += std::exp(logits[i] - mx); }
+        const double lse = mx + std::log(s);
+        for (int i = 0; i < n; ++i) { lp[i] = logits[i] - lse; }
+    }
+    int argmax() const { return (int) (std::max_element(lp.begin(), lp.end()) - lp.begin()); }
+};
+
+struct running {
+    double n = 0, kl = 0, kl2 = 0, kl_max = 0, top1 = 0, nll_dense = 0, nll_lod = 0;
+    std::vector<double> kls;
+    void print(const char * tag) const {
+        std::vector<double> s = kls;
+        std::sort(s.begin(), s.end());
+        auto q = [&](double f) { return s.empty() ? 0.0 : s[std::min(s.size() - 1, (size_t) (f * s.size()))]; };
+        const double mean = kl / std::max(1.0, n);
+        const double se   = std::sqrt(std::max(0.0, kl2 / std::max(1.0, n) - mean * mean) / std::max(1.0, n));
+        LOG("%s n=%6.0f  KLD mean %.6f +- %.6f  median %.6f  p99 %.6f  max %.6f  top1 %.4f  "
+            "PPL dense %.4f  LoD %.4f\n",
+            tag, n, mean, se, q(0.5), q(0.99), kl_max, top1 / std::max(1.0, n),
+            std::exp(nll_dense / std::max(1.0, n)), std::exp(nll_lod / std::max(1.0, n)));
+    }
+};
+
+int main(int argc, char ** argv) {
+    std::setlocale(LC_NUMERIC, "C");
+
+    common_params params;
+    common_init();
+    if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_COMMON)) {
+        return 1;
+    }
+
+    const char * spec_env  = std::getenv("LOD_KLD_SPEC");
+    const std::string spec = spec_env ? spec_env : "1";
+
+    llama_backend_init();
+    llama_numa_init(params.numa);
+    params.warmup = false;
+
+    // dense context (and the model)
+    const std::string saved = std::getenv("LLAMA_LOD") ? std::getenv("LLAMA_LOD") : "";
+    set_env("LLAMA_LOD", nullptr);
+    const auto fa_type = params.flash_attn_type;
+    if (std::getenv("LOD_KLD_DENSE_NOFA")) {
+        params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    }
+    auto init = common_init_from_params(params);
+    params.flash_attn_type = fa_type;
+    llama_model   * model     = init->model();
+    llama_context * ctx_dense = init->context();
+    if (!model || !ctx_dense) {
+        LOG_ERR("failed to load the model\n");
+        return 1;
+    }
+
+    // LoD context, sharing the model
+    set_env("LLAMA_LOD", spec.c_str());
+    llama_context * ctx_lod = llama_init_from_model(model, common_context_params_to_llama(params));
+    set_env("LLAMA_LOD", saved.empty() ? nullptr : saved.c_str());
+    if (!ctx_lod) {
+        LOG_ERR("failed to create the LoD context\n");
+        return 1;
+    }
+
+    const llama_vocab * vocab = llama_model_get_vocab(model);
+    const int n_vocab = llama_vocab_n_tokens(vocab);
+    std::vector<llama_token> tokens = common_tokenize(ctx_dense, params.prompt, llama_vocab_get_add_bos(vocab), true);
+    const int n_ctx = (int) llama_n_ctx(ctx_dense);
+    int n_tok = std::min<int>((int) tokens.size(), n_ctx);
+    if (const char * s = std::getenv("LOD_KLD_NTOK")) {
+        n_tok = std::min(n_tok, std::atoi(s));
+    }
+    tokens.resize(n_tok);
+
+    int start = 2048; // paper exact_decode_limit
+    {
+        // honour exact_decode_limit= and scale= in the spec, like llama_lod_params::parse
+        const auto p = spec.find("exact_decode_limit=");
+        const auto ps = spec.find("scale=");
+        if (p != std::string::npos) {
+            start = std::atoi(spec.c_str() + p + 19);
+        } else if (ps != std::string::npos) {
+            start = (int) std::lround(2048 * std::atof(spec.c_str() + ps + 6));
+        }
+    }
+    if (const char * s = std::getenv("LOD_KLD_START")) {
+        start = std::atoi(s);
+    }
+    int every = 1024;
+    if (const char * s = std::getenv("LOD_KLD_EVERY")) {
+        every = std::max(1, std::atoi(s));
+    }
+    LOG("lod-kld: %d tokens, scoring positions %d..%d, LoD spec '%s'\n", n_tok, start, n_tok - 2, spec.c_str());
+
+    const int n_batch = (int) llama_n_ubatch(ctx_dense);
+    running total;
+    log_softmax a, b;
+    int next_report = start + every;
+
+    for (int i0 = 0; i0 < n_tok - 1; i0 += n_batch) {
+        const int n = std::min(n_batch, n_tok - 1 - i0);
+        for (llama_context * ctx : { ctx_dense, ctx_lod }) {
+            common_batch batch(ctx);
+            for (int i = 0; i < n; ++i) {
+                batch.add(tokens[i0 + i], i0 + i, 0, i0 + i >= start);
+            }
+            if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                LOG_ERR("decode failed at %d\n", i0);
+                return 1;
+            }
+        }
+        int out = 0;
+        for (int i = 0; i < n; ++i) {
+            const int pos = i0 + i;
+            if (pos < start) {
+                continue;
+            }
+            a.compute(llama_get_logits_ith(ctx_dense, out), n_vocab);
+            b.compute(llama_get_logits_ith(ctx_lod,   out), n_vocab);
+            ++out;
+            double kl = 0;
+            for (int v = 0; v < n_vocab; ++v) {
+                kl += std::exp(a.lp[v]) * (a.lp[v] - b.lp[v]);
+            }
+            kl = std::max(kl, 0.0);
+            const llama_token next = tokens[pos + 1];
+            total.n         += 1;
+            total.kl        += kl;
+            total.kl2       += kl * kl;
+            total.kl_max     = std::max(total.kl_max, kl);
+            total.top1      += a.argmax() == b.argmax();
+            total.nll_dense -= a.lp[next];
+            total.nll_lod   -= b.lp[next];
+            total.kls.push_back(kl);
+        }
+        if (i0 + n >= next_report) {
+            total.print(("[" + std::to_string(i0 + n) + "]").c_str());
+            next_report += every;
+        }
+    }
+    total.print("final");
+
+    llama_free(ctx_lod);
+    init.reset();
+    llama_backend_free();
+    return 0;
+}
