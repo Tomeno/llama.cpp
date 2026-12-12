@@ -631,7 +631,8 @@ llama_context::llama_context(
             }
         }
         lod = llama_lod_from_env(model.hparams.n_layer(), lod_n_head, lod_n_head_kv,
-                                 model.hparams.n_embd_head_k(), model.hparams.n_embd_head_v(), cparams.n_ctx, lod_buft);
+                                 model.hparams.n_embd_head_k(), model.hparams.n_embd_head_v(), cparams.n_ctx, lod_buft,
+                                 params.type_k, params.type_v);
         if (lod) {
             if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_ENABLED) {
                 throw std::runtime_error("LLAMA_LOD requires flash attention to be enabled (-fa on)");

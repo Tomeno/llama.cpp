@@ -66,6 +66,10 @@ struct llama_lod_params {
     // gpu: where the exact kernel reads the opened regions' members: 0 the KV cache in VRAM, 1 a copy of the
     // archived K/V rows in pinned host memory (zero-copy over PCIe; the sink and local window stay in VRAM)
     int32_t     archive        = 0;
+    // gpu: 1 = the LoD layers' KV cache lives in pinned host memory (kv=host, read by the KV cache
+    // constructor); the GPU keeps a ring of the most recent positions (written from k_cur/v_cur) and
+    // reads older positions zero-copy
+    int32_t     kv             = 0;
     // layers using LoD (the others keep dense attention), e.g. "layers=0-9:20-21"; empty: all
     std::vector<std::pair<int, int>> layers;
     // per-layer route_count overrides, e.g. "rc_layers=0-21/32:22-43/8" (gpu implementation)
@@ -98,7 +102,8 @@ struct llama_lod {
     // layer_buft: for the GPU implementation, the buffer type of each LoD layer's state (nullptr: not a LoD layer);
     // empty for the CPU reference
     llama_lod(const llama_lod_params & params, int n_layer, int n_head, int n_head_kv, int head_dim_k, int head_dim_v,
-              int64_t n_ctx = 0, const std::vector<ggml_backend_buffer_type_t> & layer_buft = {});
+              int64_t n_ctx = 0, const std::vector<ggml_backend_buffer_type_t> & layer_buft = {},
+              ggml_type type_k = GGML_TYPE_F16, ggml_type type_v = GGML_TYPE_F16);
     ~llama_lod();
 
     const llama_lod_params params;
@@ -121,7 +126,8 @@ struct llama_lod {
     // views; k_cpy/v_cpy: the nodes that store the ubatch into the cache (for ordering).
     // returns [dv * n_head, n_tokens]
     ggml_tensor * build_attn(ggml_context * ctx, ggml_tensor * q, ggml_tensor * k, ggml_tensor * v,
-                             ggml_tensor * k_cpy, ggml_tensor * v_cpy, float scale, int il);
+                             ggml_tensor * k_cpy, ggml_tensor * v_cpy, float scale, int il,
+                             ggml_tensor * k_cur = nullptr, ggml_tensor * v_cur = nullptr);
 
     struct impl;
     std::unique_ptr<impl> pimpl;
@@ -129,11 +135,13 @@ struct llama_lod {
 private:
     bool use_gpu = false;
     ggml_tensor * build_attn_gpu(ggml_context * ctx, ggml_tensor * q, ggml_tensor * k, ggml_tensor * v,
-                                 ggml_tensor * k_cpy, ggml_tensor * v_cpy, float scale, int il);
+                                 ggml_tensor * k_cpy, ggml_tensor * v_cpy, float scale, int il,
+                                 ggml_tensor * k_cur, ggml_tensor * v_cur);
     void update_gpu();
 };
 
 // returns nullptr when LLAMA_LOD is not set
 // layer_buft: see llama_lod::llama_lod; used when impl resolves to gpu (auto: any LoD layer has a non-host buffer type)
 std::unique_ptr<llama_lod> llama_lod_from_env(int n_layer, int n_head, int n_head_kv, int head_dim_k, int head_dim_v,
-                                              int64_t n_ctx = 0, const std::vector<ggml_backend_buffer_type_t> & layer_buft = {});
+                                              int64_t n_ctx = 0, const std::vector<ggml_backend_buffer_type_t> & layer_buft = {},
+              ggml_type type_k = GGML_TYPE_F16, ggml_type type_v = GGML_TYPE_F16);

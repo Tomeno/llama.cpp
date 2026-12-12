@@ -218,6 +218,14 @@ llama_kv_cache::llama_kv_cache(
             buft = ggml_backend_dev_buffer_type(dev);
 
             dev_name = ggml_backend_dev_name(dev);
+
+            // LoD attention with kv=host: the cache lives in pinned host memory, the GPU keeps a window
+            // (see llama-lod.h)
+            const char * lod_env = std::getenv("LLAMA_LOD");
+            if (lod_env && std::strstr(lod_env, "kv=host") && ggml_backend_dev_host_buffer_type(dev)) {
+                buft = ggml_backend_dev_host_buffer_type(dev);
+                dev_name = "pinned host (LoD kv=host)";
+            }
         }
 
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);

@@ -9,9 +9,13 @@
 //   3 c     F32 [R_max, n_q, H]: q . (mean key of region r), unscaled
 //   4 cv    F32 [R_max, n_q, H]: q^2 . (key variance of region r), or NULL (no summary correction)
 //   5 meta  I32 [R_max + 1 + n_mem, n_kv_head]: CSR offsets of the regions' members, then the members (positions)
-//   6 dyn   I32 [8]: pos0 of the ubatch, coverage (positions 1..coverage are in regions), R, LoD ready, then two
-//           64-bit pointers (0 if none): pinned host copies of the archived K and V rows, read for the opened members
-//   7, 8    the K/V cache stores of this ubatch (ordering only)
+//   6 dyn   I32 [12]: pos0 of the ubatch, coverage (positions 1..coverage are in regions), R, LoD ready, then two
+//           64-bit pointers (0 if none) to K and V rows in pinned host memory, then the ring size W:
+//           W == 0: k/v are the full cache; opened members are read from the host rows if there are any
+//           W >  0: k/v are a ring of the last W positions (row p % W); older positions come from the host rows
+//           (the whole cache lives there, kv=host)
+//   7, 8    the K/V cache stores of this ubatch (ordering only); with a ring (W > 0) and no host pointers:
+//           the full K/V cache views (in VRAM, same row layout), read for positions outside the ring
 // dst F32 [row, n_q, H], row = lod_attn_row(R_max, D, n_split) (see below), per (token, head):
 //   [0, R_max)        weight exp(coarse_r - M) of every closed region (0 for opened and unused regions)
 //   [R_max, R_max+D)  exact part of the attention numerator, scaled by exp(-M)
@@ -228,6 +232,7 @@ static __global__ void __launch_bounds__(LOD_NT) lod_route_kernel(
 template <int D, ggml_type TK, ggml_type TV>
 static __global__ void __launch_bounds__(LOD_X_NT) lod_exact_kernel(
         const char * __restrict__ q, const char * __restrict__ k, const char * __restrict__ v,
+        const char * __restrict__ k_old, const char * __restrict__ v_old,
         const int32_t * __restrict__ meta, const int32_t * __restrict__ dyn, float * __restrict__ dst, const lod_attn_params p) {
     constexpr int DL = D / WARP_SIZE;
     const int t = blockIdx.x, h = blockIdx.y, split = blockIdx.z, tid = threadIdx.x, lane = tid % WARP_SIZE, warp = tid / WARP_SIZE;
@@ -269,8 +274,10 @@ static __global__ void __launch_bounds__(LOD_X_NT) lod_exact_kernel(
     unsigned long long ak, av;
     memcpy(&ak, dyn + 4, sizeof(ak));
     memcpy(&av, dyn + 6, sizeof(av));
-    const char * kmem = ak ? (const char *) ak + (int64_t) kvh*p.nbk1 : kbase;
-    const char * vmem = av ? (const char *) av + (int64_t) kvh*p.nbv1 : vbase;
+    const int64_t W      = dyn[8];
+    const char * kmem = ak ? (const char *) ak + (int64_t) kvh*p.nbk1 : (W > 0 ? k_old + (int64_t) kvh*p.nbk1 : kbase);
+    const char * vmem = av ? (const char *) av + (int64_t) kvh*p.nbv1 : (W > 0 ? v_old + (int64_t) kvh*p.nbv1 : vbase);
+    const int64_t ring_lo = (int64_t) dyn[0] + p.n_q - W; // the ring holds positions >= ring_lo
 
     float m = -INFINITY, s = 0.0f;
     float acc[DL];
@@ -299,9 +306,17 @@ static __global__ void __launch_bounds__(LOD_X_NT) lod_exact_kernel(
         float kr[LOD_ILP][DL], vr[LOD_ILP][DL];
 #pragma unroll
         for (int j = 0; j < LOD_ILP; ++j) {
-            const int64_t pj = ps[j] < 0 ? 0 : ps[j];
-            const char * krow = (arch[j] ? kmem : kbase) + pj*p.nbk2;
-            const char * vrow = (arch[j] ? vmem : vbase) + pj*p.nbv2;
+            const int64_t pj = ps[j] < 0 ? (W > 0 ? ring_lo + W - 1 : 0) : ps[j];
+            const char * krow;
+            const char * vrow;
+            if (W > 0) {
+                const bool in_ring = pj >= ring_lo;
+                krow = in_ring ? kbase + (pj % W)*p.nbk2 : kmem + pj*p.nbk2;
+                vrow = in_ring ? vbase + (pj % W)*p.nbv2 : vmem + pj*p.nbv2;
+            } else {
+                krow = (arch[j] ? kmem : kbase) + pj*p.nbk2;
+                vrow = (arch[j] ? vmem : vbase) + pj*p.nbv2;
+            }
 #pragma unroll
             for (int x = 0; x < DL; ++x) {
                 kr[j][x] = lod_load<TK>(krow, lane + WARP_SIZE*x);
@@ -477,7 +492,9 @@ static void lod_attn_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
     CUDA_CHECK(cudaGetLastError());
 
     lod_exact_kernel<D, TK, TV><<<dim3(p.n_q, p.H, p.n_split), LOD_X_NT, 0, stream>>>(
-        (const char *) q->data, (const char *) k->data, (const char *) v->data, meta, dyn, out, p);
+        (const char *) q->data, (const char *) k->data, (const char *) v->data,
+        dst->src[7] ? (const char *) dst->src[7]->data : nullptr, dst->src[8] ? (const char *) dst->src[8]->data : nullptr,
+        meta, dyn, out, p);
     CUDA_CHECK(cudaGetLastError());
 
     lod_combine_kernel<<<dim3(p.n_q, p.H, 1), LOD_NT, (size_t) p.R_max, stream>>>(dyn, out, p);
