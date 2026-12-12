@@ -241,7 +241,7 @@ void read_row(const ggml_tensor * t, int64_t i1, int64_t i2, float * out) {
 struct lod_gpu_layer {
     bool active = false;
     ggml_tensor * kc   = nullptr; // F16 [dk, R_max, n_kv_head] region mean keys
-    ggml_tensor * vc   = nullptr; // F16 [dv, R_max, n_kv_head] region mean values
+    ggml_tensor * vct  = nullptr; // F16 [R_max, dv, n_kv_head] region mean values, transposed
     ggml_tensor * kvar = nullptr; // F32 [dk, R_max, n_kv_head] per-dimension key variance (summary=diag)
     ggml_tensor * meta = nullptr; // I32 [R_max + 1 + n_ctx, n_kv_head] CSR offsets, then the members
     ggml_tensor * dyn  = nullptr; // I32 [12] pos0, coverage, R, ready, host pointers of K and V (or 0), ring size W (or 0)
@@ -322,7 +322,7 @@ llama_lod::llama_lod(const llama_lod_params & params, int n_layer, int n_head, i
             auto & G = pimpl->gpu_layers[il];
             G.active = true;
             G.kc   = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, dk, pimpl->R_max, n_head_kv);
-            G.vc   = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, dv, pimpl->R_max, n_head_kv);
+            G.vct  = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, pimpl->R_max, dv, n_head_kv);
             G.kvar = params.summary == 2 ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, dk, pimpl->R_max, n_head_kv) : nullptr;
             G.meta = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, pimpl->R_max + 1 + n_ctx, n_head_kv);
             G.dyn  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 12);
@@ -805,12 +805,14 @@ void llama_lod::update_gpu() {
             }
             ggml_fp32_to_fp16_row(f32.data(), f16.data(), (int64_t) R * dk);
             ggml_backend_tensor_set(G.kc, f16.data(), (size_t) h * G.kc->nb[2], (size_t) R * dk * sizeof(ggml_fp16_t));
+            f32.assign((size_t) R_max * dv, 0.0f);
+            f16.resize(f32.size());
             for (int r = 0; r < R; ++r) {
                 const float inv = 1.0f / hs.count[r];
-                for (int d = 0; d < dv; ++d) { f32[(size_t) r * dv + d] = hs.vsum[(size_t) r * dv + d] * inv; }
+                for (int d = 0; d < dv; ++d) { f32[(size_t) d * R_max + r] = hs.vsum[(size_t) r * dv + d] * inv; }
             }
-            ggml_fp32_to_fp16_row(f32.data(), f16.data(), (int64_t) R * dv);
-            ggml_backend_tensor_set(G.vc, f16.data(), (size_t) h * G.vc->nb[2], (size_t) R * dv * sizeof(ggml_fp16_t));
+            ggml_fp32_to_fp16_row(f32.data(), f16.data(), (int64_t) R_max * dv);
+            ggml_backend_tensor_set(G.vct, f16.data(), (size_t) h * G.vct->nb[2], (size_t) R_max * dv * sizeof(ggml_fp16_t));
             if (G.kvar) {
                 ggml_backend_tensor_set(G.kvar, hs.kvar.data(), (size_t) h * G.kvar->nb[2], (size_t) R * dk * sizeof(float));
             }
@@ -1255,8 +1257,7 @@ ggml_tensor * llama_lod::build_attn_gpu(ggml_context * ctx, ggml_tensor * q, ggm
 
     // closed summaries: mean_v^T . weights, then (exact + summaries) / denominator
     ggml_tensor * w     = ggml_view_3d(ctx, out, R_max, n_q, H, out->nb[1], out->nb[2], 0);
-    ggml_tensor * vct   = ggml_cont(ctx, ggml_transpose(ctx, G.vc)); // [R_max, dv, n_kv_head]
-    ggml_tensor * numer = ggml_mul_mat(ctx, vct, w);                 // [dv, n_q, H]
+    ggml_tensor * numer = ggml_mul_mat(ctx, G.vct, w);               // [dv, n_q, H]
     ggml_tensor * acc   = ggml_view_3d(ctx, out, dv, n_q, H, out->nb[1], out->nb[2], R_max * sizeof(float));
     ggml_tensor * den   = ggml_view_3d(ctx, out, 1,  n_q, H, out->nb[1], out->nb[2], (R_max + dv) * sizeof(float));
     ggml_tensor * res   = ggml_div(ctx, ggml_add(ctx, numer, acc), den); // [dv, n_q, H]

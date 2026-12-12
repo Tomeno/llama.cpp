@@ -105,3 +105,76 @@ The underestimate depends mostly on region size (x1.13 for 1-3 members, x3.2
 for 64+). The corrected estimate ranks slightly better (Spearman 0.911 -> 0.927
 at 16K; 4-6% less lost mass at equal reads) and a threshold set on 16K for 0.2%
 lost mass keeps 0.19% on 32K (raw estimate: 0.25%).
+
+# LoD GPU implementation (RTX A4000 16 GB, CUDA)
+
+KL as above, from `llama-lod-kld` (prompt logits, ubatch 256 unless noted). The
+GPU path runs the LoD layers in the CUDA op `ggml_internal_lod_attn`; the host
+updates the regions between ubatches (see README section 3).
+
+## Validation (Qwen3.5-0.8B, 8K, Q8_0 KV)
+
+| Setting | KL | Notes |
+|---|---|---|
+| open_all | 6.8e-4 | equals dense up to F16 summaries / KV noise |
+| paper | 0.0067-0.0071 | CPU reference 0.0069; varies with region assignment order |
+| best (rc16, diag 0.5, summary_route) | 0.0026 | CPU sweep: 0.0027 |
+| paper, ubatch 1024 / 2048 | 0.0049 / 0.0035 | a ubatch uses its first token's coverage: wider exact window |
+| paper / best at 32K | 0.0129 / 0.0053 | |
+
+kv=host, archive=host, the GPU assignment hints and the tiled prompt kernels
+give the same KL within this run-to-run spread.
+
+## Nanbeige4.3-3B (looped: 22 layers x 2 = 44 KV layers, 48 / 8 heads, head 128)
+
+Noise floor is large: dense flash vs non-flash KL 0.015 mean (max 5.9), and
+open_all 0.027 (median 0.0013). Compare medians and retrieval, not mean KL.
+8K, paper settings on 4 layers at a time: first-loop layers (0-21) KL
+0.02-0.09 (perplexity drops), second loop (22-43) 0.003-0.008; all layers 0.172.
+
+| 8K, ppl dense 68.06 | KL mean | median | ppl |
+|---|---|---|---|
+| paper, layers 22-43 | 0.023 | 0.0045 | 71.3 |
+| best, all layers | 0.108 | 0.0050 | 68.1 |
+| best, layers 22-43 | 0.011 | 0.0027 | 71.6 |
+| rc32 + diag, all layers | 0.072 | 0.0031 | 68.4 |
+| rc_layers first loop 128 / second loop 16 | 0.049 | 0.0035 | 69.7 |
+
+## Retrieval (`llama-lod-gen`, greedy, natural haystacks)
+
+Qwen3.5-0.8B, raw prompts, passkey + multikey at 16K-128K (10 prompts per cell),
+pairs of the same prompt (80 prompts; rc32 60):
+
+| | dense | paper | best | rc32 |
+|---|---|---|---|---|
+| correct, paired | 69 | 59 | 60 | 52 of dense 52 |
+
+Most losses are at 128K (passkey paper 6/10, best 5/10). Variable tracking
+fails even dense and was dropped from the task set.
+
+## Prompt kernels
+
+Nanbeige prompt processing at 8K was 6x slower than dense: the exact kernel ran
+one block per (query, head) over the 600-2800 keys of the sink + local window
+(76% of the time, 106 ms per layer-ubatch at ubatch 2048). With the tile
+kernel (64 queries of a head share the window's K/V tiles, mma.sync m16n8k16,
+softmax and O in registers) that part takes 3.5 ms; the opened members run one
+warp per (query, head).
+
+| Nanbeige pp t/s, Q8_0 KV | dense | LoD before | LoD tiled | prefill=dense |
+|---|---|---|---|---|
+| 8K, ubatch 2048 | 1993 | 314 | 901 | |
+| pp2048 at depth 32K | 657 | ~110 | 310 | 634 |
+
+LoD prompt processing stays slower than dense up to 32K: every query gathers
+its own opened members (a few hundred random rows) and its coarse scores
+(R_max x n_q x H floats for c and cv, 2.3 GB per layer-ubatch at R 2900), with
+no reuse across queries, while flash attention streams the KV once per query
+tile. `prefill=dense` keeps exact prompt processing and uses LoD for decode
+only; the regions are still built during the prompt.
+
+Host state update at 32K (Nanbeige, 2048 new keys): 600 ms -> 300 ms after
+parallel dequant/upload; the GPU assignment hints save 15 s per 16 updates
+over CPU assignment.
+
+Decode at depth 32K (tg32, first sample dropped): dense 19.2 t/s, LoD 39 t/s.
