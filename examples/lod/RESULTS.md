@@ -121,6 +121,8 @@ updates the regions between ubatches (see README section 3).
 | best (rc16, diag 0.5, summary_route) | 0.0026 | CPU sweep: 0.0027 |
 | paper, ubatch 1024 / 2048 | 0.0049 / 0.0035 | a ubatch uses its first token's coverage: wider exact window |
 | paper / best at 32K | 0.0129 / 0.0053 | |
+| paper / best at 64K | 0.0172 / 0.0076 | ppl 13.58 -> 13.93 / 13.78 |
+| paper / best at 128K | 0.0228 / 0.0105 | ppl 12.40 -> 12.73 / 12.58; KL grows ~x1.35 per doubling |
 
 kv=host, archive=host, the GPU assignment hints and the tiled prompt kernels
 give the same KL within this run-to-run spread.
@@ -140,6 +142,10 @@ open_all 0.027 (median 0.0013). Compare medians and retrieval, not mean KL.
 | rc32 + diag, all layers | 0.072 | 0.0031 | 68.4 |
 | rc_layers first loop 128 / second loop 16 | 0.049 | 0.0035 | 69.7 |
 
+At 32K (ppl dense 56.34): best on all layers KL 0.349 (median 0.014, top-1
+agreement 87%, ppl 56.27); best on layers 22-43 KL 0.037 (median 0.0058, top-1
+94%, ppl 61.6). The first loop does not tolerate LoD at long context.
+
 ## Retrieval (`llama-lod-gen`, greedy, natural haystacks)
 
 Qwen3.5-0.8B, raw prompts, passkey + multikey at 16K-128K (10 prompts per cell),
@@ -151,6 +157,20 @@ pairs of the same prompt (80 prompts; rc32 60):
 
 Most losses are at 128K (passkey paper 6/10, best 5/10). Variable tracking
 fails even dense and was dropped from the task set.
+
+Nanbeige4.3-3B, ChatML with thinking off, Q8_0 KV, passkey + multikey, 8 prompts
+per task and length (5 of the 64K prompts exceed the 68608 context and are
+skipped). Mean prompt t/s in parentheses (ubatch 2048, LoD prompt ubatch 512):
+
+| | 16K | 32K | 64K |
+|---|---|---|---|
+| dense | 16/16 (1625) | 16/16 (1098) | 11/11 (685) |
+| paper, prefill=dense | 16/16 (1349) | 16/16 (956) | 11/11 (622) |
+| best, prefill=dense | 16/16 (1330) | 16/16 (948) | 11/11 (617) |
+| best, layers 22-43, LoD prompt | 16/16 (546) | | |
+
+Nanbeige is at the ceiling on these tasks in every mode; harder tasks are
+needed to separate the settings.
 
 ## Prompt kernels
 
