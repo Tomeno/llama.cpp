@@ -76,19 +76,34 @@ diagonal or full key covariance of each region. The term overshoots the true
 gap for high-variance regions, so it can be damped: `--summary-gamma g` uses
 `g * v`, and `--summary-soft c` uses `v / (1 + v/c)`.
 
-## 3. LoD inside llama.cpp (CPU reference)
+## 3. LoD inside llama.cpp (GPU and CPU reference)
 
 `src/llama-lod.{h,cpp}` implements the two-tier LoD frontier with the decode
-schedule of the paper's reference engine, as two ggml custom ops per layer
-(one updates the regions, one computes attention). It is enabled per context
-with the `LLAMA_LOD` environment variable:
+schedule of the paper's reference engine (also for prompt tokens). It is
+enabled per context with the `LLAMA_LOD` environment variable:
 
 ```bash
 LLAMA_LOD=1                                  # paper settings
 LLAMA_LOD="scale=0.125"                      # scaled-down settings
 LLAMA_LOD="local_window=1024,route_count=16" # any override
 LLAMA_LOD="open_all=1"                       # open every region: equals dense attention
+LLAMA_LOD="route_count=16,summary=diag,summary_gamma=0.5,summary_route=1"  # best setting on Qwen3.5
 ```
+
+There are two implementations:
+
+- **GPU** (`impl=gpu`, the default when the KV cache is offloaded). Between
+  ubatches, the host fetches the newly archived K/V rows from the cache,
+  updates the regions (parallel over layers and KV heads) and uploads the region
+  means (F16), key variances, member lists (CSR) and a few scalars to persistent
+  tensors. In the graph, `mul_mat` scores every region mean, and the CUDA internal
+  op `ggml_internal_lod_attn` (`ggml/src/ggml-cuda/lod-attn.cu`) runs three
+  kernels: route (coarse scores, top-K), exact (the sink, local window and
+  opened members, split over several blocks per query in decode) and combine.
+  A second `mul_mat` then adds the closed summaries' mean values. KV cache types: F16, F32,
+  Q8_0, Q5_1; head sizes 64, 128, 256 (K and V equal). CUDA only.
+- **CPU reference** (`impl=cpu`, or when the KV cache is on the host): two ggml
+  custom ops per layer. It is slow, but it supports `trace=` and `summary=iso`.
 
 Keys: `chunk_size`, `local_window`, `state_growth`, `state_min_size`,
 `route_count`, `max_region_size`, `exact_decode_limit`, `route_norm_query`,
@@ -98,11 +113,40 @@ correction: `summary=mean|iso|diag` adds the second-order term
 covariance approximated by its diagonal (`diag`, one vector per region) or its
 trace (`iso`, one number per region), damped by `summary_gamma` and
 `summary_soft` as in `lod_eval.py`; `summary_route=1` also routes by the
-corrected mass.
+corrected mass. Further keys:
 
-Limitations: CPU only, one sequence per context with consecutive positions,
-no KV cache edits, flash attention required (`-fa on`), and a ubatch must not
-cross a chunk boundary (use `-ub` equal to the chunk size, 256 by default).
+| Key | Meaning |
+|---|---|
+| `impl=auto\|cpu\|gpu` | implementation (auto: gpu if the LoD layers' KV cache is on a GPU) |
+| `layers=a-b:c-d` | LoD only on these layers, dense attention elsewhere |
+| `rc_layers=a-b/N:c-d/M` | per-layer `route_count` (gpu) |
+| `archive=gpu\|host` | host: decode reads opened members from a pinned host copy of the archive, zero-copy over PCIe (a prototype of the CPU/GPU split; the KV cache in VRAM is still complete) |
+| `stats=1` | at exit: regions per head, and (gpu) host time of the region updates |
+| `trace=FILE` | route trace (cpu only), see section 5 |
+
+Limitations: one sequence per context with consecutive positions, no KV cache
+edits (the state resets when a ubatch starts at position 0), flash attention
+required (`-fa on`), and a ubatch must not cross a chunk boundary (use `-ub`
+equal to the chunk size, 256 by default). A KV cache rotation (quantized KV) is
+fine: q and k share it. The GPU path supports `route_count` up to 128.
+
+## 3b. Retrieval tests: `llama-lod-gen`, `lod_tasks.py`
+
+`lod_tasks.py` writes passkey, multi-key needle (RULER niah_multikey style) and
+variable-tracking prompts over natural haystacks (random offsets into a text
+file, e.g. wikitext-2 train), as JSONL with the expected answer. Use
+`--chat chatml-nothink` for ChatML models (the answer prefix goes into the
+assistant turn after an empty think block). `llama-lod-gen` loads the model once,
+runs every prompt with greedy decoding under each setting of `LOD_GEN_SPECS`
+(`0` = dense), and writes one JSONL record per (setting, prompt) with the
+output, correctness and the answer's first-token log-probability.
+
+```bash
+python3 examples/lod/lod_tasks.py --text wikitext-2-raw/wiki.train.raw \
+  --lengths 16384,32768,65536 --tasks passkey,multikey --n 10 --out tasks.jsonl
+LOD_GEN_TASKS=tasks.jsonl LOD_GEN_SPECS="0;1" LOD_GEN_OUT=out.jsonl ./build/bin/llama-lod-gen \
+  -m model.gguf -c 70000 -b 2048 -ub 256 -fa on -ngl 99
+```
 
 ## 4. End-to-end comparison: KL divergence
 
