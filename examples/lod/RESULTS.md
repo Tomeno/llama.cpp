@@ -155,7 +155,13 @@ pairs of the same prompt (80 prompts; rc32 60):
 |---|---|---|---|---|
 | correct, paired | 69 | 59 | 60 | 52 of dense 52 |
 
-Most losses are at 128K (passkey paper 6/10, best 5/10). Variable tracking
+Most losses are at 128K, where rc32 (route_count 32, 20 prompts) does not help:
+
+| 128K, 10 + 10 prompts | dense | paper | best | rc32 |
+|---|---|---|---|---|
+| passkey | 8 | 6 | 5 | 6 |
+| multikey | 9 | 6 | 8 | 7 |
+ Variable tracking
 fails even dense and was dropped from the task set.
 
 Nanbeige4.3-3B, ChatML with thinking off, Q8_0 KV, passkey + multikey, 8 prompts
@@ -172,7 +178,7 @@ skipped). Mean prompt t/s in parentheses (ubatch 2048, LoD prompt ubatch 512):
 
 Nanbeige is at the ceiling on these tasks in every mode, even best on all
 layers with LoD prompt processing (32K KL 0.35, see above); harder tasks are
-needed to separate the settings. LoD prompt rows ran 64K-free (ubatch 512).
+needed to separate the settings. The LoD prompt rows skip 64K (ubatch 512).
 
 ## Prompt kernels
 
@@ -199,4 +205,12 @@ Host state update at 32K (Nanbeige, 2048 new keys): 600 ms -> 300 ms after
 parallel dequant/upload; the GPU assignment hints save 15 s per 16 updates
 over CPU assignment.
 
-Decode at depth 32K (tg32, first sample dropped): dense 19.2 t/s, LoD 39 t/s.
+Nanbeige decode and prompt speed at depth (llama-bench, Q8_0 KV, pp2048 / tg32, ubatch 2048, mean of 3 runs with the first dropped; LoD with prefill=dense):
+
+| depth | dense pp | dense tg | best pp | best tg | paper pp | paper tg |
+|---|---|---|---|---|---|---|
+| 16K | 1046 | 28.9 | 1050 | 31.5 | 1133 | 42.7 |
+| 32K | 661 | 19.4 | 668 | 27.1 | 688 | 39.0 |
+| 64K | 381 | 11.3 | 383 | 22.8 | 381 | 35.5 |
+
+Decode with LoD stays nearly flat with depth (paper 42.7 -> 35.5 t/s) while dense falls 2.6x; at 64K paper decodes 3.1x and best 2.0x faster than dense. The first tg sample of each LoD run is slow (0.25-2 t/s): it includes the host region build for the whole depth.
