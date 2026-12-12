@@ -342,12 +342,20 @@ def attend(P, h, q, K, V, pos, coverage, scale, force=None):
         if P.oracle in ("value", "both"):
             vmean = vnum / mass[:, None]
     lc = coarse[closed]
+    bias = None
+    if closed.any():
+        # log of estimated over exact total mass of the closed regions
+        own = h.owner[1:coverage + 1]
+        cl = closed[own]
+        if cl.any():
+            la = (K[1:coverage + 1][cl].double() @ q64) * scale
+            bias = float(torch.logsumexp(lc, 0) - torch.logsumexp(la, 0))
     m = torch.maximum(le.max(), lc.max() if len(lc) else le.max())
     we, wc = (le - m).exp(), (lc - m).exp()
     s = we.sum() + wc.sum()
     out = (we @ V[exact_pos].double() + wc @ vmean[closed]) / s
     wc_full = torch.where(closed, (coarse - m).exp() / s, torch.zeros_like(coarse))
-    return out, dict(rank=rank, opened=opened, exact_pos=exact_pos, we=we / s, wc_full=wc_full)
+    return out, dict(bias=bias, rank=rank, opened=opened, exact_pos=exact_pos, we=we / s, wc_full=wc_full)
 
 
 def needle_positions(dump_dir, vocab_path, text):
@@ -413,6 +421,8 @@ def run_layer(P, dump_dir, il, needle, q_eval, dev):
                 hx = hx | h.outl[heavy]
             res["heavy_open"] += float(w[heavy][hx].sum())
             res["n_exact"] += len(det["exact_pos"])
+            if det["bias"] is not None:
+                res.setdefault("bias", []).append(det["bias"])
             res["n_q"] += 1
             res["heavy_n"] += len(heavy)
             if p == n_tok - 1 and needle_t is not None:
@@ -491,7 +501,7 @@ def main():
         all_err.append(e.ravel())
         print(f"layer {r['layer']:2d} R={r['regions']} split={r['n_split']} max_size={r['max_size']} "
               f">max={r['n_over_max']} heavy {r['heavy_open'] / max(r['heavy_tot'], 1e-12):.3f} "
-              f"err mean {e.mean():.4f} last {e[:, -1].mean():.4f} exact {r['n_exact'] / max(r['n_q'], 1):.0f}", flush=True)
+              f"err mean {e.mean():.4f} last {e[:, -1].mean():.4f} bias {np.mean(r.get('bias', [0])):+.3f} exact {r['n_exact'] / max(r['n_q'], 1):.0f}", flush=True)
         for hd in r["heads"]:
             regs = " ".join(f"[{x['n_needle']}/{x['size']} rk{x['rank']}{'*' if x['opened'] else ''}]" for x in hd["regions"])
             print(f"   qh{hd['qh']} needle dense {hd['dense_needle']:.3f} lod {hd['lod_needle']:.3f}  {regs}")
@@ -501,8 +511,10 @@ def main():
     print(f"exact keys per query {nx:.0f}")
     if P.group_union:
         nu = sum(r.get("n_union", 0) for r in results) / max(sum(r.get("n_uq", 0) for r in results), 1)
-        print(f"keys read per kv head (group union) {nu:.0f}, per-head reads {nx * meta['n_head'] / meta['n_head_kv']:.0f}")
+        print(f"keys read per kv head (group union) {nu:.0f}")
     print(f"heavy keys {hn}, dense mass {ht:.3f}, in opened regions {ho:.3f} ({ho / max(ht, 1e-12):.3f})")
+    ab = np.concatenate([np.array(r.get("bias", [])) for r in results])
+    print(f"closed mass log bias mean {ab.mean():+.4f} median {np.median(ab):+.4f}")
     print(f"all err mean {e.mean():.4f} p50 {np.median(e):.4f} p99 {np.quantile(e, 0.99):.4f}")
     if P.json:
         Path(P.json).write_text(json.dumps(results))

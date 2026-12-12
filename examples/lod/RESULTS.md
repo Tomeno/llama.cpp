@@ -373,3 +373,26 @@ Decode (llama-bench tg32, mean of 2 after a dropped first run; diag gamma 1.0, r
 2B KL at 128K for the same settings: rc16 0.00551, rc32 0.00294, rc64 0.00178, rc128 0.00119. The cost of more
 routed regions is the gather of their members in `lod_exact_kernel` (one pass per query head, no reuse across the
 GQA group). The top-K loop is now a radix select (2% at rc64); route_count 128 overflowed the routing scratch, fixed.
+
+### route_err, gamma, and GQA group union
+
+`route_err=1` on the GPU (summary_gamma 1.0): 2B base KL rc16 0.00237 (32K) and 0.00444 (128K, routed 0.00551),
+rc32 at 128K 0.00261 (0.00294), rc64 at 32K 0.00082 (0.00084). Nanbeige layers 22-43 at 32K: 0.0336 with
+summary_gamma 0.5 (best routed 0.0371), 0.0412 with 1.0. It opens smaller regions, so decode is also faster:
+Nanbeige 64K rc16 24.7 t/s (23.4), rc32 18.2 (17.5), rc64 12.8 (12.4).
+
+Mass gamma: 2B 32K routed 0.5 / 0.75 / 1.0 = 0.00305 / 0.00281 / 0.00284; Nanbeige 22-43 = 0.0371 / 0.0376 /
+0.0483. In the replay (Nanbeige 64K multikey, layers 22/28/34/40) the log bias of the estimated closed mass is
+-0.73 (mean only), -0.40 (0.5), -0.23 (0.75), -0.03 (1.0): gamma 1.0 is unbiased on average, but the late layers
+turn positive (+0.08, +0.10) and the error tail grows. Overestimated closed mass seems to cost more than
+underestimated mass (weight moves from the exact keys to blurred region means); 0.75 is near the best on both models.
+
+Group union (replay, same Nanbeige layers, diag 0.75, ranked by expected error): every query head of a KV group
+attends the union of the group's routed regions, so a key is read once per KV head instead of once per query head.
+
+| routing | keys read per KV head | err mean | err p99 |
+|---|---|---|---|
+| rc16 per query head | 3361 x 6 = 20166 | 0.0503 | 0.273 |
+| rc16, group union | 6721 | 0.0442 | 0.244 |
+| rc32 per query head | 6365 x 6 = 38190 | 0.0417 | 0.235 |
+| rc64 per query head | 11298 x 6 = 67788 | 0.0331 | 0.196 |
