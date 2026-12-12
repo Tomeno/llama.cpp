@@ -263,6 +263,8 @@ The split gamma is a gain on Qwen (-13 to -17%) but not on Nanbeige, where the r
 KL (errors compounding over 44 layers) disagree; rebalancing helps Nanbeige's second loop (-13%). Qwen 128K
 retrieval with best + rebalance=3: 12/20 (best 13, dense 17); 20 prompts cannot resolve one-prompt differences.
 `rebalance` costs 44-150 ms per rebalance at 2-8K for Qwen's 6 layers (3 passes, GPU assignment, host means).
+Qwen 128K with summary_gamma 1.0, route_gamma 0.5: KL 0.00912, with rebalance=3 0.00898; retrieval 13/20 with
+or without rebalance (best 13, dense 17). passkey-1, passkey-7 and multikey-5 fail in every LoD setting.
 
 Nanbeige per-position KL (8K wikitext, Q8_0 KV, `LOD_KLD_DUMP`), with the shift of the true-token NLL:
 
