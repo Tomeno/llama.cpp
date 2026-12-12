@@ -318,3 +318,21 @@ All 20 prompts with `prefill=dense` (ubatch 2048): paper 19/20 (as dense), best 
 route_gamma 0.5 + rebalance=3 18/20. passkey-5 and multikey-2 pass; the one new loss (multikey-7, best and
 split gamma) takes a distractor's number at the first decoded digit (Qwen tokenizes ' ' and each digit apart, so the
 dense prefill only gives the space; the digits are all LoD decode). multikey-4 fails in every mode, dense too.
+
+### Outlier keys exact vs more routed regions (replay)
+
+`lod_replay.py --outliers N` takes the N members farthest from each region's mean out of the summary and always
+attends them exactly. 2B base, wikitext 32K, 6 attention layers, last 16 queries, diag summary + summary routing:
+
+| setting | exact keys / query | err mean | err p99 |
+|---|---|---|---|
+| route_count 16, gamma 1.0, route gamma 0.5 | 2353 | 0.0298 | 0.148 |
+| + 1 outlier per region | 4587 | 0.0263 | 0.132 |
+| + 2 outliers per region | 6831 | 0.0239 | 0.121 |
+| route_count 32 (gamma 0.5) | 3540 | 0.0241 | 0.114 |
+| route_count 64 | 5396 | 0.0141 | 0.063 |
+| route_count 128 | 8265 | 0.0077 | 0.033 |
+| route_count 256 | 12459 | 0.0033 | 0.017 |
+
+Outliers by distance cost about one key per region and fix little; opening more regions is 2-3x better per
+exact key. The error halves with each doubling of route_count.

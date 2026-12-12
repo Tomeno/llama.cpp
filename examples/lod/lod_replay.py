@@ -12,6 +12,7 @@ Experiments on the region construction:
                                   mean member cosine below C) in two by 2-means on key directions
   --resist A                      a new key joins the region with the best cos - A * ln(size)
   --rebalance N                   N spherical k-means passes over all keys after the prompt
+  --outliers N                    per region, the N members farthest from the mean leave the summary and are exact
   --route-bound                   route by the q.k upper bound from per-dim key min/max
 """
 
@@ -202,6 +203,31 @@ def rebalance(P, h, K, V, coverage):
     h.join(own, K[pos], V[pos], pos)
 
 
+def pick_outliers(P, h, K, V, coverage):
+    """Take the P.outliers members farthest from their region mean out of the summary; they are always exact."""
+    dev = K.device
+    pos = torch.arange(1, coverage + 1, device=dev)
+    own = h.owner[pos]
+    mean = h.view("ksum") / h.view("count")[:, None]
+    dist = (K[pos].double() - mean[own]).pow(2).sum(1)
+    order = torch.argsort(-dist, stable=True)
+    order = order[torch.argsort(own[order], stable=True)]
+    start = torch.zeros(h.R + 1, dtype=torch.long, device=dev)
+    start[1:] = torch.cumsum(torch.bincount(own, minlength=h.R), 0)
+    rank = torch.empty_like(order)
+    rank[order] = torch.arange(len(order), device=dev) - start[own[order]]
+    sel = pos[(rank < P.outliers) & (h.view("count")[own] > 1)]
+    h.outl = torch.zeros(h.owner.numel(), dtype=torch.bool, device=dev)
+    h.outl[sel] = True
+    r = h.owner[sel]
+    k64 = K[sel].double()
+    h.ksum.index_add_(0, r, -k64)
+    h.ksq.index_add_(0, r, -k64 * k64)
+    h.vsum.index_add_(0, r, -V[sel].double())
+    h.count.index_add_(0, r, -torch.ones_like(r, dtype=torch.float64))
+    return len(sel)
+
+
 def target_of(P, total):
     rounded = (total + P.chunk_size - 1) // P.chunk_size * P.chunk_size
     return max(0, max(0, rounded - P.local_window) - 1)
@@ -227,12 +253,18 @@ def build(P, K, V, n_tok):
     if P.rebalance:
         for i, h in enumerate(heads):
             rebalance(P, h, Kh[i], Vh[i], coverage)
+    for i, h in enumerate(heads):
+        h.outl = None
+        if P.outliers:
+            pick_outliers(P, h, Kh[i], Vh[i], coverage)
     return heads, coverage, n_split, Kh, Vh
 
 
 def attend(P, h, q, K, V, pos, coverage, scale):
     """LoD attention of one query against one KV head's state."""
-    cnt = h.view("count")
+    cnt0 = h.view("count")
+    empty = cnt0 < 0.5
+    cnt = cnt0.clamp_min(1.0)
     mean = h.view("ksum") / cnt[:, None]
     q64 = q.double()
     d = (mean @ q64) * scale
@@ -256,6 +288,8 @@ def attend(P, h, q, K, V, pos, coverage, scale):
     route = d / qr + logn + (rcorr / qr if P.summary_route else 0)
     if P.route_bound:
         route = torch.maximum(h.view("kmax") * q, h.view("kmin") * q).sum(1).double() * scale / qr
+    route = route.masked_fill(empty, -torch.inf)
+    coarse = coarse.masked_fill(empty, -torch.inf)
     order = torch.sort(-route, stable=True).indices
     rank = torch.empty_like(order)
     rank[order] = torch.arange(len(order), device=order.device)
@@ -263,11 +297,14 @@ def attend(P, h, q, K, V, pos, coverage, scale):
     top = order[:min(P.route_count, h.R)]
     opened[top[cnt[top] <= P.max_region_size]] = True
     dev = q.device
+    sel = opened[h.owner[1:coverage + 1]]
+    if h.outl is not None:
+        sel = sel | h.outl[1:coverage + 1]
     exact_pos = torch.cat([torch.zeros(1, dtype=torch.long, device=dev),
-                           torch.nonzero(opened[h.owner[1:coverage + 1]]).squeeze(1) + 1,
+                           torch.nonzero(sel).squeeze(1) + 1,
                            torch.arange(coverage + 1, pos + 1, device=dev)])
     le = (K[exact_pos].double() @ q64) * scale
-    closed = ~opened
+    closed = ~opened & ~empty
     vmean = h.view("vsum") / cnt[:, None]
     if P.oracle:
         # exact log-mass and attention-weighted value of every region
@@ -321,7 +358,7 @@ def run_layer(P, dump_dir, il, needle, q_eval, dev):
     res = dict(layer=il, coverage=coverage, regions=[h.R for h in heads], n_split=n_split,
                max_size=[int(h.view("count").max()) for h in heads],
                n_over_max=[int((h.view("count") > P.max_region_size).sum()) for h in heads],
-               err=[], heads=[], heavy_tot=0.0, heavy_open=0.0, heavy_n=0)
+               err=[], heads=[], heavy_tot=0.0, heavy_open=0.0, heavy_n=0, n_exact=0, n_q=0)
     needle_t = torch.as_tensor(needle, device=dev) if needle is not None else None
     for qh in range(nh):
         kvh = qh // g
@@ -335,7 +372,12 @@ def run_layer(P, dump_dir, il, needle, q_eval, dev):
             errs.append(float((out - ref).norm() / ref.norm().clamp_min(1e-12)))
             heavy = torch.nonzero(w[1:coverage + 1] > P.heavy).squeeze(1) + 1
             res["heavy_tot"] += float(w[heavy].sum())
-            res["heavy_open"] += float(w[heavy][det["opened"][h.owner[heavy]]].sum())
+            hx = det["opened"][h.owner[heavy]]
+            if h.outl is not None:
+                hx = hx | h.outl[heavy]
+            res["heavy_open"] += float(w[heavy][hx].sum())
+            res["n_exact"] += len(det["exact_pos"])
+            res["n_q"] += 1
             res["heavy_n"] += len(heavy)
             if p == n_tok - 1 and needle_t is not None:
                 own = h.owner[needle_t]
@@ -385,6 +427,7 @@ def main():
     ap.add_argument("--route-bound", action="store_true", help="route by the q.k upper bound from per-dim key min/max")
     ap.add_argument("--resist", type=float, default=0.0, help="join score is cos - resist * ln(region size)")
     ap.add_argument("--rebalance", type=int, default=0, help="k-means passes over all keys after the prompt")
+    ap.add_argument("--outliers", type=int, default=0, help="per region, the N members farthest from the mean are always exact")
     ap.add_argument("--oracle", choices=["mass", "value", "both"], help="closed regions use their exact log-mass and/or weighted value")
     ap.add_argument("--heavy", type=float, default=0.01, help="dense weight of a heavy archived key")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -407,12 +450,14 @@ def main():
         all_err.append(e.ravel())
         print(f"layer {r['layer']:2d} R={r['regions']} split={r['n_split']} max_size={r['max_size']} "
               f">max={r['n_over_max']} heavy {r['heavy_open'] / max(r['heavy_tot'], 1e-12):.3f} "
-              f"err mean {e.mean():.4f} last {e[:, -1].mean():.4f}", flush=True)
+              f"err mean {e.mean():.4f} last {e[:, -1].mean():.4f} exact {r['n_exact'] / max(r['n_q'], 1):.0f}", flush=True)
         for hd in r["heads"]:
             regs = " ".join(f"[{x['n_needle']}/{x['size']} rk{x['rank']}{'*' if x['opened'] else ''}]" for x in hd["regions"])
             print(f"   qh{hd['qh']} needle dense {hd['dense_needle']:.3f} lod {hd['lod_needle']:.3f}  {regs}")
     e = np.concatenate(all_err)
     ht, ho, hn = (sum(r[k] for r in results) for k in ("heavy_tot", "heavy_open", "heavy_n"))
+    nx = sum(r["n_exact"] for r in results) / max(sum(r["n_q"] for r in results), 1)
+    print(f"exact keys per query {nx:.0f}")
     print(f"heavy keys {hn}, dense mass {ht:.3f}, in opened regions {ho:.3f} ({ho / max(ht, 1e-12):.3f})")
     print(f"all err mean {e.mean():.4f} p50 {np.median(e):.4f} p99 {np.quantile(e, 0.99):.4f}")
     if P.json:
