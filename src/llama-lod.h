@@ -68,6 +68,17 @@ struct llama_lod_params {
     int32_t     archive        = 0;
     // layers using LoD (the others keep dense attention), e.g. "layers=0-9:20-21"; empty: all
     std::vector<std::pair<int, int>> layers;
+    // per-layer route_count overrides, e.g. "rc_layers=0-21/32:22-43/8" (gpu implementation)
+    struct rc_range { int a, b, rc; };
+    std::vector<rc_range> rc_layers;
+    int route_count_of(int il) const {
+        for (const auto & r : rc_layers) {
+            if (il >= r.a && il <= r.b) {
+                return r.rc;
+            }
+        }
+        return route_count;
+    }
 
     // parse "key=value,key=value"; returns false and sets err on failure
     bool parse(const std::string & spec, std::string & err);

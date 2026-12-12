@@ -71,6 +71,20 @@ bool llama_lod_params::parse(const std::string & spec, std::string & err) {
                     layers.push_back({ a, b });
                 }
             }
+            else if (key == "rc_layers") {
+                rc_layers.clear();
+                std::stringstream ls(val);
+                std::string r;
+                while (std::getline(ls, r, ':')) {
+                    const auto slash = r.find('/');
+                    if (slash == std::string::npos) { err = "rc_layers: expected a-b/N"; return false; }
+                    const std::string range = r.substr(0, slash);
+                    const auto dash = range.find('-');
+                    const int a = std::stoi(range.substr(0, dash));
+                    const int b = dash == std::string::npos ? a : std::stoi(range.substr(dash + 1));
+                    rc_layers.push_back({ a, b, std::stoi(r.substr(slash + 1)) });
+                }
+            }
             else if (key == "archive") {
                 if      (val == "gpu"  || val == "0") { archive = 0; }
                 else if (val == "host" || val == "1") { archive = 1; }
@@ -115,6 +129,12 @@ std::string llama_lod_params::to_string() const {
        << ",open_all=" << open_all << ",summary=" << (summary == 0 ? "mean" : summary == 1 ? "iso" : "diag")
        << ",summary_gamma=" << summary_gamma << ",summary_soft=" << summary_soft << ",summary_route=" << summary_route
        << ",impl=" << (impl < 0 ? "auto" : impl == 0 ? "cpu" : "gpu") << ",archive=" << (archive ? "host" : "gpu");
+    if (!rc_layers.empty()) {
+        os << ",rc_layers=";
+        for (size_t i = 0; i < rc_layers.size(); ++i) {
+            os << (i ? ":" : "") << rc_layers[i].a << "-" << rc_layers[i].b << "/" << rc_layers[i].rc;
+        }
+    }
     if (!layers.empty()) {
         os << ",layers=";
         for (size_t i = 0; i < layers.size(); ++i) {
@@ -1063,7 +1083,7 @@ ggml_tensor * llama_lod::build_attn_gpu(ggml_context * ctx, ggml_tensor * q, ggm
                                        (void *) "ggml_internal_lod_attn");
     int32_t * op = out->op_params + GGML_INTERNAL_OP_PARAMS;
     std::memcpy(op + 0, &scale, sizeof(float));
-    op[1] = params.route_count;
+    op[1] = params.route_count_of(il);
     op[2] = params.max_region_size;
     op[3] = params.exact_decode_limit;
     op[4] = (params.route_norm_query ? 1 : 0) | (params.summary == 2 ? 2 : 0) | (params.summary_route ? 4 : 0) |
