@@ -263,3 +263,22 @@ The split gamma is a gain on Qwen (-13 to -17%) but not on Nanbeige, where the r
 KL (errors compounding over 44 layers) disagree; rebalancing helps Nanbeige's second loop (-13%). Qwen 128K
 retrieval with best + rebalance=3: 12/20 (best 13, dense 17); 20 prompts cannot resolve one-prompt differences.
 `rebalance` costs 44-150 ms per rebalance at 2-8K for Qwen's 6 layers (3 passes, GPU assignment, host means).
+
+Nanbeige per-position KL (8K wikitext, Q8_0 KV, `LOD_KLD_DUMP`), with the shift of the true-token NLL:
+
+| LoD on | KL mean | KL median | PPL (dense 68.06) | median dNLL |
+|---|---|---|---|---|
+| layers 0-21, open_all | 0.031 | 0.0013 | 68.70 | 0.00002 |
+| layers 22-43, open_all | 0.0016 | 0.0009 | 68.31 | 0.00002 |
+| layers 0-21, paper | 0.159 | 0.0050 | 64.55 | -0.0026 |
+| layers 0-21, best | 0.101 | 0.0030 | 65.63 | -0.0010 |
+| layers 22-43, paper | 0.025 | 0.0047 | 71.23 | +0.0025 |
+| layers 22-43, best | 0.0105 | 0.0028 | 71.70 | +0.0065 |
+| all, paper | 0.175 | 0.0094 | 67.81 | 0.0000 |
+| all, best | 0.108 | 0.0052 | 69.28 | +0.0002 |
+
+The first loop amplifies any perturbation (open_all on 0-21 alone reaches mean KL 0.031, max 17): the KL
+outliers are positions where the dense model is confidently wrong (true-token NLL 13-26), and LoD's top outliers
+overlap with those of open_all (log-KL correlation 0.84). LoD on the first loop lowers the PPL, on the second loop
+raises it, by a shift at almost every position; the two cancel on all layers. On Nanbeige the PPL shows the
+direction of LoD's bias, not its fidelity: judge LoD by KL.

@@ -13,6 +13,7 @@
 //   LOD_KLD_START  first scored position (default: exact_decode_limit of the spec,
 //                  i.e. where LoD starts to differ from dense attention)
 //   LOD_KLD_EVERY  print running results every this many tokens (default 1024)
+//   LOD_KLD_DUMP   write "pos kl nll_dense nll_lod top1_same" for every scored position to this file
 //   LOD_KLD_DENSE_NOFA  if set, the dense context runs without flash attention;
 //                  with LOD_KLD_SPEC=0 this measures the numeric noise between the
 //                  two attention implementations as a baseline
@@ -144,6 +145,7 @@ int main(int argc, char ** argv) {
     running total;
     log_softmax a, b;
     int next_report = start + every;
+    FILE * fdump = std::getenv("LOD_KLD_DUMP") ? std::fopen(std::getenv("LOD_KLD_DUMP"), "w") : nullptr;
 
     for (int i0 = 0; i0 < n_tok - 1; i0 += n_batch) {
         const int n = std::min(n_batch, n_tok - 1 - i0);
@@ -180,6 +182,9 @@ int main(int argc, char ** argv) {
             total.nll_dense -= a.lp[next];
             total.nll_lod   -= b.lp[next];
             total.kls.push_back(kl);
+            if (fdump) {
+                std::fprintf(fdump, "%d %.6g %.6g %.6g %d\n", pos, kl, -a.lp[next], -b.lp[next], (int) (a.argmax() == b.argmax()));
+            }
         }
         if (i0 + n >= next_report) {
             total.print(("[" + std::to_string(i0 + n) + "]").c_str());
@@ -187,6 +192,9 @@ int main(int argc, char ** argv) {
         }
     }
     total.print("final");
+    if (fdump) {
+        std::fclose(fdump);
+    }
 
     llama_free(ctx_lod);
     init.reset();
