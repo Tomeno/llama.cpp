@@ -58,6 +58,8 @@ struct llama_lod_params {
     float   summary_gamma      = 1.0f;
     float   summary_soft       = 0.0f;
     bool    summary_route      = false; // also use the corrected mass for routing
+    float   route_gamma        = -1.0f; // gamma of the correction used for routing (< 0: summary_gamma)
+    float   route_gamma_eff() const { return route_gamma < 0.0f ? summary_gamma : route_gamma; }
     // gpu: k-means passes over all archived keys (same region count) once the coverage reaches rebalance_min
     // and grew by rebalance_grow since the last rebalance; fixes the order dependence of the streaming assignment
     int32_t rebalance          = 0;

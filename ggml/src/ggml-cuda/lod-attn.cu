@@ -24,8 +24,8 @@
 // The graph adds mean_v^T . weights and divides by the denominator.
 //
 // op params after GGML_INTERNAL_OP_PARAMS: scale, route_count, max_region_size, exact_decode_limit, flags,
-// summary_gamma, summary_soft, n_split; flags: 1 route_norm_query, 2 diag summary, 4 summary_route, 8 open_all,
-// 16 tile (prompt ubatches: sink + local window in query tiles)
+// summary_gamma, summary_soft, route_gamma; flags: 1 route_norm_query, 2 diag summary, 4 summary_route, 8 open_all,
+// 16 tile (prompt ubatches: sink + local window in query tiles), bits 8+: n_split
 //
 // Kernels: route (coarse scores, top-K), exact (the sink, local window and opened members, split over n_split
 // blocks per query, 4 keys per warp in flight), combine (merge the splits, closed summaries).
@@ -69,6 +69,7 @@ struct lod_attn_params {
     float   scale;
     float   gamma;
     float   soft;
+    float   rgamma;   // gamma of the correction used for routing
     int     route_count;
     int     max_region;
     int     edl;
@@ -230,7 +231,8 @@ static __device__ void lod_route_dev(
             corr = p.gamma * vv;
         }
         orow[r]  = dd + logn + corr; // coarse logit, replaced by the weight in the combine kernel
-        route[r] = dd / qr + logn + ((p.flags & LOD_F_SROUTE) ? corr / qr : 0.0f);
+        const float rcorr = p.gamma != 0.0f ? corr * (p.rgamma / p.gamma) : 0.0f;
+        route[r] = dd / qr + logn + ((p.flags & LOD_F_SROUTE) ? rcorr / qr : 0.0f);
     }
     if (tid == 0) { n_open = 0; }
     __syncthreads();
@@ -969,10 +971,11 @@ void ggml_cuda_internal_lod_attn(ggml_backend_cuda_context & ctx, ggml_tensor * 
     p.route_count = op[1];
     p.max_region  = op[2];
     p.edl         = op[3];
-    p.flags       = op[4];
-    memcpy(&p.gamma, op + 5, sizeof(float));
-    memcpy(&p.soft,  op + 6, sizeof(float));
-    p.n_split   = op[7];
+    p.flags       = op[4] & 0xff;
+    memcpy(&p.gamma,  op + 5, sizeof(float));
+    memcpy(&p.soft,   op + 6, sizeof(float));
+    memcpy(&p.rgamma, op + 7, sizeof(float));
+    p.n_split   = op[4] >> 8;
     p.R_max     = (int) c->ne[0];
     p.D         = (int) q->ne[0];
     p.n_q       = (int) q->ne[2];

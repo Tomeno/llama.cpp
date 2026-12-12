@@ -238,13 +238,22 @@ def attend(P, h, q, K, V, pos, coverage, scale):
     d = (mean @ q64) * scale
     logn = cnt.log()
     corr = torch.zeros_like(d)
-    if P.summary:
+    if P.summary == 3:
+        # full covariance: the exact variance of the region's scores q.k
+        own = h.owner[1:coverage + 1]
+        la = (K[1:coverage + 1].double() @ q64) * scale
+        s1 = torch.zeros(h.R, dtype=torch.float64, device=q.device).index_add_(0, own, la)
+        s2 = torch.zeros(h.R, dtype=torch.float64, device=q.device).index_add_(0, own, la * la)
+        corr = P.summary_gamma * 0.5 * (s2 / cnt - (s1 / cnt) ** 2).clamp_min(0)
+        corr[cnt <= 1] = 0
+    elif P.summary:
         var = (h.view("ksq") / cnt[:, None] - mean * mean).clamp_min(0)
         corr = P.summary_gamma * 0.5 * scale * scale * (var @ (q64 * q64))
         corr[cnt <= 1] = 0
     coarse = d + logn + corr
     qr = math.sqrt(max(float(q64.pow(2).mean()), 1e-12)) if P.route_norm_query else 1.0
-    route = d / qr + logn + (corr / qr if P.summary_route else 0)
+    rcorr = corr if P.route_gamma is None or P.summary_gamma == 0 else corr * (P.route_gamma / P.summary_gamma)
+    route = d / qr + logn + (rcorr / qr if P.summary_route else 0)
     if P.route_bound:
         route = torch.maximum(h.view("kmax") * q, h.view("kmin") * q).sum(1).double() * scale / qr
     order = torch.sort(-route, stable=True).indices
@@ -259,11 +268,24 @@ def attend(P, h, q, K, V, pos, coverage, scale):
                            torch.arange(coverage + 1, pos + 1, device=dev)])
     le = (K[exact_pos].double() @ q64) * scale
     closed = ~opened
+    vmean = h.view("vsum") / cnt[:, None]
+    if P.oracle:
+        # exact log-mass and attention-weighted value of every region
+        own = h.owner[1:coverage + 1]
+        la = (K[1:coverage + 1].double() @ q64) * scale
+        ma = la.max()
+        ea = (la - ma).exp()
+        mass = torch.zeros(h.R, dtype=torch.float64, device=q.device).index_add_(0, own, ea)
+        vnum = torch.zeros(h.R, V.shape[1], dtype=torch.float64, device=q.device).index_add_(0, own, ea[:, None] * V[1:coverage + 1].double())
+        if P.oracle in ("mass", "both"):
+            coarse = mass.log() + ma
+        if P.oracle in ("value", "both"):
+            vmean = vnum / mass[:, None]
     lc = coarse[closed]
     m = torch.maximum(le.max(), lc.max() if len(lc) else le.max())
     we, wc = (le - m).exp(), (lc - m).exp()
     s = we.sum() + wc.sum()
-    out = (we @ V[exact_pos].double() + wc @ (h.view("vsum")[closed] / cnt[closed, None])) / s
+    out = (we @ V[exact_pos].double() + wc @ vmean[closed]) / s
     wc_full = torch.where(closed, (coarse - m).exp() / s, torch.zeros_like(coarse))
     return out, dict(rank=rank, opened=opened, exact_pos=exact_pos, we=we / s, wc_full=wc_full)
 
@@ -353,15 +375,17 @@ def main():
     ap.add_argument("--route-count", type=int, default=8)
     ap.add_argument("--max-region-size", type=int, default=1024)
     ap.add_argument("--no-route-norm-query", dest="route_norm_query", action="store_false")
-    ap.add_argument("--summary", type=int, default=0, help="0 mean, 2 diag")
+    ap.add_argument("--summary", type=int, default=0, help="0 mean, 2 diag, 3 full covariance")
     ap.add_argument("--summary-gamma", type=float, default=1.0)
     ap.add_argument("--summary-route", action="store_true")
+    ap.add_argument("--route-gamma", type=float, help="gamma of the correction used for routing (default: summary_gamma)")
     ap.add_argument("--best", action="store_true", help="route_count=16,summary=diag,summary_gamma=0.5,summary_route=1")
     ap.add_argument("--split-size", type=int, default=0)
     ap.add_argument("--split-coh", type=float, help="split only regions with mean member cosine below this")
     ap.add_argument("--route-bound", action="store_true", help="route by the q.k upper bound from per-dim key min/max")
     ap.add_argument("--resist", type=float, default=0.0, help="join score is cos - resist * ln(region size)")
     ap.add_argument("--rebalance", type=int, default=0, help="k-means passes over all keys after the prompt")
+    ap.add_argument("--oracle", choices=["mass", "value", "both"], help="closed regions use their exact log-mass and/or weighted value")
     ap.add_argument("--heavy", type=float, default=0.01, help="dense weight of a heavy archived key")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--json")

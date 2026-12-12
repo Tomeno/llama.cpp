@@ -67,6 +67,7 @@ bool llama_lod_params::parse(const std::string & spec, std::string & err) {
             else if (key == "summary_gamma")      { summary_gamma      = std::stof(val); }
             else if (key == "summary_soft")       { summary_soft       = std::stof(val); }
             else if (key == "summary_route")      { summary_route      = std::stoi(val) != 0; }
+            else if (key == "route_gamma")        { route_gamma        = std::stof(val); }
             else if (key == "rebalance")          { rebalance          = std::max(0, std::stoi(val)); }
             else if (key == "rebalance_min")      { rebalance_min      = std::max(1, std::stoi(val)); }
             else if (key == "rebalance_grow")     { rebalance_grow     = std::max(0.0f, std::stof(val)); }
@@ -143,6 +144,7 @@ std::string llama_lod_params::to_string() const {
        << ",exact_decode_limit=" << exact_decode_limit << ",route_norm_query=" << route_norm_query
        << ",open_all=" << open_all << ",tile=" << tile << ",prefill=" << (prefill_dense ? "dense" : "lod") << ",summary=" << (summary == 0 ? "mean" : summary == 1 ? "iso" : "diag")
        << ",summary_gamma=" << summary_gamma << ",summary_soft=" << summary_soft << ",summary_route=" << summary_route
+       << ",route_gamma=" << route_gamma_eff()
        << ",rebalance=" << rebalance << ",rebalance_min=" << rebalance_min << ",rebalance_grow=" << rebalance_grow
        << ",impl=" << (impl < 0 ? "auto" : impl == 0 ? "cpu" : "gpu") << ",archive=" << (archive ? "host" : "gpu") << ",kv=" << (kv ? "host" : "gpu");
     if (!rc_layers.empty()) {
@@ -1257,7 +1259,8 @@ static void lod_attn_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
                     corr = P.summary_gamma * v;
                 }
                 coarse[r] = d + logn + corr;
-                route[r]  = d / qr + logn + (P.summary_route ? corr / qr : 0.0f);
+                const float rcorr = P.summary_gamma != 0.0f ? corr * (P.route_gamma_eff() / P.summary_gamma) : 0.0f;
+                route[r]  = d / qr + logn + (P.summary_route ? rcorr / qr : 0.0f);
             }
             opened.assign(R, 0);
             int n_ranked = 0;
@@ -1464,10 +1467,11 @@ ggml_tensor * llama_lod::build_attn_gpu(ggml_context * ctx, ggml_tensor * q, ggm
     op[2] = params.max_region_size;
     op[3] = params.exact_decode_limit;
     op[4] = (params.route_norm_query ? 1 : 0) | (params.summary == 2 ? 2 : 0) | (params.summary_route ? 4 : 0) |
-            (params.open_all ? 8 : 0) | (params.tile ? 16 : 0);
+            (params.open_all ? 8 : 0) | (params.tile ? 16 : 0) | ((int32_t) n_split << 8);
+    const float route_gamma = params.route_gamma_eff();
     std::memcpy(op + 5, &params.summary_gamma, sizeof(float));
     std::memcpy(op + 6, &params.summary_soft, sizeof(float));
-    op[7] = (int32_t) n_split;
+    std::memcpy(op + 7, &route_gamma, sizeof(float));
     ggml_set_name(out, "lod_attn");
 
     // closed summaries: mean_v^T . weights, then (exact + summaries) / denominator
