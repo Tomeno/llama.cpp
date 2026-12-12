@@ -11,6 +11,7 @@
 //   LOD_DUMP_DIR     output directory
 //   LOD_DUMP_NTOK    truncate the tokenized prompt to this many tokens
 //   LOD_DUMP_LAYERS  comma-separated layer indices to dump (default: all)
+//   LOD_DUMP_Q_LAST  write Q only for the last N positions (meta.json: q_first)
 //   LOD_DUMP_OUT     if set, also dump the attention output (o_<layer>.f32,
 //                    [n_tokens, n_heads*head_dim]) to validate offline attention
 
@@ -39,6 +40,8 @@ struct lod_dump_state {
     std::vector<int64_t> o_ubatch; // same for the attention output
     std::vector<uint8_t> host;
     std::vector<float>   out;
+    int64_t pos0   = 0; // position of the first token of the current batch
+    int64_t q_first = 0; // Q rows before this position are not written
     // geometry observed from the dumped tensors (the model's n_embd/n_head is not
     // the head size for every architecture, e.g. Qwen3.5)
     int64_t q_heads = 0, kv_heads = 0, head_dim = 0;
@@ -120,9 +123,10 @@ static bool cb_eval(ggml_tensor * t, bool ask, void * user_data) {
     if (kind == 'q') { st->q_heads = h; st->head_dim = d; }
     if (kind == 'k') { st->kv_heads = h; }
     const size_t  nb1 = two_d ? 0 : t->nb[1], nb2 = two_d ? t->nb[1] : t->nb[2];
-    st->out.resize((size_t) d * h * n);
+    const int64_t r0 = kind == 'q' ? std::min(n, std::max<int64_t>(0, st->q_first - st->pos0)) : 0;
+    st->out.resize((size_t) d * h * (n - r0));
     size_t o = 0;
-    for (int64_t i2 = 0; i2 < n; ++i2) {
+    for (int64_t i2 = r0; i2 < n; ++i2) {
         for (int64_t i1 = 0; i1 < h; ++i1) {
             for (int64_t i0 = 0; i0 < d; ++i0) {
                 const uint8_t * p = data + i0 * t->nb[0] + i1 * nb1 + i2 * nb2;
@@ -207,11 +211,19 @@ int main(int argc, char ** argv) {
         return 1;
     }
     LOG_INF("%s: evaluating %zu tokens\n", __func__, tokens.size());
+    if (const char * s = std::getenv("LOD_DUMP_Q_LAST")) {
+        st.q_first = std::max<int64_t>(0, (int64_t) tokens.size() - std::stoll(s));
+    }
 
     const int n_batch = (int) llama_n_batch(ctx);
+    if (st.q_first > 0 && llama_n_ubatch(ctx) != llama_n_batch(ctx)) {
+        LOG_ERR("%s: LOD_DUMP_Q_LAST needs -ub equal to -b\n", __func__);
+        return 1;
+    }
     for (size_t i = 0; i < tokens.size(); i += n_batch) {
         const int n = (int) std::min<size_t>(n_batch, tokens.size() - i);
         common_batch batch = common_batch_get_one(ctx, tokens.data() + i, n);
+        st.pos0 = (int64_t) i;
         if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
             LOG_ERR("%s: failed to eval\n", __func__);
             return 1;
@@ -228,12 +240,12 @@ int main(int argc, char ** argv) {
         FILE * f = std::fopen((st.dir + "/meta.json").c_str(), "w");
         std::fprintf(f,
             "{\"n_tokens\": %zu, \"n_layer\": %d, \"n_head\": %d, \"n_head_kv\": %d, "
-            "\"head_dim\": %d, \"n_embd\": %d}\n",
+            "\"head_dim\": %d, \"n_embd\": %d, \"q_first\": %lld}\n",
             tokens.size(), llama_model_n_layer(model),
             st.q_heads  ? (int) st.q_heads  : llama_model_n_head(model),
             st.kv_heads ? (int) st.kv_heads : llama_model_n_head_kv(model),
             st.head_dim ? (int) st.head_dim : llama_model_n_embd(model) / llama_model_n_head(model),
-            llama_model_n_embd(model));
+            llama_model_n_embd(model), (long long) st.q_first);
         std::fclose(f);
     }
 

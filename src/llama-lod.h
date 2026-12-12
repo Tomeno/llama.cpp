@@ -58,6 +58,11 @@ struct llama_lod_params {
     float   summary_gamma      = 1.0f;
     float   summary_soft       = 0.0f;
     bool    summary_route      = false; // also use the corrected mass for routing
+    // gpu: k-means passes over all archived keys (same region count) once the coverage reaches rebalance_min
+    // and grew by rebalance_grow since the last rebalance; fixes the order dependence of the streaming assignment
+    int32_t rebalance          = 0;
+    int32_t rebalance_min      = 8192;
+    float   rebalance_grow     = 0.25f;
     bool    stats              = false; // print per-layer statistics when the context is freed
     // route trace for paging/cache simulation (examples/lod/lod_cache_sim.py): every LoD query
     // whose position is a multiple of trace_every writes one record to the file named by trace
@@ -140,6 +145,7 @@ private:
                                  ggml_tensor * k_cpy, ggml_tensor * v_cpy, float scale, int il,
                                  ggml_tensor * k_cur, ggml_tensor * v_cur);
     void update_gpu();
+    void rebalance_gpu();
 };
 
 // returns nullptr when LLAMA_LOD is not set
