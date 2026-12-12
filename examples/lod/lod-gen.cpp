@@ -142,7 +142,7 @@ int main(int argc, char ** argv) {
             }
             const auto t1 = std::chrono::steady_clock::now();
 
-            // greedy generation; logprob of the answer's first token at the first step
+            // greedy generation; logprob of the answer's first non-blank token at its step, if the output matches up to there
             std::string out;
             double lp_answer = NAN;
             int pos = (int) toks.size();
@@ -151,16 +151,24 @@ int main(int argc, char ** argv) {
                 // tokenize the answer as it would continue the prompt (with a leading space)
                 ans_toks = common_tokenize(ctx, " " + answer, false, true);
             }
+            size_t ans_k = 0;
+            while (ans_k < ans_toks.size() && common_token_to_piece(ctx, ans_toks[ans_k]).find_first_not_of(" \t\n") == std::string::npos) {
+                ans_k++;
+            }
+            bool on_answer = true;
             for (int step = 0; step < n_new; ++step) {
                 const float * logits = llama_get_logits_ith(ctx, -1);
                 int best = 0;
                 for (int v = 1; v < n_vocab; ++v) {
                     if (logits[v] > logits[best]) { best = v; }
                 }
-                if (step == 0 && !ans_toks.empty()) {
+                if (on_answer && (size_t) step == ans_k && ans_k < ans_toks.size()) {
                     double mx = logits[best], s = 0;
                     for (int v = 0; v < n_vocab; ++v) { s += std::exp(logits[v] - mx); }
-                    lp_answer = logits[ans_toks[0]] - mx - std::log(s);
+                    lp_answer = logits[ans_toks[ans_k]] - mx - std::log(s);
+                }
+                if ((size_t) step < ans_k && best != ans_toks[step]) {
+                    on_answer = false;
                 }
                 if (llama_vocab_is_eog(vocab, best)) {
                     break;
