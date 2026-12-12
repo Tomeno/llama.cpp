@@ -214,3 +214,52 @@ Nanbeige decode and prompt speed at depth (llama-bench, Q8_0 KV, pp2048 / tg32, 
 | 64K | 381 | 11.3 | 383 | 22.8 | 381 | 35.5 |
 
 Decode with LoD stays nearly flat with depth (paper 42.7 -> 35.5 t/s) while dense falls 2.6x; at 64K paper decodes 3.1x and best 2.0x faster than dense. The first tg sample of each LoD run is slow (0.25-2 t/s): it includes the host region build for the whole depth.
+
+## Region construction and summary (`lod_replay.py`, `rebalance`, `route_gamma`)
+
+`lod_replay.py` replays the region update of `append_state` on dumped K/V (dense prompt, `LOD_DUMP_Q_LAST`) and
+scores the last dumped queries. Heavy-key recall: the dense attention mass of archived keys with weight > 0.01,
+and the part of it in opened regions. Error: relative L2 error of the attention output against dense.
+
+Qwen 128K passkey prompts that LoD fails: the needle tokens are spread over ~15 regions of 1-300 members, not
+diluted in one big region. Missed needle keys are usually outliers of a region whose mean key ranks low (a digit
+with 0.29 of a head's dense mass in an 18-member region at route rank 394). In the failing prompts dense attention
+itself puts little mass on the digits (0.14-0.38 vs 1.3 in a passing prompt).
+
+Qwen 128K, best settings, 3 passkey prompts, all 6 attention layers, last 16 queries:
+
+| region rule | heavy recall | err mean | err p99 |
+|---|---|---|---|
+| streaming (current) | 0.870 | 0.0897 | 0.367 |
+| + split regions > 64 by 2-means | 0.853 | 0.0986 | 0.411 |
+| + split > 16 if mean cosine < 0.8 | 0.833 | 0.0951 | 0.410 |
+| + join score cos - 0.02 ln(size) | 0.855 | 0.0992 | 0.407 |
+| + 3 k-means passes after the prompt | 0.903 | 0.0895 | 0.362 |
+| + 10 k-means passes after the prompt | 0.910 | 0.0892 | 0.342 |
+| routing by per-dim min/max bound of q.k | 0.100 | 0.1395 | 0.599 |
+
+Nanbeige 64K multikey (44 layers): heavy mass missed 1.1% (best) -> 0.6% with 3 k-means passes, error unchanged:
+routing is not the limit there. Oracle split of the closed-region error (Nanbeige, 7 layers): exact region mass
+0.076 -> 0.044, exact mean value -> 0.068, both -> 0. A full-covariance second-order term (exact variance of q.k
+per region) only reaches 0.072. Routing wants the damped correction (gamma 0.5) but the mass estimate a stronger
+one, so `route_gamma` sets the routing correction separately from `summary_gamma`:
+
+| replay err mean | Qwen 128K (3 prompts) | Nanbeige 64K (7 layers) |
+|---|---|---|
+| summary_gamma 0.5 (best) | 0.087-0.096 | 0.076 |
+| summary_gamma 0.75, route_gamma 0.5 | 0.073-0.081 | 0.058 |
+| summary_gamma 1.0, route_gamma 0.5 | 0.062-0.070 | 0.070 |
+
+End-to-end KL (wikitext, `llama-lod-kld`, LoD prompt processing):
+
+| KL mean (median) | best | + rebalance=3 | summary_gamma 1.0, route_gamma 0.5 |
+|---|---|---|---|
+| Qwen 64K | 0.00758 (0.00325) | 0.00740 (0.00324) | 0.00628 (0.00272) |
+| Qwen 128K | 0.01046 (0.00431) | 0.01015 (0.00433) | 0.00912 (0.00362) |
+| Nanbeige 32K, all layers | 0.349 (0.0141) | 0.351 (0.0143) | 0.352 (0.0174); gamma 0.75: 0.343 (0.0149) |
+| Nanbeige 32K, layers 22-43 | 0.0371 (0.0058) | 0.0322 (0.0059) | 0.0483 (0.0081); gamma 0.75: 0.0376 (0.0064) |
+
+The split gamma is a gain on Qwen (-13 to -17%) but not on Nanbeige, where the replay (one layer at a time) and
+KL (errors compounding over 44 layers) disagree; rebalancing helps Nanbeige's second loop (-13%). Qwen 128K
+retrieval with best + rebalance=3: 12/20 (best 13, dense 17); 20 prompts cannot resolve one-prompt differences.
+`rebalance` costs 44-150 ms per rebalance at 2-8K for Qwen's 6 layers (3 passes, GPU assignment, host means).

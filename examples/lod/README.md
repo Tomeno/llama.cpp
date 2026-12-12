@@ -24,6 +24,7 @@ Environment variables:
 | `LOD_DUMP_NTOK` | truncate the tokenized prompt to this many tokens |
 | `LOD_DUMP_LAYERS` | comma-separated layers to dump (default: all) |
 | `LOD_DUMP_OUT` | also dump llama.cpp's attention output, to validate the replay |
+| `LOD_DUMP_Q_LAST` | write Q only for the last N positions (`meta.json`: `q_first`; needs `-ub` equal to `-b`) |
 
 Files: `meta.json`, `tokens.i32`, and `{q,k,v,o}_<layer>.f32` as row-major
 float32 `[n_tokens, n_heads, head_dim]`. A 16K-token dump of Llama-3.2-1B is
@@ -128,8 +129,15 @@ corrected mass. Further keys:
 | `kv=gpu\|host` | host: the KV cache of the LoD layers lives in pinned host memory; a VRAM ring holds the last 4096 positions; decode reads older positions zero-copy, prompt ubatches get the cache copied by the scheduler |
 | `prefill=lod\|dense` | dense: ubatches of 16+ tokens use dense attention (exact prompt, LoD decode); the regions are still built (not with `kv=host`) |
 | `tile=0` | prompt ubatches use the per-query exact kernel (gpu) |
+| `route_gamma=g` | gamma of the summary correction used for routing (default: `summary_gamma`); e.g. `summary_gamma=1.0,route_gamma=0.5` |
+| `rebalance=N` | gpu: N k-means passes over all archived keys (same region count) once the coverage reaches `rebalance_min` (8192) and grew by `rebalance_grow` (0.25) since the last rebalance |
 | `stats=1` | at exit: regions per head, and (gpu) host time of the region updates |
 | `trace=FILE` | route trace (cpu only), see section 5 |
+
+`lod_replay.py` replays the region construction of `llama-lod` on a dump (best with `LOD_DUMP_Q_LAST`) on the
+GPU with PyTorch, and reports per layer the attention output error and the heavy-key recall of the last dumped
+queries, optionally the attention on a needle (`--needle TEXT --vocab tokens.json`). It also tries region rules
+(`--split-size`, `--resist`, `--rebalance`, `--route-bound`) and closed-region oracles (`--oracle mass|value|both`).
 
 Limitations: one sequence per context with consecutive positions, no KV cache
 edits (the state resets when a ubatch starts at position 0), flash attention
