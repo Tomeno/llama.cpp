@@ -43,7 +43,8 @@
 #define LOD_X_NT (LOD_X_NW*WARP_SIZE)
 #define LOD_ILP 4                  // keys per warp in flight
 #define LOD_MAXOPEN 128            // max routed regions per query
-#define LOD_SEL (8 + 2*LOD_MAXOPEN) // scratch: n_open, dense, pad, pad, region ids [LOD_MAXOPEN], member prefix sums [LOD_MAXOPEN + 1], pad
+#define LOD_MAXSEL 512             // max opened regions per query (group union: n_head/n_kv_head * route_count)
+#define LOD_SEL (8 + 2*LOD_MAXSEL)  // scratch: n_open, dense, pad, pad, region ids [LOD_MAXSEL], member prefix sums [LOD_MAXSEL + 1], pad
 
 enum {
     LOD_F_ROUTE_NORM = 1,
@@ -52,6 +53,7 @@ enum {
     LOD_F_OPEN_ALL   = 8,
     LOD_F_TILE       = 16,
     LOD_F_RERR       = 32, // route by the expected summary error: coarse logit + log(correction + 0.5)
+    LOD_F_UNION      = 64, // every query head of a kv group opens the union of the group's routed regions
 };
 
 #define LOD_T_NW 4                 // warps per block of the tile kernel, 16 query rows each
@@ -349,7 +351,7 @@ static __device__ void lod_route_dev(
     }
     if (tid == 0) {
         // member prefix sums of the opened regions
-        int32_t * pre = sel + 4 + LOD_MAXOPEN;
+        int32_t * pre = sel + 4 + LOD_MAXSEL;
         int acc = 0;
         for (int j = 0; j < n_open; ++j) {
             pre[j] = acc;
@@ -380,6 +382,65 @@ static __global__ void __launch_bounds__(LOD_NT) lod_route_kernel(
     lod_route_dev(q, c, cv, meta, p, t, h, pi.R, orow, sel, route);
 }
 
+// union of the routed regions of the query heads of one kv group, in region order, written to every head's sel:
+// grid (n_q, n_kv_head), dynamic shared memory: a bitmap of R_max bits
+static __global__ void __launch_bounds__(LOD_NT) lod_union_kernel(
+        const int32_t * __restrict__ meta, const int32_t * __restrict__ dyn, float * __restrict__ dst, const lod_attn_params p) {
+    const int t = blockIdx.x, kvh = blockIdx.y, tid = threadIdx.x;
+    const lod_pos_info pi = lod_pos(dyn, p, t);
+    if (pi.dense) {
+        return;
+    }
+    const int G = p.H / p.n_kv_head;
+    const int W = (pi.R + 31) / 32;
+    const int32_t * offs = meta + (int64_t) kvh*p.meta_ne0;
+
+    extern __shared__ uint32_t bits[];
+    __shared__ int u_ids[LOD_MAXSEL];
+    __shared__ int u_pre[LOD_MAXSEL + 1];
+    __shared__ int n_u;
+
+    for (int w = tid; w < W; w += LOD_NT) { bits[w] = 0; }
+    __syncthreads();
+    for (int g = 0; g < G; ++g) {
+        const int32_t * sel = (const int32_t *) (dst + ((int64_t) (kvh*G + g)*p.n_q + t)*p.row + p.off_sel);
+        for (int j = tid; j < sel[0]; j += LOD_NT) {
+            const int r = sel[4 + j];
+            atomicOr(&bits[r / 32], 1u << (r % 32));
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int n = 0, acc = 0;
+        for (int w = 0; w < W; ++w) {
+            uint32_t b = bits[w];
+            while (b) {
+                const int r = 32*w + __ffs(b) - 1;
+                b &= b - 1;
+                u_ids[n] = r;
+                u_pre[n] = acc;
+                acc += offs[r + 1] - offs[r];
+                n++;
+            }
+        }
+        u_pre[n] = acc;
+        n_u = n;
+    }
+    __syncthreads();
+    for (int g = 0; g < G; ++g) {
+        int32_t * sel = (int32_t *) (dst + ((int64_t) (kvh*G + g)*p.n_q + t)*p.row + p.off_sel);
+        for (int j = tid; j < n_u; j += LOD_NT) {
+            sel[4 + j] = u_ids[j];
+        }
+        for (int j = tid; j <= n_u; j += LOD_NT) {
+            sel[4 + LOD_MAXSEL + j] = u_pre[j];
+        }
+        if (tid == 0) {
+            sel[0] = n_u;
+        }
+    }
+}
+
 // exact keys: grid (n_q, H, n_split), each block takes a slice of the query's flattened key list
 // [sink, local window | opened regions' members], or of 0..pos when dense
 template <int D, ggml_type TK, ggml_type TV>
@@ -398,8 +459,8 @@ static __global__ void __launch_bounds__(LOD_X_NT) lod_exact_kernel(
     const int32_t * mem  = offs + p.R_max + 1;
 
     __shared__ float q_s[D];
-    __shared__ int   s_ids[LOD_MAXOPEN];
-    __shared__ int   s_pre[LOD_MAXOPEN + 1];
+    __shared__ int   s_ids[LOD_MAXSEL];
+    __shared__ int   s_pre[LOD_MAXSEL + 1];
     __shared__ float w_m[LOD_X_NW], w_s[LOD_X_NW];
     __shared__ float w_acc[LOD_X_NW][D];
 
@@ -412,7 +473,7 @@ static __global__ void __launch_bounds__(LOD_X_NT) lod_exact_kernel(
         s_ids[j] = offs[sel[4 + j]];   // first member index of the region
     }
     for (int j = tid; j <= n_open; j += LOD_X_NT) {
-        s_pre[j] = sel[4 + LOD_MAXOPEN + j];
+        s_pre[j] = sel[4 + LOD_MAXSEL + j];
     }
     __syncthreads();
 
@@ -539,6 +600,187 @@ static __global__ void __launch_bounds__(LOD_X_NT) lod_exact_kernel(
     if (tid == 0) {
         part[0] = se > 0.0f ? me : -INFINITY;
         part[1] = se;
+    }
+}
+
+// exact keys of a kv group (group_union decode): grid (n_q, n_kv_head, n_split), every key of the group's
+// flattened list [sink, local window | union members] is read once and scored for all query heads of the group
+#define LOD_GMAX 8 // max query heads per kv head
+#define LOD_GILP 2 // keys per warp in flight
+template <int D, ggml_type TK, ggml_type TV>
+static __global__ void __launch_bounds__(LOD_X_NT) lod_gexact_kernel(
+        const char * __restrict__ q, const char * __restrict__ k, const char * __restrict__ v,
+        const char * __restrict__ k_old, const char * __restrict__ v_old,
+        const int32_t * __restrict__ meta, const int32_t * __restrict__ dyn, float * __restrict__ dst, const lod_attn_params p) {
+    constexpr int DL = D / WARP_SIZE;
+    const int t = blockIdx.x, kvh = blockIdx.y, split = blockIdx.z, tid = threadIdx.x, lane = tid % WARP_SIZE, warp = tid / WARP_SIZE;
+    const int G = p.H / p.n_kv_head;
+    const lod_pos_info pi = lod_pos(dyn, p, t);
+
+    float         * orow0 = dst + ((int64_t) (kvh*G)*p.n_q + t)*p.row;
+    const int32_t * sel   = (const int32_t *) (orow0 + p.off_sel);
+    const int32_t * offs  = meta + (int64_t) kvh*p.meta_ne0;
+    const int32_t * mem   = offs + p.R_max + 1;
+
+    __shared__ float q_s[LOD_GMAX][D];
+    __shared__ int   s_ids[LOD_MAXSEL];
+    __shared__ int   s_pre[LOD_MAXSEL + 1];
+    __shared__ float w_m[LOD_X_NW][LOD_GMAX], w_s[LOD_X_NW][LOD_GMAX];
+    __shared__ float w_acc[LOD_X_NW][D];
+
+    for (int i = tid; i < G*D; i += LOD_X_NT) {
+        const int g = i / D, d = i % D;
+        q_s[g][d] = ((const float *) (q + (int64_t) t*p.nbq2 + (int64_t) (kvh*G + g)*p.nbq1))[d];
+    }
+    const int n_open = pi.dense ? 0 : sel[0];
+    for (int j = tid; j < n_open; j += LOD_X_NT) {
+        s_ids[j] = offs[sel[4 + j]];
+    }
+    for (int j = tid; j <= n_open; j += LOD_X_NT) {
+        s_pre[j] = sel[4 + LOD_MAXSEL + j];
+    }
+    __syncthreads();
+
+    const int64_t n_loc = pi.dense ? pi.pos + 1 : 1 + pi.pos - pi.coverage;
+    const int64_t total = n_loc + (n_open > 0 ? s_pre[n_open] : 0);
+    const int64_t b = total * split / p.n_split;
+    const int64_t e = total * (split + 1) / p.n_split;
+
+    const char * kbase = k + (int64_t) kvh*p.nbk1;
+    const char * vbase = v + (int64_t) kvh*p.nbv1;
+    unsigned long long ak, av;
+    memcpy(&ak, dyn + 4, sizeof(ak));
+    memcpy(&av, dyn + 6, sizeof(av));
+    const int64_t W      = dyn[8];
+    const char * kmem = ak ? (const char *) ak + (int64_t) kvh*p.nbk1 : (W > 0 ? k_old + (int64_t) kvh*p.nbk1 : kbase);
+    const char * vmem = av ? (const char *) av + (int64_t) kvh*p.nbv1 : (W > 0 ? v_old + (int64_t) kvh*p.nbv1 : vbase);
+    const int64_t ring_lo = (int64_t) dyn[0] + p.n_q - W;
+
+    float m[LOD_GMAX], s[LOD_GMAX], acc[LOD_GMAX][DL];
+#pragma unroll
+    for (int g = 0; g < LOD_GMAX; ++g) {
+        m[g] = -INFINITY; s[g] = 0.0f;
+#pragma unroll
+        for (int j = 0; j < DL; ++j) { acc[g][j] = 0.0f; }
+    }
+
+    int cur = 0;
+    for (int64_t base = b + (int64_t) warp*LOD_GILP; base < e; base += (int64_t) LOD_X_NW*LOD_GILP) {
+        int64_t ps[LOD_GILP];
+        bool    arch[LOD_GILP];
+#pragma unroll
+        for (int j = 0; j < LOD_GILP; ++j) {
+            const int64_t i = base + j;
+            arch[j] = false;
+            if (i >= e) {
+                ps[j] = -1;
+            } else if (i < n_loc) {
+                ps[j] = pi.dense ? i : (i == 0 ? 0 : pi.coverage + i);
+            } else {
+                const int64_t li = i - n_loc;
+                while (cur + 1 < n_open && li >= s_pre[cur + 1]) { cur++; }
+                ps[j] = mem[s_ids[cur] + (li - s_pre[cur])];
+                arch[j] = true;
+            }
+        }
+        float kr[LOD_GILP][DL], vr[LOD_GILP][DL];
+#pragma unroll
+        for (int j = 0; j < LOD_GILP; ++j) {
+            const int64_t pj = ps[j] < 0 ? (W > 0 ? ring_lo + W - 1 : 0) : ps[j];
+            const char * krow;
+            const char * vrow;
+            if (W > 0) {
+                const bool in_ring = pj >= ring_lo;
+                krow = in_ring ? kbase + (pj % W)*p.nbk2 : kmem + pj*p.nbk2;
+                vrow = in_ring ? vbase + (pj % W)*p.nbv2 : vmem + pj*p.nbv2;
+            } else {
+                krow = (arch[j] ? kmem : kbase) + pj*p.nbk2;
+                vrow = (arch[j] ? vmem : vbase) + pj*p.nbv2;
+            }
+#pragma unroll
+            for (int x = 0; x < DL; ++x) {
+                kr[j][x] = lod_load<TK>(krow, lane + WARP_SIZE*x);
+                vr[j][x] = lod_load<TV>(vrow, lane + WARP_SIZE*x);
+            }
+        }
+#pragma unroll
+        for (int g = 0; g < LOD_GMAX; ++g) {
+            if (g >= G) {
+                break;
+            }
+            float lg[LOD_GILP];
+#pragma unroll
+            for (int j = 0; j < LOD_GILP; ++j) {
+                float part = 0.0f;
+#pragma unroll
+                for (int x = 0; x < DL; ++x) {
+                    part += q_s[g][lane + WARP_SIZE*x] * kr[j][x];
+                }
+                lg[j] = part;
+            }
+#pragma unroll
+            for (int off = WARP_SIZE/2; off > 0; off >>= 1) {
+#pragma unroll
+                for (int j = 0; j < LOD_GILP; ++j) {
+                    lg[j] += __shfl_xor_sync(0xffffffff, lg[j], off);
+                }
+            }
+            float mx = m[g];
+#pragma unroll
+            for (int j = 0; j < LOD_GILP; ++j) {
+                lg[j] = ps[j] < 0 ? -INFINITY : lg[j] * p.scale;
+                mx = fmaxf(mx, lg[j]);
+            }
+            if (mx > m[g]) {
+                const float cf = expf(m[g] - mx);
+                s[g] *= cf;
+#pragma unroll
+                for (int x = 0; x < DL; ++x) { acc[g][x] *= cf; }
+                m[g] = mx;
+            }
+#pragma unroll
+            for (int j = 0; j < LOD_GILP; ++j) {
+                const float w = ps[j] < 0 ? 0.0f : expf(lg[j] - m[g]);
+                s[g] += w;
+#pragma unroll
+                for (int x = 0; x < DL; ++x) { acc[g][x] += w * vr[j][x]; }
+            }
+        }
+    }
+
+    if (lane == 0) {
+#pragma unroll
+        for (int g = 0; g < LOD_GMAX; ++g) { w_m[warp][g] = m[g]; w_s[warp][g] = s[g]; }
+    }
+#pragma unroll
+    for (int g = 0; g < LOD_GMAX; ++g) {
+        if (g >= G) {
+            break;
+        }
+#pragma unroll
+        for (int x = 0; x < DL; ++x) { w_acc[warp][lane + WARP_SIZE*x] = acc[g][x]; }
+        __syncthreads();
+        float me = -INFINITY;
+#pragma unroll
+        for (int w = 0; w < LOD_X_NW; ++w) { me = fmaxf(me, w_m[w][g]); }
+        float f[LOD_X_NW], se = 0.0f;
+#pragma unroll
+        for (int w = 0; w < LOD_X_NW; ++w) {
+            f[w] = w_s[w][g] > 0.0f ? expf(w_m[w][g] - me) : 0.0f;
+            se += w_s[w][g] * f[w];
+        }
+        float * part = orow0 + (int64_t) g*p.n_q*p.row + p.off_part + (int64_t) split*(D + 2);
+        for (int d = tid; d < D; d += LOD_X_NT) {
+            float a = 0.0f;
+#pragma unroll
+            for (int w = 0; w < LOD_X_NW; ++w) { a += w_acc[w][d] * f[w]; }
+            part[2 + d] = a;
+        }
+        if (tid == 0) {
+            part[0] = se > 0.0f ? me : -INFINITY;
+            part[1] = se;
+        }
+        __syncthreads();
     }
 }
 
@@ -793,7 +1035,7 @@ static __global__ void __launch_bounds__(LOD_NT) lod_members_kernel(
 
     float         * orow = dst + ((int64_t) h*p.n_q + t)*p.row;
     const int32_t * sel  = (const int32_t *) (orow + p.off_sel);
-    const int32_t * pre  = sel + 4 + LOD_MAXOPEN;
+    const int32_t * pre  = sel + 4 + LOD_MAXSEL;
     const int32_t * offs = meta + (int64_t) kvh*p.meta_ne0;
     const int32_t * mem  = offs + p.R_max + 1;
 
@@ -999,6 +1241,10 @@ static void lod_attn_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
     lod_route_kernel<<<dim3(p.n_q, p.H, 1), LOD_NT, smem_route, stream>>>(
         (const char *) q->data, (const float *) c->data, cv ? (const float *) cv->data : nullptr, meta, dyn, out, p);
     CUDA_CHECK(cudaGetLastError());
+    if (p.flags & LOD_F_UNION) {
+        lod_union_kernel<<<dim3(p.n_q, p.n_kv_head, 1), LOD_NT, (size_t) (p.R_max + 31)/32*sizeof(uint32_t), stream>>>(meta, dyn, out, p);
+        CUDA_CHECK(cudaGetLastError());
+    }
 
     if (p.tiled) {
         constexpr size_t smem = lod_tile_smem<D>();
@@ -1007,6 +1253,10 @@ static void lod_attn_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
             (const char *) q->data, (const char *) k->data, (const char *) v->data, k_old, v_old, dyn, out, p);
         CUDA_CHECK(cudaGetLastError());
         lod_members_kernel<D, TK, TV><<<dim3((p.n_q + LOD_NW - 1)/LOD_NW, p.H, 1), LOD_NT, 0, stream>>>(
+            (const char *) q->data, (const char *) k->data, (const char *) v->data, k_old, v_old, meta, dyn, out, p);
+        CUDA_CHECK(cudaGetLastError());
+    } else if ((p.flags & LOD_F_UNION) && p.H / p.n_kv_head <= LOD_GMAX) {
+        lod_gexact_kernel<D, TK, TV><<<dim3(p.n_q, p.n_kv_head, p.n_split), LOD_X_NT, 0, stream>>>(
             (const char *) q->data, (const char *) k->data, (const char *) v->data, k_old, v_old, meta, dyn, out, p);
         CUDA_CHECK(cudaGetLastError());
     } else {
@@ -1081,6 +1331,7 @@ void ggml_cuda_internal_lod_attn(ggml_backend_cuda_context & ctx, ggml_tensor * 
     GGML_ASSERT(p.row >= p.off_part + (int64_t) (p.n_split + p.tiled)*(p.D + 2) && dst->ne[1] == p.n_q && dst->ne[2] == p.H);
     GGML_ASSERT(p.H % p.n_kv_head == 0);
     GGML_ASSERT(p.route_count <= LOD_MAXOPEN && "LoD gpu: route_count > 128 is not supported");
+    GGML_ASSERT((!(p.flags & LOD_F_UNION) || (p.H / p.n_kv_head) * p.route_count <= LOD_MAXSEL) && "LoD gpu: group_union needs n_head/n_head_kv * route_count <= 512");
     GGML_ASSERT(p.n_split >= 1);
 
     switch (q->ne[0]) {

@@ -396,3 +396,25 @@ attends the union of the group's routed regions, so a key is read once per KV he
 | rc16, group union | 6721 | 0.0442 | 0.244 |
 | rc32 per query head | 6365 x 6 = 38190 | 0.0417 | 0.235 |
 | rc64 per query head | 11298 x 6 = 67788 | 0.0331 | 0.196 |
+
+`group_union=1` on the GPU: a union kernel merges the routed regions of a KV group's query heads and writes the
+union to every head; decode then uses `lod_gexact_kernel` (one block per KV head and split, each key read once and
+scored for all query heads of the group). The region score and summary value products also take the group's query
+heads as columns of one product, so each KV head's region table is read once instead of once per query head.
+
+KL, 2B base 32K, rc16, route_err, gamma 1.0: 0.00237 -> 0.00169 with the union (0.00165 through the grouped decode
+kernel with `tile=0`). Gamma 0.75 + route_err (no union): 2B 0.00259, Nanbeige layers 22-43 0.0338, Nanbeige all
+layers 0.326 (`best` 0.349).
+
+Decode t/s (gamma 0.75, route_err, prefill=dense):
+
+| setting | Nanbeige 64K | 2B 128K |
+|---|---|---|
+| dense | 11.5 | 109.6 |
+| rc8 mean only | 31.5 | |
+| rc16 | 26.0 | 153.1 |
+| rc16 + group_union | 27.8 | 147.7 |
+| rc32 + group_union | 23.1 | |
+
+Profile of Nanbeige decode at 32K (rc16, union), LoD time per layer: grouped exact kernel 37%, region score
+products 32%, summary values 15%, route + union + combine 15%; together about the cost of the layer's weight matvecs.

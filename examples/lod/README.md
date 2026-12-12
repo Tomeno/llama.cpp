@@ -131,6 +131,7 @@ corrected mass. Further keys:
 | `tile=0` | prompt ubatches use the per-query exact kernel (gpu) |
 | `route_gamma=g` | gamma of the summary correction used for routing (default: `summary_gamma`); e.g. `summary_gamma=1.0,route_gamma=0.5` |
 | `route_err=1` | rank regions by the expected summary error, `coarse logit + log(correction + 0.5)`, instead of the routing score; needs `summary=diag` |
+| `group_union=1` | gpu: every query head of a KV group attends the union of the regions routed by the group's heads (needs `n_head/n_head_kv * route_count <= 512`) |
 | `rebalance=N` | gpu: N k-means passes over all archived keys (same region count) once the coverage reaches `rebalance_min` (8192) and grew by `rebalance_grow` (0.25) since the last rebalance |
 | `stats=1` | at exit: regions per head, and (gpu) host time of the region updates |
 | `trace=FILE` | route trace (cpu only), see section 5 |
