@@ -47,6 +47,7 @@ struct llama_lod_params {
     int32_t exact_decode_limit = 2048;  // dense attention up to this many tokens
     bool    route_norm_query   = true;  // rank regions by query direction
     bool    open_all           = false; // open every region (must equal dense attention)
+    bool    tile               = true;  // gpu: prompt ubatches compute the sink + local window in query tiles (tensor cores)
 
     // closed-region mass estimate: the paper's s(q, mean k) + log n is a Jensen lower bound on the
     // region's log-mass; add the second-order term v = scale^2 q^T Cov(k) q / 2, with Cov(k)

@@ -48,6 +48,7 @@ bool llama_lod_params::parse(const std::string & spec, std::string & err) {
             else if (key == "exact_decode_limit") { exact_decode_limit = std::stoi(val); }
             else if (key == "route_norm_query")   { route_norm_query   = std::stoi(val) != 0; }
             else if (key == "open_all")           { open_all           = std::stoi(val) != 0; }
+            else if (key == "tile")               { tile               = std::stoi(val) != 0; }
             else if (key == "stats")              { stats              = std::stoi(val) != 0; }
             else if (key == "trace")              { trace              = val; }
             else if (key == "trace_every")        { trace_every        = std::max(1, std::stoi(val)); }
@@ -132,7 +133,7 @@ std::string llama_lod_params::to_string() const {
        << ",state_growth=" << state_growth << ",state_min_size=" << state_min_size
        << ",route_count=" << route_count << ",max_region_size=" << max_region_size
        << ",exact_decode_limit=" << exact_decode_limit << ",route_norm_query=" << route_norm_query
-       << ",open_all=" << open_all << ",summary=" << (summary == 0 ? "mean" : summary == 1 ? "iso" : "diag")
+       << ",open_all=" << open_all << ",tile=" << tile << ",summary=" << (summary == 0 ? "mean" : summary == 1 ? "iso" : "diag")
        << ",summary_gamma=" << summary_gamma << ",summary_soft=" << summary_soft << ",summary_route=" << summary_route
        << ",impl=" << (impl < 0 ? "auto" : impl == 0 ? "cpu" : "gpu") << ",archive=" << (archive ? "host" : "gpu") << ",kv=" << (kv ? "host" : "gpu");
     if (!rc_layers.empty()) {
@@ -1187,7 +1188,8 @@ ggml_tensor * llama_lod::build_attn_gpu(ggml_context * ctx, ggml_tensor * q, ggm
     // splits of the exact keys per query: enough blocks to fill the GPU in decode
     const int64_t n_split = std::max<int64_t>(1, std::min<int64_t>(32, (384 + n_q * H - 1) / (n_q * H)));
     // row: weights [R_max], numerator [dv], denominator + pad [4], routed regions [4 + 2*128], splits x [dv + 2]
-    int64_t row = R_max + dv + 4 + (4 + 2 * 128) + n_split * (dv + 2);
+    // the extra partial slot holds the tiled sink + local window
+    int64_t row = R_max + dv + 4 + (4 + 2 * 128) + (n_split + 1) * (dv + 2);
     row = (row + 3) / 4 * 4;
 
     ggml_tensor * ka = k, * va = v, * kord = k_cpy, * vord = v_cpy;
@@ -1220,7 +1222,7 @@ ggml_tensor * llama_lod::build_attn_gpu(ggml_context * ctx, ggml_tensor * q, ggm
     op[2] = params.max_region_size;
     op[3] = params.exact_decode_limit;
     op[4] = (params.route_norm_query ? 1 : 0) | (params.summary == 2 ? 2 : 0) | (params.summary_route ? 4 : 0) |
-            (params.open_all ? 8 : 0);
+            (params.open_all ? 8 : 0) | (params.tile ? 16 : 0);
     std::memcpy(op + 5, &params.summary_gamma, sizeof(float));
     std::memcpy(op + 6, &params.summary_soft, sizeof(float));
     op[7] = (int32_t) n_split;
