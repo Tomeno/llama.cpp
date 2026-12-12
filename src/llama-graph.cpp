@@ -3590,7 +3590,7 @@ ggml_tensor * llm_graph_context::build_attn(
     const auto & kv_rows = inp->self_attn_mask.rows;
 
     ggml_tensor * cur;
-    if (cparams.lod && !cparams.training) {
+    if (cparams.lod && !cparams.training && !cparams.state_grad) {
         // Level-of-Detail attention (CPU reference): replaces the dense attention of this layer
         GGML_ASSERT(kq_b == nullptr && sinks == nullptr && !inp->self_k_rot[il] && !inp->self_v_rot[il] &&
                     "LoD: attention biases, sinks and KV rotation are not supported");
@@ -3894,7 +3894,7 @@ static ggml_tensor * build_attn_iswa_impl(
     ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
 
     ggml_tensor * cur;
-    if (cparams.lod && !is_swa && !use_kv_cur) {
+    if (cparams.lod && !cparams.training && !cparams.state_grad && !is_swa && !use_kv_cur) {
         // Level-of-Detail attention (CPU reference) on the full-attention layers only
         GGML_ASSERT(bias == nullptr && sinks == nullptr && !k_rot && !v_rot && k_cpy && v_cpy &&
                     "LoD: attention biases, sinks, KV rotation and shared KV layers are not supported");
