@@ -48,6 +48,7 @@ bool llama_lod_params::parse(const std::string & spec, std::string & err) {
             else if (key == "stats")              { stats              = std::stoi(val) != 0; }
             else if (key == "trace")              { trace              = val; }
             else if (key == "trace_every")        { trace_every        = std::max(1, std::stoi(val)); }
+            else if (key == "trace_near")         { trace_near         = std::max(0, std::stoi(val)); }
             else if (key == "summary") {
                 if      (val == "mean" || val == "0") { summary = 0; }
                 else if (val == "iso"  || val == "1") { summary = 1; }
@@ -201,7 +202,7 @@ llama_lod::llama_lod(const llama_lod_params & params, int n_layer, int n_head, i
             GGML_ABORT("LoD: cannot open trace file %s", params.trace.c_str());
         }
         // header: magic, version, n_layer, n_head, n_head_kv, chunk_size, local_window
-        const int32_t hdr[8] = { 0x54444f4c /* "LODT" */, 2, n_layer, n_head, n_head_kv,
+        const int32_t hdr[8] = { 0x54444f4c /* "LODT" */, 3, n_layer, n_head, n_head_kv,
                                  params.chunk_size, params.local_window, params.route_count };
         std::fwrite(hdr, sizeof(hdr), 1, pimpl->trace);
     }
@@ -541,13 +542,16 @@ static void lod_attn_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
                 route[r]  = d / qr + logn + (P.summary_route ? corr / qr : 0.0f);
             }
             opened.assign(R, 0);
+            int n_ranked = 0;
             if (P.open_all) {
                 std::fill(opened.begin(), opened.end(), 1);
             } else {
                 const int K = std::min(P.route_count, R);
+                // with a trace, also rank the next trace_near regions (near misses)
+                n_ranked = lod.pimpl->trace ? std::min(R, K + P.trace_near) : K;
                 order.resize(R);
                 for (int r = 0; r < R; ++r) { order[r] = r; }
-                std::partial_sort(order.begin(), order.begin() + K, order.end(),
+                std::partial_sort(order.begin(), order.begin() + n_ranked, order.end(),
                     [&](int a, int b) { return route[a] > route[b]; });
                 for (int i = 0; i < K; ++i) {
                     if (hs.count[order[i]] <= P.max_region_size) {
@@ -610,6 +614,16 @@ static void lod_attn_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
                                           std::exp(coarse[r] - m) * inv_s };
                     put(rc, sizeof(rc)); put(sh, sizeof(sh));
                 }
+                // v3: near misses, the regions ranked right after the routed ones (not opened):
+                // int32 n_near, then n_near x { int32 region, int32 count }
+                std::vector<int32_t> near;
+                for (int i = std::min(P.route_count, R); i < n_ranked; ++i) {
+                    const int r = order[i];
+                    if (!opened[r]) { near.push_back(r); near.push_back((int32_t) hs.members[r].size()); }
+                }
+                const int32_t n_near = (int32_t) near.size() / 2;
+                put(&n_near, sizeof(n_near));
+                if (n_near) { put(near.data(), near.size() * sizeof(int32_t)); }
             }
             n_exact += 1 + (pos - L.coverage);
             n_lod += 1;

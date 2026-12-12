@@ -52,6 +52,9 @@ def read_trace(path: str):
         off += rec_hdr.size
         opens = [ent.unpack_from(data, off + i * ent.size)[:3] for i in range(n_open)]
         off += n_open * ent.size
+        if version >= 3:  # skip the near misses
+            (n_near,) = struct.unpack_from("<i", data, off)
+            off += 4 + 8 * n_near
         recs.append((pos, lh & 0xFFFF, lh >> 16, R, cov, closed, local, opens))
     return meta, recs
 

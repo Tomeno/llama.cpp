@@ -55,6 +55,7 @@ struct llama_lod_params {
     // whose position is a multiple of trace_every writes one record to the file named by trace
     std::string trace;
     int32_t     trace_every    = 1;
+    int32_t     trace_near     = 8;     // also log the regions ranked just after the routed ones
 
     // parse "key=value,key=value"; returns false and sets err on failure
     bool parse(const std::string & spec, std::string & err);

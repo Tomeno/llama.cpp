@@ -34,7 +34,7 @@ def read_trace_v2(path: str):
     hdr = struct.unpack_from("<8i", data, 0)
     if hdr[0] != 0x54444F4C or hdr[1] < 2:
         sys.exit(f"{path}: need a LoD trace of version >= 2 (with est_share)")
-    meta = dict(n_layer=hdr[2], n_head=hdr[3], n_head_kv=hdr[4])
+    meta = dict(version=hdr[1], n_layer=hdr[2], n_head=hdr[3], n_head_kv=hdr[4])
     rec_hdr = struct.Struct("<ii3i2f")
     ent = struct.Struct("<iiff")
     off, n, recs = 32, len(data), []
@@ -43,7 +43,13 @@ def read_trace_v2(path: str):
         off += rec_hdr.size
         opens = [ent.unpack_from(data, off + i * ent.size) for i in range(n_open)]
         off += n_open * ent.size
-        recs.append((pos, lh & 0xFFFF, lh >> 16, cov, opens))
+        near = []
+        if hdr[1] >= 3:  # near misses: regions ranked right after the routed ones
+            (n_near,) = struct.unpack_from("<i", data, off)
+            off += 4
+            near = list(struct.unpack_from(f"<{2 * n_near}i", data, off))
+            off += 8 * n_near
+        recs.append((pos, lh & 0xFFFF, lh >> 16, cov, opens, near))
     return meta, recs
 
 
@@ -52,7 +58,7 @@ def accesses(meta, recs, ps: int):
     gqa = meta["n_head"] // meta["n_head_kv"]
     KV = meta["n_head_kv"]
     groups: dict[tuple[int, int, int], dict[int, list[float]]] = defaultdict(dict)
-    for pos, il, h, cov, opens in recs:
+    for pos, il, h, cov, opens, *_ in recs:
         g = groups[(pos, il, h // gqa)]
         for region, count, share, est in opens:
             e = g.setdefault(region, [count, 0.0, 0.0])
@@ -67,7 +73,7 @@ def accesses(meta, recs, ps: int):
                 m = min(ps, count - j * ps)
                 key = lk | (region << 16) | (j << 5) | (m if m < ps else 0)
                 out.append((pos, key, m, share * m / count, est * m / count))
-    final_tokens = sum(cov for pos, il, h, cov, _ in recs if pos == keys[-1][0] and h % gqa == 0)
+    final_tokens = sum(cov for pos, il, h, cov, *_ in recs if pos == keys[-1][0] and h % gqa == 0)
     return out, len(keys), final_tokens
 
 
