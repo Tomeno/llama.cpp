@@ -336,3 +336,40 @@ attends them exactly. 2B base, wikitext 32K, 6 attention layers, last 16 queries
 
 Outliers by distance cost about one key per region and fix little; opening more regions is 2-3x better per
 exact key. The error halves with each doubling of route_count.
+
+### Summary correction at equal route_count, and decode cost
+
+Region key variance on the GPU is now F16 (`mul_mat_vec_f` on F32 took 224 us per layer on Nanbeige at 32K, the
+F16 one 61 us): the diag correction costs 7-8% of decode instead of ~30%, with KL unchanged (2B 32K 0.00279 vs
+0.00284). KL against dense, wikitext, 2B base at 32K (all 6 attention layers) and Nanbeige at 32K (layers 22-43):
+
+| setting | 2B rc8 | 2B rc16 | 2B rc32 | Nanbeige rc16 | Nanbeige rc32 |
+|---|---|---|---|---|---|
+| mean only | 0.00749 | 0.00354 | 0.00181 | 0.0461 | 0.0264 |
+| diag gamma 0.5, routed (`best`) | | 0.00297 | | 0.0371 | |
+| diag gamma 1.0 mass only | | 0.00285 | | | |
+| diag gamma 1.0, route gamma 0.5 | 0.00564 | 0.00279 | | 0.0473 | |
+| diag gamma 1.0, `route_err=1` | | 0.00237 | | | |
+
+On the 2B nearly all of the diag gain comes from the closed-region mass (gamma 1.0, the second-order cumulant
+value); routing by the corrected mass adds little. On Nanbeige gamma 1.0 overshoots (PPL 64.7 vs 59.4 mean only)
+while gamma 0.5 helps 20%. The replay disagrees there: per-layer error on 7 layers of the 64K multikey dump is 0.101
+mean only, 0.067 gamma 0.5, 0.055 gamma 1.0. The gamma 1.0 errors are smaller but all of one sign (closed mass too
+high) and add up over 22 layers. A cap of the correction at `scale |q| radius` (radius: largest member distance
+from the mean) never binds. Doubling route_count beats any correction at equal route_count.
+
+`route_err=1` ranks regions by the expected summary error, coarse logit + log(correction + 0.5), instead of the
+routing score. Replay (2B 32K): rc16 0.0282 error with 2079 exact keys vs 0.0298 with 2353; rc64 0.0106 with 4784
+keys vs 0.0109 with 5396. Top-p routing (open until a share of the estimated mass incl. the exact window) only ties
+fixed route_count at equal keys (worse below ~6K keys, ~8% better above).
+
+Decode (llama-bench tg32, mean of 2 after a dropped first run; diag gamma 1.0, route gamma 0.5, prefill=dense):
+
+| model, depth | dense | rc8 | rc16 | rc32 | rc64 | rc128 | rc8 mean | rc16 mean |
+|---|---|---|---|---|---|---|---|---|
+| Nanbeige, 64K, Q8_0 KV | 11.5 | 28.7 | 23.4 | 17.5 | 12.4 | 9.0 | 31.1 | 25.1 |
+| 2B base, 128K | 109.6 | | 154.3 | 140.0 | 119.6 | 94.4 | | |
+
+2B KL at 128K for the same settings: rc16 0.00551, rc32 0.00294, rc64 0.00178, rc128 0.00119. The cost of more
+routed regions is the gather of their members in `lod_exact_kernel` (one pass per query head, no reuse across the
+GQA group). The top-K loop is now a radix select (2% at rc64); route_count 128 overflowed the routing scratch, fixed.

@@ -282,6 +282,13 @@ def attend(P, h, q, K, V, pos, coverage, scale, force=None):
         var = (h.view("ksq") / cnt[:, None] - mean * mean).clamp_min(0)
         corr = P.summary_gamma * 0.5 * scale * scale * (var @ (q64 * q64))
         corr[cnt <= 1] = 0
+        if P.clamp:
+            # no member is farther from the mean than the region radius: corr <= scale |q| radius
+            if getattr(h, "radius", None) is None or h.radius.numel() != h.R:
+                own = h.owner[1:coverage + 1]
+                dist = (K[1:coverage + 1].double() - mean[own]).norm(dim=1)
+                h.radius = torch.zeros(h.R, dtype=torch.float64, device=q.device).scatter_reduce_(0, own, dist, "amax")
+            corr = torch.minimum(corr, P.clamp * scale * q64.norm() * h.radius)
     coarse = d + logn + corr
     qr = math.sqrt(max(float(q64.pow(2).mean()), 1e-12)) if P.route_norm_query else 1.0
     rcorr = corr if P.route_gamma is None or P.summary_gamma == 0 else corr * (P.route_gamma / P.summary_gamma)
@@ -457,6 +464,7 @@ def main():
     ap.add_argument("--resist", type=float, default=0.0, help="join score is cos - resist * ln(region size)")
     ap.add_argument("--rebalance", type=int, default=0, help="k-means passes over all keys after the prompt")
     ap.add_argument("--outliers", type=int, default=0, help="per region, the N members farthest from the mean are always exact")
+    ap.add_argument("--clamp", type=float, default=0.0, help="cap the correction at clamp * scale * |q| * region radius")
     ap.add_argument("--route-p", type=float, default=0.0, help="open regions until this share of the estimated mass is covered (route_count is the cap)")
     ap.add_argument("--route-min", type=int, default=1, help="least regions opened with --route-p")
     ap.add_argument("--rank-err", type=float, default=0.0, help="rank regions by coarse mass + log(correction + this)")
