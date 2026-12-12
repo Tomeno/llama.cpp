@@ -167,10 +167,12 @@ skipped). Mean prompt t/s in parentheses (ubatch 2048, LoD prompt ubatch 512):
 | dense | 16/16 (1625) | 16/16 (1098) | 11/11 (685) |
 | paper, prefill=dense | 16/16 (1349) | 16/16 (956) | 11/11 (622) |
 | best, prefill=dense | 16/16 (1330) | 16/16 (948) | 11/11 (617) |
-| best, layers 22-43, LoD prompt | 16/16 (546) | | |
+| best, layers 22-43, LoD prompt | 16/16 (546) | 16/16 (363) | |
+| best, all layers, LoD prompt | 16/16 (335) | 16/16 (223) | |
 
-Nanbeige is at the ceiling on these tasks in every mode; harder tasks are
-needed to separate the settings.
+Nanbeige is at the ceiling on these tasks in every mode, even best on all
+layers with LoD prompt processing (32K KL 0.35, see above); harder tasks are
+needed to separate the settings. LoD prompt rows ran 64K-free (ubatch 512).
 
 ## Prompt kernels
 
