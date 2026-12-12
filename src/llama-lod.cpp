@@ -60,6 +60,17 @@ bool llama_lod_params::parse(const std::string & spec, std::string & err) {
             else if (key == "summary_gamma")      { summary_gamma      = std::stof(val); }
             else if (key == "summary_soft")       { summary_soft       = std::stof(val); }
             else if (key == "summary_route")      { summary_route      = std::stoi(val) != 0; }
+            else if (key == "layers") {
+                layers.clear();
+                std::stringstream ls(val);
+                std::string r;
+                while (std::getline(ls, r, ':')) {
+                    const auto dash = r.find('-');
+                    const int a = std::stoi(r.substr(0, dash));
+                    const int b = dash == std::string::npos ? a : std::stoi(r.substr(dash + 1));
+                    layers.push_back({ a, b });
+                }
+            }
             else if (key == "impl") {
                 if      (val == "auto") { impl = -1; }
                 else if (val == "cpu")  { impl = 0; }
@@ -99,6 +110,12 @@ std::string llama_lod_params::to_string() const {
        << ",open_all=" << open_all << ",summary=" << (summary == 0 ? "mean" : summary == 1 ? "iso" : "diag")
        << ",summary_gamma=" << summary_gamma << ",summary_soft=" << summary_soft << ",summary_route=" << summary_route
        << ",impl=" << (impl < 0 ? "auto" : impl == 0 ? "cpu" : "gpu");
+    if (!layers.empty()) {
+        os << ",layers=";
+        for (size_t i = 0; i < layers.size(); ++i) {
+            os << (i ? ":" : "") << layers[i].first << "-" << layers[i].second;
+        }
+    }
     if (!trace.empty()) {
         os << ",trace=" << trace << ",trace_every=" << trace_every;
     }
@@ -207,6 +224,8 @@ struct llama_lod::impl {
     std::vector<ggml_backend_buffer_t> gpu_bufs;
     int64_t R_max = 0;
     int64_t n_ctx = 0;
+    // GPU: host time of the updates (us): fetch, region update, upload, and their count
+    int64_t t_fetch = 0, t_assign = 0, t_upload = 0, n_update = 0;
     std::vector<llama_lod_layer_op> ops;
     std::vector<lod_stats>          stats;
     std::mutex                      stats_mutex;
@@ -297,6 +316,10 @@ llama_lod::~llama_lod() {
     }
     if (!params.stats) {
         return;
+    }
+    if (use_gpu) {
+        LLAMA_LOG_INFO("%s: LoD gpu: %lld updates, host time fetch %.1f ms, regions %.1f ms, upload %.1f ms\n", __func__,
+                       (long long) pimpl->n_update, pimpl->t_fetch / 1e3, pimpl->t_assign / 1e3, pimpl->t_upload / 1e3);
     }
     for (int il = 0; il < n_layer; ++il) {
         const auto & L  = use_gpu ? pimpl->gpu_layers[il].host : pimpl->layers[il];
@@ -538,6 +561,8 @@ void llama_lod::update_gpu() {
     }
 
     if (!todo.empty()) {
+        pimpl->n_update++;
+        int64_t t0 = ggml_time_us();
         // fetch the newly archived K/V rows of every layer, as float [pos][kvh][d]
         const int64_t first = pimpl->gpu_layers[todo[0]].host.coverage + 1;
         const int64_t cnt   = target + 1 - first;
@@ -572,6 +597,8 @@ void llama_lod::update_gpu() {
             }
         }
 
+        int64_t t1 = ggml_time_us();
+        pimpl->t_fetch += t1 - t0;
         // region updates, one job per (layer, KV head)
         std::vector<std::pair<int, int>> jobs;
         for (int il : todo) {
@@ -604,6 +631,8 @@ void llama_lod::update_gpu() {
             t.join();
         }
 
+        int64_t t2 = ggml_time_us();
+        pimpl->t_assign += t2 - t1;
         // upload
         std::vector<ggml_fp16_t> f16;
         std::vector<float> f32;
@@ -650,6 +679,7 @@ void llama_lod::update_gpu() {
                 ggml_backend_tensor_set(G.meta, meta.data(), (size_t) h * G.meta->nb[1], meta.size() * sizeof(int32_t));
             }
         }
+        pimpl->t_upload += ggml_time_us() - t2;
     }
 
     for (int il = 0; il < n_layer; ++il) {
@@ -958,6 +988,18 @@ ggml_tensor * llama_lod::build_attn(ggml_context * ctx, ggml_tensor * q, ggml_te
                           lod_attn_op, GGML_N_TASKS_MAX, &op);
 }
 
+bool llama_lod::applies(int il) const {
+    if (params.layers.empty()) {
+        return true;
+    }
+    for (const auto & r : params.layers) {
+        if (il >= r.first && il <= r.second) {
+            return true;
+        }
+    }
+    return false;
+}
+
 ggml_tensor * llama_lod::build_attn_gpu(ggml_context * ctx, ggml_tensor * q, ggml_tensor * k, ggml_tensor * v,
                                         ggml_tensor * k_cpy, ggml_tensor * v_cpy, float scale, int il) {
     auto & G = pimpl->gpu_layers[il];
@@ -1023,9 +1065,19 @@ std::unique_ptr<llama_lod> llama_lod_from_env(int n_layer, int n_head, int n_hea
         LLAMA_LOG_ERROR("%s: LLAMA_LOD: %s\n", __func__, err.c_str());
         GGML_ABORT("invalid LLAMA_LOD");
     }
+    std::vector<ggml_backend_buffer_type_t> bufts = layer_buft;
+    for (size_t il = 0; il < bufts.size(); ++il) {
+        bool on = params.layers.empty();
+        for (const auto & r : params.layers) {
+            on = on || ((int) il >= r.first && (int) il <= r.second);
+        }
+        if (!on) {
+            bufts[il] = nullptr;
+        }
+    }
     bool gpu = false;
     if (params.impl != 0) {
-        for (auto * b : layer_buft) {
+        for (auto * b : bufts) {
             if (b && !ggml_backend_buft_is_host(b)) {
                 gpu = true;
             }
@@ -1036,5 +1088,5 @@ std::unique_ptr<llama_lod> llama_lod_from_env(int n_layer, int n_head, int n_hea
     }
     LLAMA_LOG_INFO("%s: LoD attention enabled (%s): %s\n", __func__, gpu ? "gpu" : "cpu reference", params.to_string().c_str());
     return std::make_unique<llama_lod>(params, n_layer, n_head, n_head_kv, head_dim_k, head_dim_v,
-                                       n_ctx, gpu ? layer_buft : std::vector<ggml_backend_buffer_type_t>());
+                                       n_ctx, gpu ? bufts : std::vector<ggml_backend_buffer_type_t>());
 }

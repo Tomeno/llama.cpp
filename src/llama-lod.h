@@ -63,6 +63,8 @@ struct llama_lod_params {
     int32_t     trace_every    = 1;
     int32_t     trace_near     = 8;     // also log the regions ranked just after the routed ones
     int32_t     impl           = -1;    // -1 auto, 0 cpu reference, 1 gpu
+    // layers using LoD (the others keep dense attention), e.g. "layers=0-9:20-21"; empty: all
+    std::vector<std::pair<int, int>> layers;
 
     // parse "key=value,key=value"; returns false and sets err on failure
     bool parse(const std::string & spec, std::string & err);
@@ -93,6 +95,9 @@ struct llama_lod {
     const int dv;
 
     bool gpu() const { return use_gpu; }
+
+    // whether layer il uses LoD (see llama_lod_params::layers)
+    bool applies(int il) const;
 
     // called by llama_context before the graph of each ubatch is built (GPU: after the backends are synchronized);
     // the GPU implementation updates and uploads the region state here

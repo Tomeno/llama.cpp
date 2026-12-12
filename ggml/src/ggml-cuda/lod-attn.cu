@@ -4,7 +4,7 @@
 //
 // srcs:
 //   0 q     F32 [D, H, n_q]
-//   1 k     the layer's K cache view [D, n_kv_head, n_kv] (F32, F16 or Q8_0); cell index == position
+//   1 k     the layer's K cache view [D, n_kv_head, n_kv] (F32, F16, Q8_0 or Q5_1); cell index == position
 //   2 v     the layer's V cache view [D, n_kv_head, n_kv]
 //   3 c     F32 [R_max, n_q, H]: q . (mean key of region r), unscaled
 //   4 cv    F32 [R_max, n_q, H]: q^2 . (key variance of region r), or NULL (no summary correction)
@@ -68,10 +68,19 @@ static __device__ __forceinline__ float lod_load(const char * row, const int d) 
         return ((const float *) row)[d];
     } else if constexpr (T == GGML_TYPE_F16) {
         return __half2float(((const half *) row)[d]);
-    } else {
-        static_assert(T == GGML_TYPE_Q8_0, "unsupported type");
+    } else if constexpr (T == GGML_TYPE_Q8_0) {
         const block_q8_0 * b = (const block_q8_0 *) row + d/QK8_0;
         return __half2float(b->d) * (float) b->qs[d % QK8_0];
+    } else {
+        static_assert(T == GGML_TYPE_Q5_1, "unsupported type");
+        const block_q5_1 * b = (const block_q5_1 *) row + d/QK5_1;
+        const int j = d % QK5_1;
+        uint32_t qh;
+        memcpy(&qh, b->qh, sizeof(qh));
+        const int lo = j < QK5_1/2 ? (b->qs[j] & 0x0F) : (b->qs[j - QK5_1/2] >> 4);
+        const int q5 = lo | (((qh >> j) & 1) << 4);
+        const float2 dm = __half22float2(b->dm);
+        return dm.x * (float) q5 + dm.y;
     }
 }
 
@@ -425,7 +434,7 @@ static __global__ void __launch_bounds__(LOD_NT) lod_combine_kernel(
 }
 
 static bool lod_type_ok(ggml_type t) {
-    return t == GGML_TYPE_F32 || t == GGML_TYPE_F16 || t == GGML_TYPE_Q8_0;
+    return t == GGML_TYPE_F32 || t == GGML_TYPE_F16 || t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q5_1;
 }
 
 bool ggml_cuda_internal_lod_attn_supported(const ggml_tensor * op) {
@@ -471,6 +480,7 @@ static void lod_attn_dispatch_v(ggml_backend_cuda_context & ctx, ggml_tensor * d
         case GGML_TYPE_F32:  lod_attn_launch<D, TK, GGML_TYPE_F32 >(ctx, dst, p); break;
         case GGML_TYPE_F16:  lod_attn_launch<D, TK, GGML_TYPE_F16 >(ctx, dst, p); break;
         case GGML_TYPE_Q8_0: lod_attn_launch<D, TK, GGML_TYPE_Q8_0>(ctx, dst, p); break;
+        case GGML_TYPE_Q5_1: lod_attn_launch<D, TK, GGML_TYPE_Q5_1>(ctx, dst, p); break;
         default: GGML_ABORT("LoD: unsupported V type");
     }
 }
@@ -481,6 +491,7 @@ static void lod_attn_dispatch_k(ggml_backend_cuda_context & ctx, ggml_tensor * d
         case GGML_TYPE_F32:  lod_attn_dispatch_v<D, GGML_TYPE_F32 >(ctx, dst, p); break;
         case GGML_TYPE_F16:  lod_attn_dispatch_v<D, GGML_TYPE_F16 >(ctx, dst, p); break;
         case GGML_TYPE_Q8_0: lod_attn_dispatch_v<D, GGML_TYPE_Q8_0>(ctx, dst, p); break;
+        case GGML_TYPE_Q5_1: lod_attn_dispatch_v<D, GGML_TYPE_Q5_1>(ctx, dst, p); break;
         default: GGML_ABORT("LoD: unsupported K type");
     }
 }
