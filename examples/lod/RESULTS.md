@@ -300,3 +300,9 @@ wikitext, LoD prompt processing, ubatch 256:
 | + rebalance=3 | | 0.0053 (0.0022) | 7.883 |
 
 The noise floor is 50x below Nanbeige's, and the top 1% of positions carry ~20% of the KL (Nanbeige: 86%).
+
+Replay (`lod_replay.py`, 32K wikitext dump, last 256 queries) against KL on the same model: paper 0.082 / best
+0.050 / summary_gamma 0.75, 1.0, 1.25 with route_gamma 0.5: 0.044, 0.041, 0.042; route_gamma 0.35-0.75 no change.
+Both rank the settings alike and find route_gamma flat and summary_gamma flat around 1.0, but the replay
+overstates the gain of the mass correction (-19% vs -7% in KL). Gamma sweep in KL at 32K: summary_gamma
+0.75 / 1.25 with route_gamma 0.5: 0.0028 / 0.0027; summary_gamma 1.0 with route_gamma 0.75 / 0.35: 0.0026 / 0.0027.

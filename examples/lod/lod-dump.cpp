@@ -36,6 +36,7 @@ struct lod_dump_state {
     std::string   dir;
     std::set<int> layers;      // empty = all
     int64_t       ubatch = -1; // index of the current ubatch
+    int           q_layer0 = -1; // first layer whose Q is dumped
     std::vector<int64_t> v_ubatch; // last ubatch in which V of a layer was written
     std::vector<int64_t> o_ubatch; // same for the attention output
     std::vector<uint8_t> host;
@@ -94,7 +95,11 @@ static bool cb_eval(ggml_tensor * t, bool ask, void * user_data) {
         return true;
     }
 
-    if (kind == 'q' && (st->layers.empty() ? il == 0 : il == *st->layers.begin())) {
+    // a new ubatch starts at the first layer with attention (layer 0 can be recurrent)
+    if (kind == 'q' && st->q_layer0 < 0) {
+        st->q_layer0 = il;
+    }
+    if (kind == 'q' && il == st->q_layer0) {
         st->ubatch++;
     }
     if (kind == 'v' || kind == 'o') {
