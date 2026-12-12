@@ -157,6 +157,71 @@ LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, in
 // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
 LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);
 
+// Recurrent state of one sequence (the "s" rows of the recurrent memory, e.g. delta-net matrices), F32 only.
+// The sequence must own its cell alone (no seq_cp sharing). Returns the size of layer il in floats (0: no state on
+// that layer, dst == src == nullptr: query only), -1 on error.
+LLAMA_API int64_t llama_memory_seq_state_get(struct llama_context * ctx, llama_seq_id seq_id, int32_t il, float * dst);
+LLAMA_API int64_t llama_memory_seq_state_set(struct llama_context * ctx, llama_seq_id seq_id, int32_t il, const float * src);
+// ... the token shift row of layer il (RWKV: [n_embd_r] floats; the last normed inputs of the time mix and channel mix)
+LLAMA_API int64_t llama_memory_seq_shift_get(struct llama_context * ctx, llama_seq_id seq_id, int32_t il, float * dst);
+LLAMA_API int64_t llama_memory_seq_shift_set(struct llama_context * ctx, llama_seq_id seq_id, int32_t il, const float * src);
+
+// log-prob mode, temp > 0 (0: off, the default): every output row of a decode is the log-prob of a given target token
+// (log-softmax at temperature temp, computed on the device, clamped at about -87.3) instead of the logits, which are not
+// copied out. Before every decode, targets[i] is the target of batch token i (only the outputs are read).
+LLAMA_API void  llama_set_logprobs       (struct llama_context * ctx, float temp);
+LLAMA_API void  llama_set_logprob_targets(struct llama_context * ctx, const llama_token * targets, int32_t n_tokens);
+LLAMA_API float llama_get_logprob_ith    (struct llama_context * ctx, int32_t i);
+
+// state-gradient mode (needs the log-prob mode; models with support: EdgeRock, RWKV7): a decode also computes the gradient of
+// sum_i w[i] * logp[i] over the log-prob outputs (w[i]: the weight of batch token i, set before every decode) with respect
+// to the initial recurrent state of every sequence of the batch (the rows of llama_memory_seq_state_get). Every sequence
+// must start at position 0 and the batch must fit in one ubatch. The memory of the sequences is not written: remove
+// them after the decode.
+LLAMA_API void    llama_set_state_grad        (struct llama_context * ctx, bool on);
+// gradient checkpointing: the backward pass in segments of n_layers layers, each recomputed from the hidden state at its
+// start (kept by a forward pass): less memory (about one segment of activations), one more forward pass; 0: off
+LLAMA_API void    llama_set_state_grad_ckpt   (struct llama_context * ctx, int32_t n_layers);
+LLAMA_API void    llama_set_state_grad_weights(struct llama_context * ctx, const float * w, int32_t n_tokens);
+// the gradient of layer il of seq_id from the last decode; returns its size in floats (0: no state on that layer, dst ==
+// nullptr: query only), -1 if the last decode had no such sequence or layer
+LLAMA_API int64_t llama_get_state_grad        (struct llama_context * ctx, llama_seq_id seq_id, int32_t il, float * dst);
+// ... of the initial token shift (RWKV7; the rows of llama_memory_seq_shift_get)
+LLAMA_API int64_t llama_get_state_grad_shift  (struct llama_context * ctx, llama_seq_id seq_id, int32_t il, float * dst);
+// backpropagation through time over chunks (RWKV7): the gradient of the loss with respect to the final state of seq_id on
+// layer il, g_s [n_embd_s] for the wkv state and g_r [n_embd_r] for the token shift (nullptr: zero). The next decodes
+// in the state-gradient mode add sum(g_s * s_end) + sum(g_r * r_end) to their loss (also with weights all zero), so the
+// gradients of the initial state and of the LoRA tensors include what comes after the chunk; kept until cleared
+LLAMA_API bool    llama_set_state_grad_end    (struct llama_context * ctx, llama_seq_id seq_id, int32_t il, const float * g_s, const float * g_r);
+LLAMA_API void    llama_clear_state_grad_end  (struct llama_context * ctx);
+
+// LoRA training. The A and B tensors of an adapter, sorted by name ("<weight>.lora_a" / ".lora_b"); get and set work on
+// F32 adapters only and return the number of floats (-1: no such tensor or not F32), shape: ne[0] ne[1] as in ggml
+LLAMA_API int32_t      llama_adapter_lora_n_tensors   (const struct llama_adapter_lora * adapter);
+LLAMA_API const char * llama_adapter_lora_tensor_name (const struct llama_adapter_lora * adapter, int32_t i);
+LLAMA_API int64_t      llama_adapter_lora_tensor_shape(const struct llama_adapter_lora * adapter, int32_t i, int64_t * ne);
+LLAMA_API int64_t      llama_adapter_lora_tensor_get  (const struct llama_adapter_lora * adapter, int32_t i, float * dst);
+LLAMA_API int64_t      llama_adapter_lora_tensor_set  (      struct llama_adapter_lora * adapter, int32_t i, const float * src);
+
+// in the state-gradient mode, the A and/or B tensors of an adapter (F32, active in the context) are parameters too: every
+// decode adds the gradient of the loss with respect to them to an accumulator (summed over the sequences of the batch).
+// adapter nullptr: off. Setting it clears the accumulator.
+LLAMA_API void    llama_set_lora_grad  (struct llama_context * ctx, struct llama_adapter_lora * adapter, bool train_a, bool train_b);
+// the accumulated gradient of tensor i of that adapter (its size in floats, 0: not trained, -1: no such tensor)
+LLAMA_API int64_t llama_get_lora_grad  (struct llama_context * ctx, int32_t i, float * dst);
+LLAMA_API void    llama_clear_lora_grad(struct llama_context * ctx);
+
+// gives seq_id its own recurrent cell now (device copy) when it shares one, e.g. right after llama_memory_seq_cp,
+// so that llama_memory_seq_state_set works before the next decode; false on error
+LLAMA_API bool llama_memory_seq_unshare(struct llama_context * ctx, llama_seq_id seq_id);
+
+// gives the empty sequence seq_id a zeroed recurrent cell before any token, so that llama_memory_seq_state_set can set
+// its initial state (a state without a prefix); its first decode starts at position 0 from that state; false on error
+LLAMA_API bool llama_memory_seq_seed(struct llama_context * ctx, llama_seq_id seq_id);
+
+// true for the layers of the model that keep a recurrent state (hybrid models: not the attention layers)
+LLAMA_API bool llama_model_layer_is_recr(const struct llama_model * model, int32_t il);
+
 //
 // model/context data extraction
 //

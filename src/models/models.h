@@ -45,6 +45,14 @@ struct llm_build_delta_net_base : public llm_graph_context {
                 ggml_tensor * b,
                 ggml_tensor * s);
 
+    // the differentiable delta net (state-gradient mode; the fused op has no backward pass)
+    std::pair<ggml_tensor *, ggml_tensor *> build_delta_net_chunking(
+                ggml_tensor * q, ggml_tensor * k, ggml_tensor * v, ggml_tensor * g, ggml_tensor * b, ggml_tensor * s, int il);
+    std::pair<ggml_tensor *, ggml_tensor *> build_delta_net_autoregressive(
+                ggml_tensor * q, ggml_tensor * k, ggml_tensor * v, ggml_tensor * g, ggml_tensor * b, ggml_tensor * s, int il);
+    std::pair<ggml_tensor *, ggml_tensor *> build_delta_net_fused(
+                ggml_tensor * q, ggml_tensor * k, ggml_tensor * v, ggml_tensor * g, ggml_tensor * b, ggml_tensor * s);
+
     // read conv state from cache, concat with qkv_mixed, write back (single slot or per-token)
     // qkv_mixed: (qkv_dim, n_seq_tokens, n_seqs); returns conv_input: (kernel_size + n_seq_tokens - 1, channels, n_seqs)
     ggml_tensor * build_conv_state(
@@ -157,12 +165,49 @@ struct llm_build_rwkv7_base : public llm_graph_context {
                                           ggml_tensor *       cur,
                                           ggml_tensor *       x_prev,
                                           llm_arch            arch) const;
+    // shift (the token shift [n_embd, 1, n_seqs], may be nullptr): the fused ops (ggml_rwkv7_*) replace x_prev and most
+    // of the element-wise ops
     ggml_tensor * build_rwkv7_time_mix(llm_graph_input_rs * inp,
                                        ggml_tensor *        cur,
                                        ggml_tensor *        x_prev,
                                        ggml_tensor *&       first_layer_value,
                                        const llama_ubatch & ubatch,
-                                       int                  il) const;
+                                       int                  il,
+                                       ggml_tensor *        shift = nullptr) const;
+
+    // the fused ops can be used for this layer
+    bool rwkv7_fused(const llama_layer & layer) const;
+    // w2 * tanh(w1 * xw) (+ the decay-bias LoRA on w0), the decay before w0 and the sigmoid; w1/w2 take LoRAs
+    ggml_tensor * build_rwkv7_decay_pre(const llama_layer & layer, ggml_tensor * xw) const;
+
+    ggml_tensor * build_rwkv7_time_mix_fused(llm_graph_input_rs * inp,
+                                             ggml_tensor *        cur,
+                                             ggml_tensor *        shift,
+                                             ggml_tensor *&       first_layer_value,
+                                             const llama_ubatch & ubatch,
+                                             int                  il) const;
+
+    // wkv7 from the state of layer il (a parameter in the state-gradient mode), the new state is stored; the output
+    // [n_embd * n_tokens]
+    ggml_tensor * build_rwkv7_wkv(llm_graph_input_rs * inp,
+                                  ggml_tensor *        r,
+                                  ggml_tensor *        w,
+                                  ggml_tensor *        k,
+                                  ggml_tensor *        v,
+                                  ggml_tensor *        a,
+                                  ggml_tensor *        b,
+                                  int64_t              n_seqs,
+                                  int                  il) const;
+
+    // state_grad with gradient checkpointing: a [n_embd, n_tokens, ne2] input tensor from host data
+    ggml_tensor * build_seg_host(const std::vector<float> * data, int64_t ne2) const;
+
+    // state_grad: the initial token shift of layer il as a parameter, [n_embd, token_shift_count, n_seqs]
+    ggml_tensor * build_rwkv7_shift_param(int il) const;
+
+    // state_grad with given gradients of the final states (state_end): adds sum(end * gradient) to the loss; end: the
+    // final wkv state (shift = false) or token shift (true) of layer il, [n_embd_s or n_embd_r, n_seqs] in elements
+    void build_rwkv7_state_end_loss(ggml_tensor * end, int il, bool shift) const;
 };
 
 //
@@ -3030,6 +3075,69 @@ struct llama_model_qwen35 : public llama_model_base {
     virtual bool has_lm_head() const { return true; }
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
+
+
+class llm_graph_input_mem_rma;
+
+struct llama_model_edgerock : public llama_model_qwen35 {
+    llama_model_edgerock(const struct llama_model_params & params) : llama_model_qwen35(params) {}
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+
+    struct graph : public llm_build_delta_net_base {
+        graph(const llama_model & model, const llm_graph_params & params);
+    private:
+        ggml_tensor * build_layer_attn(
+    llm_graph_input_attn_kv_iswa * inp_attn,
+                    ggml_tensor * cur,
+                    ggml_tensor * inp_pos,
+                            int * sections,
+                            int   il);
+
+        // RMA read of the committed records + commit of the admitted ones, on the layer input (before attn_norm)
+        ggml_tensor * build_layer_mem(
+             llm_graph_input_rs * inp_rs,
+        llm_graph_input_mem_rma * inp_mem,
+                    ggml_tensor * cur,
+                    ggml_tensor * inp_pos,
+                            int * sections,
+                            int   il);
+
+        ggml_tensor * build_layer_attn_linear(
+             llm_graph_input_rs * inp,
+                    ggml_tensor * cur,
+                            int   il);
+
+        ggml_tensor * build_layer_ffn(
+                    ggml_tensor * cur,
+                            int   il);
+
+        ggml_tensor * build_norm_gated(
+                    ggml_tensor * input,
+                    ggml_tensor * weights,
+                    ggml_tensor * gate,
+                            int   layer);
+
+        // returns pair of qkv, z
+        std::pair<ggml_tensor *, ggml_tensor *> build_qkvz(
+                    ggml_tensor * input,
+                            int   il);
+
+        // state_grad: attention over the K/V of the ubatch itself (no KV cache, so the gradients reach K and V)
+        ggml_tensor * build_attn_grad(
+                    ggml_tensor * q,
+                    ggml_tensor * k,
+                    ggml_tensor * v,
+                          float   kq_scale);
+
+        const llama_model & model;
+
+        ggml_tensor * kq_mask_grad = nullptr; // state_grad: [n_tokens, n_tokens] causal sliding window mask of the ubatch
+    };
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
 
 // joint decision head of clef, on top of the final hidden states of a backbone evaluated without memory
 struct llama_clef_head {

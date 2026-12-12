@@ -2564,7 +2564,7 @@ struct test_get_rows : public test_case {
             ggml_set_name(rows, "view_of_rows");
         }
 
-        const bool grad_supported = !vs0 && ggml_is_matrix(in) && ggml_is_vector(rows);
+        const bool grad_supported = !vs0;
         if (grad_supported) {
             ggml_set_param(in);
             // rows is a constant input -> no gradients
@@ -3748,8 +3748,9 @@ struct test_bin_bcast : public test_case {
             ggml_set_name(b[i], (std::string("b") + std::to_string(i)).c_str());
         }
 
-        // The backward pass supports broadcasting only for GGML_ADD:
-        const bool grad_supported = op == ggml_add && type_dst == GGML_TYPE_COUNT && ggml_are_same_shape(a, b[0]) && nf == 1 && !perm1;
+        // DIV with a broadcast b: the finite differences of the summed output are lost in rounding
+        const bool grad_supported = (op == ggml_add || op == ggml_sub || op == ggml_mul || (op == ggml_div && ggml_are_same_shape(a, b[0]))) &&
+            type_dst == GGML_TYPE_COUNT && nf == 1 && !perm1 && !src_overlap;
         if (grad_supported) {
             ggml_set_param(a);
             ggml_set_param(b[0]);
@@ -5691,10 +5692,15 @@ struct test_ssm_conv : public test_case {
             a = ggml_view_3d(ctx, a_full, ne_a[0], ne_a[1], ne_a[2], a_full->nb[1], 2 * a_full->nb[2], a_full->nb[2]);
         } else {
             a = ggml_new_tensor(ctx, type, 4, ne_a.data());
+            ggml_set_param(a);
         }
         ggml_tensor * b   = ggml_new_tensor(ctx, type, 4, ne_b.data());
         ggml_tensor * out = ggml_ssm_conv(ctx, a, b);
         return out;
+    }
+    // linear in a: a large step keeps the finite differences above the rounding of the sum
+    float grad_eps() override {
+        return 1.0f;
     }
 };
 
@@ -6904,12 +6910,14 @@ struct test_rwkv_wkv7 : public test_case {
     const int64_t n_seqs;
 
     std::string vars() override {
-        return VARS_TO_STR5(type, head_count, head_size, n_seq_tokens, n_seqs);
+        return VARS_TO_STR6(type, head_count, head_size, n_seq_tokens, n_seqs, inplace);
     }
 
+    const bool inplace;
+
     test_rwkv_wkv7(ggml_type type = GGML_TYPE_F32,
-            int64_t head_count = 32, int64_t head_size = 64, int64_t n_seq_tokens = 32, int64_t n_seqs = 32)
-        : type(type), head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs) {}
+            int64_t head_count = 32, int64_t head_size = 64, int64_t n_seq_tokens = 32, int64_t n_seqs = 32, bool inplace = false)
+        : type(type), head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs), inplace(inplace) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         const int64_t n_tokens = n_seq_tokens * n_seqs;
@@ -6923,8 +6931,119 @@ struct test_rwkv_wkv7 : public test_case {
         a = ggml_l2_norm(ctx, a, 1e-7F);
         b = ggml_l2_norm(ctx, b, 1e-7F);
         ggml_tensor * s   = ggml_new_tensor(ctx, type, 2, std::vector<int64_t>{ head_size * head_size * head_count, n_seqs }.data());
-        ggml_tensor * out = ggml_rwkv_wkv7(ctx, r, w, k, v, a, b, s);
+        // in place: the output only (the state is written over s)
+        ggml_tensor * out = inplace ? ggml_rwkv_wkv7_inplace(ctx, r, w, k, v, a, b, s) : ggml_rwkv_wkv7(ctx, r, w, k, v, a, b, s);
         return out;
+    }
+};
+
+// GGML_OP_RWKV_WKV7_BACK
+struct test_rwkv_wkv7_back : public test_case {
+    const int64_t head_count;
+    const int64_t head_size;
+    const int64_t n_seq_tokens;
+    const int64_t n_seqs;
+
+    std::string vars() override {
+        return VARS_TO_STR4(head_count, head_size, n_seq_tokens, n_seqs);
+    }
+
+    test_rwkv_wkv7_back(int64_t head_count = 4, int64_t head_size = 64, int64_t n_seq_tokens = 37, int64_t n_seqs = 2)
+        : head_count(head_count), head_size(head_size), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t n_tokens = n_seq_tokens * n_seqs;
+        auto inp = [&]() { return ggml_new_tensor_3d(ctx, GGML_TYPE_F32, head_size, head_count, n_tokens); };
+        ggml_tensor * r  = inp();
+        ggml_tensor * w  = ggml_exp(ctx, ggml_scale(ctx, ggml_sigmoid(ctx, inp()), -0.606531f));
+        ggml_tensor * k  = inp();
+        ggml_tensor * v  = inp();
+        ggml_tensor * kk = ggml_l2_norm(ctx, inp(), 1e-12f);
+        ggml_tensor * a  = ggml_neg(ctx, kk);
+        ggml_tensor * b  = ggml_mul(ctx, kk, ggml_sigmoid(ctx, inp()));
+        ggml_tensor * s  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, head_size * head_size * head_count, n_seqs);
+        ggml_tensor * g  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, head_size * head_count, n_tokens + head_size * n_seqs);
+        return ggml_rwkv_wkv7_back(ctx, r, w, k, v, a, b, s, g);
+    }
+};
+
+// GGML_OP_RWKV7 (fused RWKV7 layer parts), and with back = true its GGML_OP_RWKV7_BACK for a random gradient
+struct test_rwkv7 : public test_case {
+    const ggml_rwkv7_op op;
+    const bool back;
+    const int64_t head_count;
+    const int64_t n_seq_tokens;
+    const int64_t n_seqs;
+
+    std::string vars() override {
+        return VARS_TO_STR5(op, back, head_count, n_seq_tokens, n_seqs);
+    }
+
+    test_rwkv7(ggml_rwkv7_op op = GGML_RWKV7_OP_LERP, bool back = false, int64_t head_count = 2, int64_t n_seq_tokens = 3,
+            int64_t n_seqs = 2)
+        : op(op), back(back), head_count(head_count), n_seq_tokens(n_seq_tokens), n_seqs(n_seqs) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t N = 64, C = N*head_count, T = n_seq_tokens*n_seqs;
+        auto act = [&]() { return ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, T); };
+        auto wgt = [&]() { return ggml_new_tensor_1d(ctx, GGML_TYPE_F32, C); };
+        ggml_tensor * out = nullptr;
+        switch (op) {
+            case GGML_RWKV7_OP_LERP: {
+                ggml_tensor * x  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C, n_seq_tokens, n_seqs);
+                ggml_tensor * ts = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C, 2, n_seqs); // strided shift as in the model
+                ggml_tensor * sh = ggml_view_3d(ctx, ts, C, 1, n_seqs, ts->nb[1], ts->nb[2], C*sizeof(float));
+                out = ggml_rwkv7_lerp(ctx, x, sh, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, 6));
+            } break;
+            case GGML_RWKV7_OP_KKA:   out = ggml_rwkv7_kka(ctx, act(), act(), wgt(), wgt(), wgt(), N); break;
+            case GGML_RWKV7_OP_VRES:  out = ggml_rwkv7_vres(ctx, act(), act(), act(), wgt()); break;
+            case GGML_RWKV7_OP_DECAY: out = ggml_rwkv7_decay(ctx, act(), wgt()); break;
+            case GGML_RWKV7_OP_OUT:
+                out = ggml_rwkv7_out(ctx, act(), act(), act(), act(), act(), wgt(), wgt(), wgt(), N, 64e-5f);
+                break;
+            case GGML_RWKV7_OP_LN:    out = ggml_rwkv7_ln(ctx, act(), wgt(), wgt(), 1e-5f); break;
+            case GGML_RWKV7_OP_RELU2: out = ggml_rwkv7_relu2(ctx, act()); break;
+            default: GGML_ABORT("fatal error");
+        }
+        if (!back) {
+            return out;
+        }
+        return ggml_rwkv7_back(ctx, out, ggml_new_tensor(ctx, GGML_TYPE_F32, 4, out->ne));
+    }
+};
+
+// GGML_OP_NORM / GGML_OP_L2_NORM gradients (weighted by a random tensor: the sum of a normalized row is constant)
+struct test_norm_grad : public test_case {
+    const bool l2;
+    const std::array<int64_t, 4> ne;
+
+    std::string vars() override {
+        return VARS_TO_STR2(l2, ne);
+    }
+
+    test_norm_grad(bool l2 = false, std::array<int64_t, 4> ne = {64, 5, 4, 3}) : l2(l2), ne(ne) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_set_param(x);
+        ggml_set_name(x, "x");
+        ggml_tensor * y = l2 ? ggml_l2_norm(ctx, x, 1e-12f) : ggml_norm(ctx, x, 1e-5f);
+        ggml_tensor * c = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_set_name(c, "c");
+        return ggml_mul(ctx, y, c);
+    }
+
+    float grad_eps() override {
+        return 1e-2f;
+    }
+
+    // f32 finite differences of a sum over thousands of elements: relative errors of ~1e-3
+    double max_maa_err() override {
+        return 1e-2;
+    }
+
+    bool grad_precise() override {
+        return true;
     }
 };
 
@@ -7746,6 +7865,36 @@ struct test_mul_mat_id_shared : public test_case {
     }
 };
 
+// GGML_OP_CONCAT along dim 0 with a transposed source (the conv input of delta-net layers: concat(conv states, transpose(qkv)))
+struct test_concat_transposed : public test_case {
+    const ggml_type type;
+    const int64_t ne_a0;
+    const int64_t ne_b0;
+    const int64_t n1;
+    const int64_t n2;
+    const bool trans_a; // transpose a instead of b
+
+    std::string vars() override {
+        return VARS_TO_STR6(type, ne_a0, ne_b0, n1, n2, trans_a);
+    }
+
+    test_concat_transposed(ggml_type type = GGML_TYPE_F32, int64_t ne_a0 = 3, int64_t ne_b0 = 37, int64_t n1 = 100,
+            int64_t n2 = 2, bool trans_a = false)
+        : type(type), ne_a0(ne_a0), ne_b0(ne_b0), n1(n1), n2(n2), trans_a(trans_a) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = trans_a ? ggml_transpose(ctx, ggml_new_tensor_3d(ctx, type, n1, ne_a0, n2))
+                                  : ggml_new_tensor_3d(ctx, type, ne_a0, n1, n2);
+        ggml_set_name(a, "a");
+        ggml_tensor * b = trans_a ? ggml_new_tensor_3d(ctx, type, ne_b0, n1, n2)
+                                  : ggml_transpose(ctx, ggml_new_tensor_3d(ctx, type, n1, ne_b0, n2));
+        ggml_set_name(b, "b");
+        ggml_tensor * out = ggml_concat(ctx, a, b, 0);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // GGML_OP_OUT_PROD
 struct test_out_prod : public test_case {
     const ggml_type type_a;
@@ -7756,7 +7905,7 @@ struct test_out_prod : public test_case {
     const std::array<int64_t, 2> bs; // dims 3 and 4
     const std::array<int64_t, 2> nr; // repeat in dims 3 and 4
     const bool trans_b;
-    const bool view_a;
+    const int view_a; // 0: a tensor, 1: every other row of a larger tensor (strided, as a slice of a memory bank), 2: offset by one element
 
     std::string vars() override {
         return VARS_TO_STR9(type_a, type_b, m, n, k, bs, nr, trans_b, view_a);
@@ -7770,22 +7919,43 @@ struct test_out_prod : public test_case {
             int64_t m = 32, int64_t n = 32, int64_t k = 32,
             std::array<int64_t, 2> bs = {10, 10},
             std::array<int64_t, 2> nr = {2, 2},
-            bool trans_b = false, bool view_a = false)
+            bool trans_b = false, int view_a = 0)
         : type_a(type_a), type_b(type_b), m(m), n(n), k(k), bs(bs), nr(nr), trans_b(trans_b), view_a(view_a) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * a = ggml_new_tensor_4d(ctx, type_a, m + (view_a ? 1 : 0), k, bs[0], bs[1]);
-        if (view_a) {
+        // the backward pass has no broadcast of a; with a non-F32 a, the gradient of b goes through a mul_mat that rounds it
+        const bool grad = nr[0] == 1 && nr[1] == 1 && type_a == GGML_TYPE_F32;
+
+        ggml_tensor * a;
+        if (view_a == 1) {
+            a = ggml_new_tensor_4d(ctx, type_a, m, 2*k, bs[0], bs[1]);
+            if (grad) {
+                ggml_set_param(a);
+            }
+            a = ggml_view_4d(ctx, a, m, k, bs[0], bs[1], 2*a->nb[1], a->nb[2], a->nb[3], a->nb[1]);
+        } else if (view_a == 2) {
+            a = ggml_new_tensor_4d(ctx, type_a, m + 1, k, bs[0], bs[1]);
             a = ggml_view_4d(ctx, a, m, k, bs[0], bs[1], a->nb[1], a->nb[2], a->nb[3], ggml_type_size(type_a));
+        } else {
+            a = ggml_new_tensor_4d(ctx, type_a, m, k, bs[0], bs[1]);
+            if (grad) {
+                ggml_set_param(a);
+            }
         }
         ggml_set_name(a, "a");
 
         ggml_tensor * b;
         if (trans_b) {
             b = ggml_new_tensor_4d(ctx, type_b, k, n, bs[0]*nr[0], bs[1]*nr[1]);
+            if (grad && type_b == GGML_TYPE_F32) {
+                ggml_set_param(b);
+            }
             b = ggml_transpose(ctx, b);
         } else {
             b = ggml_new_tensor_4d(ctx, type_b, n, k, bs[0]*nr[0], bs[1]*nr[1]);
+            if (grad && type_b == GGML_TYPE_F32) {
+                ggml_set_param(b);
+            }
         }
         ggml_set_name(b, "b");
 
@@ -9036,6 +9206,7 @@ struct test_concat : public test_case {
         if (v & 1) {
             auto ne = ne_a; ne[0] *= 2; ne[1] *= 4; ne[2] *= 3;
             a = ggml_new_tensor(ctx, type, 4, ne.data());
+            ggml_set_param(a);
             ggml_set_name(a, "a");
             ggml_set_param(a);
 
@@ -9044,6 +9215,7 @@ struct test_concat : public test_case {
         } else if (v & 4) {
             auto ne = ne_a; ne[2] *= 2; ne[3] *= 4;
             a = ggml_new_tensor(ctx, type, 4, ne.data());
+            ggml_set_param(a);
             ggml_set_name(a, "a");
             ggml_set_param(a);
 
@@ -9051,6 +9223,7 @@ struct test_concat : public test_case {
             ggml_set_name(a, "view_of_a");
         } else {
             a = ggml_new_tensor(ctx, type, 4, ne_a.data());
+            ggml_set_param(a);
             ggml_set_name(a, "a");
             // the transposed b cases target the forward kernel, a grad check of a there takes minutes
             if (!(v & 16)) {
@@ -9061,6 +9234,7 @@ struct test_concat : public test_case {
         if (v & 2) {
             auto ne = ne_b; ne[0] *= 3; ne[1] *= 2; ne[2] *= 4;
             b = ggml_new_tensor(ctx, type, 4, ne.data());
+            ggml_set_param(b);
             ggml_set_name(b, "b");
             ggml_set_param(b);
 
@@ -9069,6 +9243,7 @@ struct test_concat : public test_case {
         } else if (v & 8) {
             auto ne = ne_b; ne[2] *= 3; ne[3] *= 2;
             b = ggml_new_tensor(ctx, type, 4, ne.data());
+            ggml_set_param(b);
             ggml_set_name(b, "b");
             ggml_set_param(b);
 
@@ -9083,6 +9258,7 @@ struct test_concat : public test_case {
             ggml_set_name(b, "transpose_of_b");
         } else {
             b = ggml_new_tensor(ctx, type, 4, ne_b.data());
+            ggml_set_param(b);
             ggml_set_name(b, "b");
             ggml_set_param(b);
         }
@@ -10638,16 +10814,17 @@ struct test_acc : public test_case {
     const std::array<int64_t, 4> ne_a;
     const std::array<int64_t, 4> ne_b;
     const int64_t stride_dim;
+    const int64_t off2; // b goes to a at offset off2 along dim 2 (a slice, as the gradient of a view)
 
     std::string vars() override {
-        return VARS_TO_STR4(type, ne_a, ne_b, stride_dim);
+        return VARS_TO_STR5(type, ne_a, ne_b, stride_dim, off2);
     }
 
     test_acc(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne_a = {256, 17, 2, 3},
             std::array<int64_t, 4> ne_b = {256, 16, 2, 3},
-            uint64_t stride_dim = -1)
-        : type(type), ne_a(ne_a), ne_b(ne_b), stride_dim(stride_dim) {}
+            uint64_t stride_dim = -1, int64_t off2 = 0)
+        : type(type), ne_a(ne_a), ne_b(ne_b), stride_dim(stride_dim), off2(off2) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne_a.data());
@@ -10676,7 +10853,7 @@ struct test_acc : public test_case {
 
         // When ne_b[0] < ne_a[0], a->nb[1] != b->nb[1], so the stride
         // parameters to ggml_acc don't match b's natural stride.
-        ggml_tensor * out = ggml_acc(ctx, a, b, a->nb[1], a->nb[2], a->nb[3], 0);
+        ggml_tensor * out = ggml_acc(ctx, a, b, a->nb[1], a->nb[2], a->nb[3], off2*a->nb[2]);
         ggml_set_name(out, "out");
 
         return out;
@@ -10702,6 +10879,9 @@ struct test_pad : public test_case {
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne_a.data());
+        if (!circular) {
+            ggml_set_param(a);
+        }
         ggml_set_name(a, "a");
 
         ggml_tensor * out = circular
@@ -11879,9 +12059,21 @@ struct test_solve_tri : public test_case {
         return out;
     }
 
+    bool grad_precise() override {
+        return true;
+    }
+
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
-            if (strcmp(t->name, "a") == 0) {
+            if (strcmp(t->name, "a") == 0 && mode == MODE_GRAD) {
+                // well conditioned (I + small lower), so that finite differences are not lost in rounding
+                init_tensor_tril(t, -0.2f, 0.2f);
+                std::vector<float> d = tensor_to_float(t);
+                for (int64_t i = 0; i < ggml_nrows(t); i++) {
+                    d[i*t->ne[0] + i % t->ne[0]] += 1.0f;
+                }
+                ggml_backend_tensor_set(t, d.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "a") == 0) {
                 // note: avoid zeros in the diagonal
                 init_tensor_tril(t, 0.1, 1.0f);
             } else if (nan_out && strcmp(t->name, "out") == 0) {
@@ -13246,6 +13438,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 256, 8, 2, 1, 1, false, true, 3));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 4, 6, 5, 2, 3)); // batched, small enough for the gradient check
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F16, 256, 8, 2, 1, 1, false, true, 3));
     for (int n : { 31, 33, 64, 128, 256 }) {
         test_cases.emplace_back(new test_get_rows(GGML_TYPE_F16, n, 8, 5, 3, 2, false, false));
@@ -13254,6 +13447,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     test_cases.emplace_back(new test_get_rows_back(GGML_TYPE_F32, 1, 8, 2, 1, false));
     test_cases.emplace_back(new test_get_rows_back(GGML_TYPE_F32, 1, 70000, 4, 1, false)); // row count > CUDA grid-y limit (65535)
+    test_cases.emplace_back(new test_get_rows_back(GGML_TYPE_F32, 256, 1280, 1024, 4, false)); // batched, EdgeRock's memory commit
+    test_cases.emplace_back(new test_get_rows_back(GGML_TYPE_F32, 7, 70000, 70000, 2, false));
     for (ggml_type type : all_types) {
         for (bool v : {false, true}) {
             test_cases.emplace_back(new test_get_rows_back(type, 256, 5, 4, 1, v));
@@ -14467,6 +14662,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_rwkv_wkv7(GGML_TYPE_F32, 32, 64, 32, 1));
     test_cases.emplace_back(new test_rwkv_wkv7(GGML_TYPE_F32, 32, 64, 32, 4));
     test_cases.emplace_back(new test_rwkv_wkv7(GGML_TYPE_F32, 32, 64, 128, 4));
+    test_cases.emplace_back(new test_rwkv_wkv7(GGML_TYPE_F32, 32, 64, 1, 4, true));
+    test_cases.emplace_back(new test_rwkv_wkv7(GGML_TYPE_F32, 32, 64, 32, 4, true));
+    test_cases.emplace_back(new test_rwkv_wkv7_back(4, 64, 37, 2));
+    test_cases.emplace_back(new test_rwkv_wkv7_back(32, 64, 128, 1));
+    for (int op = 0; op < GGML_RWKV7_OP_COUNT; ++op) {
+        for (bool back : { false, true }) {
+            test_cases.emplace_back(new test_rwkv7((ggml_rwkv7_op) op, back));
+            test_cases.emplace_back(new test_rwkv7((ggml_rwkv7_op) op, back, 40, 37, 3));
+        }
+    }
+    test_cases.emplace_back(new test_norm_grad(false));
+    test_cases.emplace_back(new test_norm_grad(true));
 
     test_cases.emplace_back(new test_gla(GGML_TYPE_F32, 32, 64, 1, 1));
     test_cases.emplace_back(new test_gla(GGML_TYPE_F32, 32, 64, 32, 1));
@@ -15345,7 +15552,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
-    test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, 32, 13, 17, {2, 2}, {2, 1}, true, true));
+    test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, 32, 13, 17, {2, 2}, {2, 1}, true, 2));
 
     // ne2 sweep to cover the cublasSgemmStridedBatched path (dps2 == 1, ne2 > 1)
     for (int64_t ne2 : {1, 8, 16, 32}) {
@@ -15357,6 +15564,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t nr2 : {8, 16, 32}) {
         test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32,
                                                   256, 16, 16, {1, 1}, {nr2, 1}));
+    }
+
+    // transposed b and strided a (EdgeRock's memory read-out: out_prod(V bank view, transpose(attention weights)))
+    for (int view_a : {0, 1}) {
+        for (int n : {1, 4, 16}) {
+            test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, 256, n, 16, {1, 1}, {1, 1}, true, view_a));
+            test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, 256, n, 1280, {4, 1}, {1, 1}, true, view_a));
+        }
+        test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32, 256, 16, 16, {3, 2}, {2, 1}, false, view_a));
+    }
+
+    // the gradient of a mul_mat with a quantized weight: out_prod(weight, transpose(grad))
+    for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0}) {
+        test_cases.emplace_back(new test_out_prod(type_a, GGML_TYPE_F32, 512, 37, 1024, {1, 1}, {1, 1}, true));
     }
 
     // add_id
@@ -15653,6 +15874,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+        test_cases.emplace_back(new test_concat_transposed(type, 3, 37, 100, 2));
+        test_cases.emplace_back(new test_concat_transposed(type, 3, 515, 8192, 1));
+        test_cases.emplace_back(new test_concat_transposed(type, 37, 3, 64, 3, true));
+        test_cases.emplace_back(new test_concat_transposed(type, 1, 33, 31, 1));
+    }
+
     for (ggml_type type_a : { GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0 }) {
         for (int v : { 0, 4, 8, 12 }) {
             for (int dim : { 0, 1, 2, 3, }) {
@@ -15860,6 +16088,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_acc(GGML_TYPE_F32, {256, 17, 2, 3}, {256, 16, 2, 3}, 1));
     test_cases.emplace_back(new test_acc(GGML_TYPE_F32, {256, 17, 2, 3}, {128, 16, 2, 3}, 2));
     test_cases.emplace_back(new test_acc(GGML_TYPE_F32, {256, 17, 2, 3}, {64, 16, 2, 3}, 3));
+    test_cases.emplace_back(new test_acc(GGML_TYPE_F32, {8, 16, 3, 2}, {8, 16, 1, 2}, -1, 1));
+    test_cases.emplace_back(new test_acc(GGML_TYPE_F32, {128, 64, 4, 32}, {128, 64, 1, 32}, -1, 3));
 
     test_cases.emplace_back(new test_pad());
     test_cases.emplace_back(new test_pad(GGML_TYPE_F32, {33, 17, 2, 1}, 4, 3, true)); // circular

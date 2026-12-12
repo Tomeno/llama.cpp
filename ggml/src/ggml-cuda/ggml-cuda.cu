@@ -61,6 +61,7 @@
 #include "ggml-cuda/unary.cuh"
 #include "ggml-cuda/upscale.cuh"
 #include "ggml-cuda/wkv.cuh"
+#include "ggml-cuda/rwkv7.cuh"
 #include "ggml-cuda/gla.cuh"
 #include "ggml-cuda/gated_delta_net.cuh"
 #include "ggml-cuda/dsv4-hc.cuh"
@@ -2939,6 +2940,15 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_RWKV_WKV7:
             ggml_cuda_op_rwkv_wkv7(ctx, dst);
             break;
+        case GGML_OP_RWKV_WKV7_BACK:
+            ggml_cuda_op_rwkv_wkv7_back(ctx, dst);
+            break;
+        case GGML_OP_RWKV7:
+            ggml_cuda_op_rwkv7(ctx, dst);
+            break;
+        case GGML_OP_RWKV7_BACK:
+            ggml_cuda_op_rwkv7_back(ctx, dst);
+            break;
         case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
             ggml_cuda_cross_entropy_loss_back(ctx, dst);
             break;
@@ -4328,7 +4338,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 }
             }
         case GGML_OP_OUT_PROD:
-            return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32;
+            return ggml_cuda_out_prod_supported(op);
         case GGML_OP_GET_ROWS:
             {
                 switch (op->src[0]->type) {
@@ -4368,7 +4378,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 }
             }
         case GGML_OP_GET_ROWS_BACK:
-            return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && op->ne[2] == 1 && op->ne[3] == 1;
+            return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]) &&
+                op->ne[2]*op->ne[3] <= UINT16_MAX;
         case GGML_OP_SET_ROWS:
             {
                 return (
@@ -4681,6 +4692,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 }
             }
             return true;
+        case GGML_OP_RWKV_WKV7_BACK:
+            return op->src[0]->ne[0] == CUDA_WKV_BLOCK_SIZE;
+        case GGML_OP_RWKV7:
+        case GGML_OP_RWKV7_BACK:
+            return ggml_cuda_rwkv7_supported(op);
         case GGML_OP_GATED_DELTA_NET:
             return ggml_are_same_stride(op->src[0], op->src[1]);
         case GGML_OP_DSV4_HC_COMB:

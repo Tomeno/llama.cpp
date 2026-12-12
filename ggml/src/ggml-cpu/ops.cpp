@@ -5759,7 +5759,8 @@ void ggml_compute_forward_set_rows(
 
 // ggml_compute_forward_get_rows_back
 
-static void ggml_compute_forward_get_rows_back_f32_f16(
+template <typename T>
+static void ggml_compute_forward_get_rows_back_t(
         const ggml_compute_params * params,
               ggml_tensor * dst) {
 
@@ -5772,60 +5773,32 @@ static void ggml_compute_forward_get_rows_back_f32_f16(
 
     GGML_ASSERT(ggml_is_contiguous(dst));
 
-    // ggml_compute_forward_dup_same_cont(params, opt0, dst);
-
     memset(dst->data, 0, ggml_nbytes(dst));
 
-    const int nc = src0->ne[0];
-    const int nr = ggml_nelements(src1);
+    const int64_t nc = src0->ne[0];
+    const int64_t nr = src1->ne[0];
 
     GGML_ASSERT( dst->ne[0] == nc);
-    GGML_ASSERT(src0->nb[0] == sizeof(ggml_fp16_t));
+    GGML_ASSERT(src0->nb[0] == sizeof(T));
 
-    for (int i = 0; i < nr; ++i) {
-        const int r = ((int32_t *) src1->data)[i];
+    for (int64_t i3 = 0; i3 < src1->ne[2]; ++i3) {
+        for (int64_t i2 = 0; i2 < src1->ne[1]; ++i2) {
+            for (int64_t i = 0; i < nr; ++i) {
+                const int64_t r = *(const int32_t *) ((const char *) src1->data + i*src1->nb[0] + i2*src1->nb[1] + i3*src1->nb[2]);
 
-        GGML_ASSERT(r >= 0 && r < dst->ne[1]);
+                GGML_ASSERT(r >= 0 && r < dst->ne[1]);
 
-        for (int j = 0; j < nc; ++j) {
-            ggml_fp16_t v = ((ggml_fp16_t *) ((char *) src0->data + i*src0->nb[1]))[j];
-            ((float *) ((char *) dst->data + r*dst->nb[1]))[j] += GGML_CPU_FP16_TO_FP32(v);
+                float   * d = (float   *) ((char       *)  dst->data + r*dst->nb[1]  + i2*dst->nb[2]  + i3*dst->nb[3]);
+                const T * x = (const T *) ((const char *) src0->data + i*src0->nb[1] + i2*src0->nb[2] + i3*src0->nb[3]);
+                if constexpr (std::is_same_v<T, ggml_fp16_t>) {
+                    for (int64_t j = 0; j < nc; ++j) {
+                        d[j] += GGML_CPU_FP16_TO_FP32(x[j]);
+                    }
+                } else {
+                    ggml_vec_add_f32(nc, d, d, x);
+                }
+            }
         }
-    }
-}
-
-static void ggml_compute_forward_get_rows_back_f32(
-        const ggml_compute_params * params,
-              ggml_tensor * dst) {
-
-    const ggml_tensor * src0 = dst->src[0];
-    const ggml_tensor * src1 = dst->src[1];
-
-    if (params->ith != 0) {
-        return;
-    }
-
-    GGML_ASSERT(ggml_is_contiguous(dst));
-
-    // ggml_compute_forward_dup_same_cont(params, opt0, dst);
-
-    memset(dst->data, 0, ggml_nbytes(dst));
-
-    const int nc = src0->ne[0];
-    const int nr = ggml_nelements(src1);
-
-    GGML_ASSERT( dst->ne[0] == nc);
-    GGML_ASSERT(src0->nb[0] == sizeof(float));
-
-    for (int i = 0; i < nr; ++i) {
-        const int r = ((int32_t *) src1->data)[i];
-
-        GGML_ASSERT(r >= 0 && r < dst->ne[1]);
-
-        ggml_vec_add_f32(nc,
-                (float *) ((char *)  dst->data + r*dst->nb[1]),
-                (float *) ((char *)  dst->data + r*dst->nb[1]),
-                (float *) ((char *) src0->data + i*src0->nb[1]));
     }
 }
 
@@ -5838,11 +5811,11 @@ void ggml_compute_forward_get_rows_back(
     switch (src0->type) {
         case GGML_TYPE_F16:
             {
-                ggml_compute_forward_get_rows_back_f32_f16(params, dst);
+                ggml_compute_forward_get_rows_back_t<ggml_fp16_t>(params, dst);
             } break;
         case GGML_TYPE_F32:
             {
-                ggml_compute_forward_get_rows_back_f32(params, dst);
+                ggml_compute_forward_get_rows_back_t<float>(params, dst);
             } break;
         default:
             {
@@ -12151,7 +12124,8 @@ static void ggml_compute_forward_rwkv_wkv7_f32(
     const int64_t head_size = C / HEADS;
 
     float * dst_data = (float *) dst->data;
-    float * state = ((float *) dst->data) + C * T;
+    // in place (op_params[0]): the final state over the input state
+    float * state = ggml_get_op_params_i32(dst, 0) ? (float *) dst->src[6]->data : ((float *) dst->data) + C * T;
 
     const int ith = params->ith;
     const int nth = params->nth;
@@ -12354,6 +12328,354 @@ void ggml_compute_forward_rwkv_wkv7(
                 GGML_ABORT("fatal error");
             }
     }
+}
+
+// ggml_compute_forward_rwkv_wkv7_back
+
+// per (sequence, head): a forward pass keeps the state every CH tokens, then every chunk is recomputed from its
+// checkpoint (all states of the chunk) and backpropagated, the last one first
+static void ggml_compute_forward_rwkv_wkv7_back_f32(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    constexpr int64_t CH = 16;
+
+    const int64_t T      = dst->src[1]->ne[2];
+    const int64_t N      = dst->src[1]->ne[0];
+    const int64_t H      = dst->src[1]->ne[1];
+    const int64_t C      = N * H;
+    const int64_t n_seqs = dst->src[6]->ne[1];
+    const int64_t Ts     = T / n_seqs;
+    const int64_t n_ch   = (Ts + CH - 1) / CH;
+
+    const float * r  = (const float *) dst->src[0]->data;
+    const float * w  = (const float *) dst->src[1]->data;
+    const float * k  = (const float *) dst->src[2]->data;
+    const float * v  = (const float *) dst->src[3]->data;
+    const float * a  = (const float *) dst->src[4]->data;
+    const float * b  = (const float *) dst->src[5]->data;
+    const float * s0 = (const float *) dst->src[6]->data;
+    const float * gy = (const float *) dst->src[7]->data;
+    const float * gs = gy + C * T;
+
+    float * d  = (float *) dst->data;
+    float * dr = d;
+    float * dw = d + 1 * C * T;
+    float * dk = d + 2 * C * T;
+    float * dv = d + 3 * C * T;
+    float * da = d + 4 * C * T;
+    float * db = d + 5 * C * T;
+    float * ds = d + 6 * C * T;
+
+    std::vector<float> ck(n_ch * N * N);      // the state at the start of every chunk
+    std::vector<float> sb((CH + 1) * N * N);  // the states of the current chunk
+    std::vector<float> sa(CH * N), dS(N * N), dsa(N);
+
+    for (int64_t u = params->ith; u < n_seqs * H; u += params->nth) {
+        const int64_t bi = u / H;
+        const int64_t h  = u % H;
+        const int64_t so = bi * C * N + h * N * N;
+
+        // one step from S (state before token t) to S1; sav: S a
+        auto step = [&](const float * S, float * S1, float * sav, int64_t t) {
+            const int64_t o = t * C + h * N;
+            for (int64_t i = 0; i < N; ++i) {
+                float x = 0.0f;
+                for (int64_t j = 0; j < N; ++j) {
+                    x += S[i * N + j] * a[o + j];
+                }
+                sav[i] = x;
+                for (int64_t j = 0; j < N; ++j) {
+                    S1[i * N + j] = S[i * N + j] * w[o + j] + v[o + i] * k[o + j] + x * b[o + j];
+                }
+            }
+        };
+
+        // checkpoints
+        std::copy(s0 + so, s0 + so + N * N, sb.data());
+        for (int64_t t = 0; t < Ts; ++t) {
+            if (t % CH == 0) {
+                std::copy(sb.begin(), sb.begin() + N * N, ck.begin() + (t / CH) * N * N);
+            }
+            step(sb.data(), sb.data() + N * N, sa.data(), bi * Ts + t);
+            std::copy(sb.begin() + N * N, sb.begin() + 2 * N * N, sb.begin());
+        }
+
+        std::copy(gs + so, gs + so + N * N, dS.data());
+        for (int64_t c = n_ch - 1; c >= 0; --c) {
+            const int64_t tb = c * CH;
+            const int64_t te = std::min(Ts, tb + CH);
+            std::copy(ck.begin() + c * N * N, ck.begin() + (c + 1) * N * N, sb.begin());
+            for (int64_t t = tb; t < te; ++t) {
+                step(sb.data() + (t - tb) * N * N, sb.data() + (t - tb + 1) * N * N, sa.data() + (t - tb) * N, bi * Ts + t);
+            }
+            for (int64_t t = te - 1; t >= tb; --t) {
+                const int64_t o = (bi * Ts + t) * C + h * N;
+                const float * Sp = sb.data() + (t - tb) * N * N;
+                const float * Sc = Sp + N * N;
+                const float * sat = sa.data() + (t - tb) * N;
+                for (int64_t j = 0; j < N; ++j) {
+                    dr[o + j] = dw[o + j] = dk[o + j] = da[o + j] = db[o + j] = 0.0f;
+                }
+                for (int64_t i = 0; i < N; ++i) {
+                    const float dy = gy[o + i];
+                    float dvi = 0.0f, dsai = 0.0f;
+                    for (int64_t j = 0; j < N; ++j) {
+                        dr[o + j] += Sc[i * N + j] * dy;
+                        float & g = dS[i * N + j];
+                        g += dy * r[o + j];
+                        dvi  += g * k[o + j];
+                        dsai += g * b[o + j];
+                        dk[o + j] += g * v[o + i];
+                        db[o + j] += g * sat[i];
+                        dw[o + j] += g * Sp[i * N + j];
+                    }
+                    dv[o + i] = dvi;
+                    dsa[i] = dsai;
+                }
+                for (int64_t i = 0; i < N; ++i) {
+                    for (int64_t j = 0; j < N; ++j) {
+                        da[o + j] += dsa[i] * Sp[i * N + j];
+                        dS[i * N + j] = dS[i * N + j] * w[o + j] + dsa[i] * a[o + j];
+                    }
+                }
+            }
+        }
+        std::copy(dS.begin(), dS.end(), ds + so);
+    }
+}
+
+void ggml_compute_forward_rwkv_wkv7_back(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    GGML_ASSERT(dst->src[0]->type == GGML_TYPE_F32 && dst->src[6]->type == GGML_TYPE_F32);
+    ggml_compute_forward_rwkv_wkv7_back_f32(params, dst);
+}
+
+// ggml_compute_forward_rwkv7
+
+static inline float rwkv7_sigmoid(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+// rows of C (one token, or one token and lerp) split between the threads
+static void ggml_compute_forward_rwkv7_f32(const ggml_compute_params * params, ggml_tensor * dst, bool back) {
+    const ggml_rwkv7_op op = ggml_get_rwkv7_op(dst);
+    const ggml_tensor * fwd_src[GGML_MAX_SRC] = {};
+    for (int i = 0; i < GGML_MAX_SRC - 1; ++i) {
+        fwd_src[i] = dst->src[i];
+    }
+    const int64_t C  = fwd_src[0]->ne[0];
+    const int64_t T  = ggml_nelements(fwd_src[0]) / C;
+    const int     N  = ggml_get_op_params_i32(dst, 1);
+    const float   eps = ggml_get_op_params_f32(dst, 2);
+    const float * gr = back ? (const float *) dst->src[GGML_MAX_SRC - 1]->data : nullptr;
+    float * d = (float *) dst->data;
+    auto F = [&](int i) { return fwd_src[i] ? (const float *) fwd_src[i]->data : nullptr; };
+
+    const int64_t r0 = (T * params->ith) / params->nth;
+    const int64_t r1 = (T * (params->ith + 1)) / params->nth;
+
+    switch (op) {
+        case GGML_RWKV7_OP_LERP: {
+            const ggml_tensor * sh = fwd_src[1];
+            const int64_t Ts = fwd_src[0]->ne[1];
+            const int64_t K  = ggml_nelements(fwd_src[2]) / C;
+            const float * x = F(0), * mu = F(2);
+            auto prev = [&](int64_t t, int64_t c) {
+                const int64_t s = t / Ts;
+                return t % Ts ? x[(t - 1)*C + c] : *(const float *) ((const char *) sh->data + s*sh->nb[2] + c*sizeof(float));
+            };
+            for (int64_t t = r0; t < r1; ++t) {
+                if (!back) {
+                    for (int64_t k = 0; k < K; ++k) {
+                        for (int64_t c = 0; c < C; ++c) {
+                            const float xc = x[t*C + c];
+                            d[(k*T + t)*C + c] = xc + (prev(t, c) - xc) * mu[k*C + c];
+                        }
+                    }
+                    continue;
+                }
+                const bool last = (t + 1) % Ts == 0;
+                for (int64_t c = 0; c < C; ++c) {
+                    float dx = 0.0f, ds = 0.0f;
+                    for (int64_t k = 0; k < K; ++k) {
+                        const float m = mu[k*C + c];
+                        const float g = gr[(k*T + t)*C + c];
+                        dx += g * (1.0f - m);
+                        ds += g * m; // to the previous token (or the shift)
+                        if (!last) {
+                            dx += gr[(k*T + t + 1)*C + c] * m;
+                        }
+                    }
+                    d[t*C + c] = dx;
+                    if (t % Ts == 0) {
+                        d[T*C + (t / Ts)*C + c] = ds;
+                    }
+                }
+            }
+        } break;
+        case GGML_RWKV7_OP_KKA: {
+            const float * k = F(0), * a = F(1), * a0 = F(2), * k_k = F(3), * k_a = F(4);
+            for (int64_t t = r0; t < r1; ++t) {
+                for (int64_t h = 0; h < C / N; ++h) {
+                    const int64_t o = t*C + h*N;
+                    float q = 0.0f;
+                    for (int j = 0; j < N; ++j) {
+                        const float u = k[o + j] * k_k[h*N + j];
+                        q += u*u;
+                    }
+                    const float inv = 1.0f / fmaxf(sqrtf(q), 1e-12f);
+                    float dot = 0.0f; // back: sum(dkk * kk)
+                    for (int j = 0; j < N && back; ++j) {
+                        const int64_t c = h*N + j;
+                        const float kk = k[o + j] * k_k[c] * inv;
+                        const float av = rwkv7_sigmoid(a[o + j] + a0[c]);
+                        const float dkk = -gr[T*C + o + j] + gr[2*T*C + o + j] * av;
+                        dot += dkk * kk;
+                    }
+                    for (int j = 0; j < N; ++j) {
+                        const int64_t c = h*N + j;
+                        const float kv = k[o + j];
+                        const float kk = kv * k_k[c] * inv;
+                        const float av = rwkv7_sigmoid(a[o + j] + a0[c]);
+                        if (!back) {
+                            d[o + j]         = kv * (1.0f + k_a[c] * (av - 1.0f));
+                            d[T*C + o + j]   = -kk;
+                            d[2*T*C + o + j] = kk * av;
+                        } else {
+                            const float gk = gr[o + j], gb = gr[2*T*C + o + j];
+                            const float dkk = -gr[T*C + o + j] + gb * av;
+                            const float du  = (dkk - kk * dot) * inv;
+                            d[o + j]       = gk * (1.0f + k_a[c] * (av - 1.0f)) + du * k_k[c];
+                            d[T*C + o + j] = (gk * kv * k_a[c] + gb * kk) * av * (1.0f - av);
+                        }
+                    }
+                }
+            }
+        } break;
+        case GGML_RWKV7_OP_VRES: {
+            const float * v = F(0), * vf = F(1), * v12 = F(2), * v0 = F(3);
+            for (int64_t t = r0; t < r1; ++t) {
+                for (int64_t c = 0; c < C; ++c) {
+                    const int64_t i = t*C + c;
+                    const float gate = rwkv7_sigmoid(v12[i] + v0[c]);
+                    if (!back) {
+                        d[i] = v[i] + (vf[i] - v[i]) * gate;
+                    } else {
+                        d[i]         = gr[i] * (1.0f - gate);
+                        d[T*C + i]   = gr[i] * gate;
+                        d[2*T*C + i] = gr[i] * (vf[i] - v[i]) * gate * (1.0f - gate);
+                    }
+                }
+            }
+        } break;
+        case GGML_RWKV7_OP_DECAY: {
+            const float * w = F(0), * w0 = F(1);
+            for (int64_t t = r0; t < r1; ++t) {
+                for (int64_t c = 0; c < C; ++c) {
+                    const int64_t i = t*C + c;
+                    const float sg = rwkv7_sigmoid(w[i] + w0[c]);
+                    const float e  = expf(-0.606531f * sg);
+                    d[i] = back ? gr[i] * e * -0.606531f * sg * (1.0f - sg) : e;
+                }
+            }
+        } break;
+        case GGML_RWKV7_OP_OUT: {
+            const float * y = F(0), * r = F(1), * k = F(2), * v = F(3), * g = F(4), * lw = F(5), * lb = F(6), * rk = F(7);
+            for (int64_t t = r0; t < r1; ++t) {
+                for (int64_t h = 0; h < C / N; ++h) {
+                    const int64_t o = t*C + h*N;
+                    float mean = 0.0f, var = 0.0f, bonus = 0.0f;
+                    for (int j = 0; j < N; ++j) {
+                        mean  += y[o + j];
+                        bonus += r[o + j] * k[o + j] * rk[h*N + j];
+                    }
+                    mean /= N;
+                    for (int j = 0; j < N; ++j) {
+                        var += (y[o + j] - mean) * (y[o + j] - mean);
+                    }
+                    const float rstd = 1.0f / sqrtf(var / N + eps);
+                    if (!back) {
+                        for (int j = 0; j < N; ++j) {
+                            const int64_t c = h*N + j;
+                            const float z = (y[o + j] - mean) * rstd * lw[c] + lb[c] + bonus * v[o + j];
+                            d[o + j] = g ? z * g[o + j] : z;
+                        }
+                        continue;
+                    }
+                    float s_dn = 0.0f, s_dnn = 0.0f, s_dzv = 0.0f;
+                    for (int j = 0; j < N; ++j) {
+                        const int64_t c = h*N + j;
+                        const float dz = g ? gr[o + j] * g[o + j] : gr[o + j];
+                        const float yn = (y[o + j] - mean) * rstd;
+                        s_dn  += dz * lw[c];
+                        s_dnn += dz * lw[c] * yn;
+                        s_dzv += dz * v[o + j];
+                    }
+                    for (int j = 0; j < N; ++j) {
+                        const int64_t c = h*N + j;
+                        const float dz = g ? gr[o + j] * g[o + j] : gr[o + j];
+                        const float yn = (y[o + j] - mean) * rstd;
+                        d[o + j]         = (dz * lw[c] - s_dn / N - yn * s_dnn / N) * rstd;
+                        d[T*C + o + j]   = s_dzv * k[o + j] * rk[c];
+                        d[2*T*C + o + j] = s_dzv * r[o + j] * rk[c];
+                        d[3*T*C + o + j] = dz * bonus;
+                        d[4*T*C + o + j] = g ? gr[o + j] * (yn * lw[c] + lb[c] + bonus * v[o + j]) : 0.0f;
+                    }
+                }
+            }
+        } break;
+        case GGML_RWKV7_OP_LN: {
+            const float * x = F(0), * lw = F(1), * lb = F(2);
+            for (int64_t t = r0; t < r1; ++t) {
+                const float * xr = x + t*C;
+                double mean = 0.0, var = 0.0;
+                for (int64_t c = 0; c < C; ++c) {
+                    mean += xr[c];
+                }
+                mean /= C;
+                for (int64_t c = 0; c < C; ++c) {
+                    var += (xr[c] - mean) * (xr[c] - mean);
+                }
+                const float rstd = 1.0f / sqrtf((float) (var / C) + eps);
+                if (!back) {
+                    for (int64_t c = 0; c < C; ++c) {
+                        d[t*C + c] = (float) (xr[c] - mean) * rstd * lw[c] + lb[c];
+                    }
+                    continue;
+                }
+                double s_dn = 0.0, s_dnn = 0.0;
+                for (int64_t c = 0; c < C; ++c) {
+                    const float dn = gr[t*C + c] * lw[c];
+                    s_dn  += dn;
+                    s_dnn += dn * (float) (xr[c] - mean) * rstd;
+                }
+                for (int64_t c = 0; c < C; ++c) {
+                    const float xn = (float) (xr[c] - mean) * rstd;
+                    d[t*C + c] = (gr[t*C + c] * lw[c] - (float) (s_dn / C) - xn * (float) (s_dnn / C)) * rstd;
+                }
+            }
+        } break;
+        case GGML_RWKV7_OP_RELU2: {
+            const float * x = F(0);
+            for (int64_t t = r0; t < r1; ++t) {
+                for (int64_t c = 0; c < C; ++c) {
+                    const float r = fmaxf(x[t*C + c], 0.0f);
+                    d[t*C + c] = back ? 2.0f * r * gr[t*C + c] : r * r;
+                }
+            }
+        } break;
+        default:
+            GGML_ABORT("fatal error");
+    }
+}
+
+void ggml_compute_forward_rwkv7(const ggml_compute_params * params, ggml_tensor * dst) {
+    ggml_compute_forward_rwkv7_f32(params, dst, false);
+}
+
+void ggml_compute_forward_rwkv7_back(const ggml_compute_params * params, ggml_tensor * dst) {
+    ggml_compute_forward_rwkv7_f32(params, dst, true);
 }
 
 // ggml_compute_forward_map_custom1

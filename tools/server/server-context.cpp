@@ -10,6 +10,7 @@
 #include "server-queue.h"
 #include "server-realtime.h"
 #include "server-schema.h"
+#include "server-soft-prompt.h"
 #include "server-slot-sched.h"
 #include "server-stream.h"
 
@@ -1119,6 +1120,9 @@ private:
 
     server_batch batch;
 
+    // --soft-prompt: the prefix in front of every prompt
+    server_soft_prompt soft_prompt;
+
     llama_model   * model_dft = nullptr;
     llama_context * ctx_dft   = nullptr;
 
@@ -1512,6 +1516,26 @@ private:
             if (n_ctx_capped > n_ctx_train) {
                 SRV_WRN("the slot context (%d) exceeds the training context of the model (%d) - capping\n",
                         n_ctx_capped, n_ctx_train);
+            }
+        }
+
+        if (!params_base.soft_prompt.empty()) {
+            if (mctx != nullptr || ctx_dft != nullptr) {
+                SRV_ERR("%s", "--soft-prompt does not support multimodal models or a draft model\n");
+                return false;
+            }
+            try {
+                soft_prompt.init(ctx_tgt, params_base.soft_prompt);
+            } catch (const std::exception & e) {
+                SRV_ERR("%s\n", e.what());
+                return false;
+            }
+            if (soft_prompt.tokens.empty()) {
+                SRV_INF("soft prompt '%s': no prefix, an initial state of %.1f MiB\n", params_base.soft_prompt.c_str(),
+                        soft_prompt.init_state.size() * sizeof(float) / 1024.0 / 1024.0);
+            } else {
+                SRV_INF("soft prompt '%s': a prefix of %zu tokens, state %.1f MiB\n", params_base.soft_prompt.c_str(),
+                        soft_prompt.tokens.size(), soft_prompt.state.size() / 1024.0 / 1024.0);
             }
         }
 
@@ -1946,12 +1970,34 @@ private:
         return output;
     }
 
+    // puts the soft prompt in front of the prompt, as its placeholder tokens (once: deferred tasks come back)
+    bool add_soft_prompt(server_task & task) {
+        if (soft_prompt.empty() || task.tokens.empty() || soft_prompt.is_prefix_of(task.tokens.get_tokens())) {
+            return true;
+        }
+        if (task.tokens.has_mtmd) {
+            send_error(task, "--soft-prompt does not support media input", ERROR_TYPE_INVALID_REQUEST);
+            return false;
+        }
+        server_tokens toks(soft_prompt.tokens, false);
+        toks.push_back(task.tokens);
+        task.tokens = std::move(toks);
+        if (task.n_tokens_shared > 0) {
+            task.n_tokens_shared += (int) soft_prompt.tokens.size();
+        }
+        return true;
+    }
+
     // per-request lora if given, otherwise the global config
     std::vector<common_adapter_lora_info> get_task_lora(const server_task & task) const {
         return task.params.lora.empty() ? params_base.lora_adapters : construct_lora_list(task.params.lora);
     }
 
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
+        if (!add_soft_prompt(task)) {
+            return false;
+        }
+
         auto task_loras = get_task_lora(task);
 
         // the state can come from the prompt cache, so it is compared with its own lora config, not with the one of the last task
@@ -3043,6 +3089,10 @@ private:
                     }
 
                     const int id_task = task.id;
+
+                    if (!add_soft_prompt(task)) {
+                        break;
+                    }
 
                     const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
 
@@ -4307,6 +4357,22 @@ private:
                             }
                         }
 
+                        // the soft prompt prefix is not in the cache: restore its state instead of processing the placeholders
+                        if (!soft_prompt.tokens.empty() && n_past < (int) soft_prompt.tokens.size() &&
+                                slot.task->n_tokens() > (int) soft_prompt.tokens.size() &&
+                                soft_prompt.is_prefix_of(input_tokens.get_tokens())) {
+                            if (!soft_prompt.restore(ctx_tgt, slot.id)) {
+                                GGML_ABORT("failed to restore the soft prompt state\n");
+                            }
+                            slot.prompt.tokens.clear();
+                            for (llama_token t : soft_prompt.tokens) {
+                                slot.prompt.tokens.push_back(t);
+                            }
+                            slot.prompt.checkpoints.clear();
+                            n_past = (int) soft_prompt.tokens.size();
+                            SLT_TRC(slot, "restored the soft prompt prefix (%d tokens)\n", n_past);
+                        }
+
                         // [TAG_PROMPT_LOGITS]
                         if (n_past == slot.task->n_tokens() && n_past > 0) {
                             SLT_WRN(slot, "need to evaluate at least 1 token for each active slot (n_past = %d, task.n_tokens() = %d)\n", n_past, slot.task->n_tokens());
@@ -4352,6 +4418,13 @@ private:
                     SLT_TRC(slot, "cached n_tokens = %d, memory_seq_rm [%d, end)\n", slot.prompt.n_tokens(), p0);
 
                     slot.mem.seq_rm(slot.id, p0, -1);
+
+                    // a soft prompt without a prefix: the initial state, before the first token
+                    if (!soft_prompt.empty() && soft_prompt.tokens.empty() && p0 == 0) {
+                        if (!soft_prompt.restore(ctx_tgt, slot.id)) {
+                            GGML_ABORT("failed to set the initial state\n");
+                        }
+                    }
 
                     // shared prompt prefix: once it is processed, the children continue from it with their own prompt
                     bool wait_shared = false;

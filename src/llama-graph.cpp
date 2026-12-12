@@ -19,6 +19,8 @@
 #include "llama-memory-recurrent.h"
 
 #include <cassert>
+#include <cfloat>
+#include <climits>
 #include <cmath>
 #include <algorithm>
 #include <array>
@@ -567,7 +569,8 @@ void llm_graph_input_cls::set_input(const llama_ubatch * ubatch) {
 void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
     const int64_t n_rs = mctx->get_n_rs();
 
-    if (s_copy) {
+    // not allocated when every state is read in place
+    if (s_copy && s_copy->buffer) {
         GGML_ASSERT(ggml_backend_buffer_is_host(s_copy->buffer));
         int32_t * data = (int32_t *) s_copy->data;
 
@@ -1317,7 +1320,7 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
-    if (inp_rs->s_copy) {
+    if (inp_rs->s_copy && inp_rs->s_copy->buffer) { // not allocated when every state is read in place
         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
         int32_t * data = (int32_t *) inp_rs->s_copy->data;
 
@@ -1366,7 +1369,7 @@ void llm_graph_input_mem_hybrid_k::set_input(const llama_ubatch * ubatch) {
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
-    if (inp_rs->s_copy) {
+    if (inp_rs->s_copy && inp_rs->s_copy->buffer) { // not allocated when every state is read in place
         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
         int32_t * data = (int32_t *) inp_rs->s_copy->data;
 
@@ -1426,7 +1429,7 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
 
-    if (inp_rs->s_copy) {
+    if (inp_rs->s_copy && inp_rs->s_copy->buffer) { // not allocated when every state is read in place
         GGML_ASSERT(ggml_backend_buffer_is_host(inp_rs->s_copy->buffer));
         int32_t * data = (int32_t *) inp_rs->s_copy->data;
 
@@ -1623,6 +1626,10 @@ void llm_graph_result::reset() {
     t_inp_tokens  = nullptr;
     t_inp_embd    = nullptr;
     t_logits      = nullptr;
+    t_logprobs    = nullptr;
+    t_loss        = nullptr;
+    t_seg_inp     = nullptr;
+    t_seg_out     = nullptr;
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_embd_span   = nullptr;
@@ -1630,6 +1637,10 @@ void llm_graph_result::reset() {
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
+
+    t_state_param.assign(LLAMA_MAX_LAYERS, nullptr);
+    t_shift_param.assign(LLAMA_MAX_LAYERS, nullptr);
+    t_loss_terms.clear();
 
     t_sampled.clear();
     t_sampled_probs.clear();
@@ -1805,6 +1816,10 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     h_nextn_src      (params.h_nextn_src),
     w_scales         (params.w_scales),
     samplers         (params.samplers),
+    lp_targets       (params.lp_targets),
+    lp_weights       (params.lp_weights),
+    grad_seg         (params.grad_seg),
+    state_end        (params.state_end),
     cb_func          (params.cb),
     res              (params.res),
     ctx0             (res->get_ctx()),
@@ -4436,6 +4451,11 @@ ggml_tensor * llm_graph_context::build_rwkv_token_shift_load(
             inp, token_shift_all,
             hparams.n_embd_r(), n_seqs);
 
+    // a view of the cache (see build_rs): the store of the new token shift would overwrite it before the channel mix reads it
+    if (!mctx_cur->get_rs_snapshots()) {
+        token_shift = ggml_cont(ctx0, token_shift);
+    }
+
     token_shift = ggml_reshape_3d(ctx0, token_shift, hparams.n_embd, token_shift_count, n_seqs);
 
     return token_shift;
@@ -4734,6 +4754,95 @@ void llm_graph_context::build_logits() const {
     if (res->t_logits != nullptr) {
         ggml_build_forward_expand(gf, res->t_logits);
     }
+}
+
+// flat indices row*n_vocab + target of the target tokens in the probabilities [n_vocab, n_outputs]
+class llm_graph_input_logprobs : public llm_graph_input_i {
+public:
+    llm_graph_input_logprobs(const std::vector<llama_token> * targets, const std::vector<float> * weights, int64_t n_vocab) :
+        targets(targets), weights(weights), n_vocab(n_vocab) {}
+
+    void set_input(const llama_ubatch * ubatch) override {
+        GGML_UNUSED(ubatch);
+        const int64_t n = idx->ne[0];
+        GGML_ASSERT(targets && (int64_t) targets->size() >= n);
+        std::vector<int32_t> data(n);
+        for (int64_t r = 0; r < n; ++r) {
+            const llama_token t = (*targets)[r];
+            GGML_ASSERT(t >= 0 && t < n_vocab);
+            data[r] = (int32_t) (r*n_vocab + t);
+        }
+        ggml_backend_tensor_set(idx, data.data(), 0, ggml_nbytes(idx));
+
+        if (w) {
+            GGML_ASSERT(weights && (int64_t) weights->size() >= n);
+            ggml_backend_tensor_set(w, weights->data(), 0, ggml_nbytes(w));
+        }
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        targets = params.lp_targets;
+        weights = params.lp_weights;
+        return true;
+    }
+
+    const std::vector<llama_token> * targets;
+    const std::vector<float>       * weights;
+    const int64_t n_vocab;
+
+    ggml_tensor * idx = nullptr; // I32 [n_outputs]
+    ggml_tensor * w   = nullptr; // F32 [n_outputs], state_grad only
+};
+
+void llm_graph_context::build_logprobs() const {
+    if (cparams.logprobs_temp <= 0.0f || !res->t_logits || res->t_logits->ne[1] == 0) {
+        return;
+    }
+    const int64_t n_vocab = res->t_logits->ne[0];
+    GGML_ASSERT(ggml_nelements(res->t_logits) <= INT32_MAX && "too many outputs for the int32 target indices");
+
+    auto inp = std::make_unique<llm_graph_input_logprobs>(lp_targets, lp_weights, n_vocab);
+    inp->idx = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, res->t_logits->ne[1]);
+    ggml_set_input(inp->idx);
+
+    if (cparams.state_grad) {
+        // no in-place ops and no clamp (no backward pass): FLT_MIN is added instead, so log(0) is about -87.3 as well
+        ggml_tensor * p = res->t_logits;
+        if (cparams.logprobs_temp != 1.0f) {
+            p = ggml_scale(ctx0, p, 1.0f/cparams.logprobs_temp);
+        }
+        p = ggml_soft_max(ctx0, p);
+        p = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, p, 1, ggml_nelements(p)), inp->idx); // [1, n_outputs]
+        p = ggml_log(ctx0, ggml_scale_bias(ctx0, p, 1.0f, FLT_MIN));
+        p = ggml_reshape_1d(ctx0, p, ggml_nelements(p));
+
+        inp->w = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, ggml_nelements(p));
+        ggml_set_input(inp->w);
+
+        res->t_loss = ggml_sum(ctx0, ggml_mul(ctx0, p, inp->w));
+        ggml_set_loss(res->t_loss);
+
+        res->add_input(std::move(inp));
+        res->t_logprobs = p;
+        ggml_build_forward_expand(gf, p);
+        ggml_build_forward_expand(gf, res->t_loss);
+        return;
+    }
+
+    // in place: the logits are not copied out in this mode
+    ggml_tensor * p = res->t_logits;
+    if (cparams.logprobs_temp != 1.0f) {
+        p = ggml_scale_inplace(ctx0, p, 1.0f/cparams.logprobs_temp);
+    }
+    p = ggml_soft_max_inplace(ctx0, p);
+    p = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, p, 1, ggml_nelements(p)), inp->idx); // [1, n_outputs]
+    // probabilities below FLT_MIN would give -inf: log-probs are clamped at about -87.3
+    p = ggml_log(ctx0, ggml_clamp(ctx0, p, FLT_MIN, 1.0f));
+    p = ggml_reshape_1d(ctx0, p, ggml_nelements(p));
+
+    res->add_input(std::move(inp));
+    res->t_logprobs = p;
+    ggml_build_forward_expand(gf, p);
 }
 
 void llm_graph_context::build_layer_inp_dev() const {

@@ -8,6 +8,9 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-iswa.h"
+#include "llama-memory-recurrent.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -1165,6 +1168,123 @@ float * llama_context::get_logits_ith(int32_t i) {
     }
 }
 
+void llama_context::set_logprobs(float temp) {
+    cparams.logprobs_temp = std::max(0.0f, temp);
+}
+
+void llama_context::set_logprob_targets(const llama_token * targets, int32_t n) {
+    lp_targets_batch.assign(targets, targets + n);
+}
+
+void llama_context::set_state_grad(bool on) {
+    cparams.state_grad = on;
+}
+
+void llama_context::set_state_grad_ckpt(int32_t n_layers) {
+    cparams.state_grad_ckpt = std::max(0, n_layers);
+}
+
+void llama_context::set_state_grad_weights(const float * w, int32_t n) {
+    lp_weights_batch.assign(w, w + n);
+}
+
+int64_t llama_context::get_state_grad(llama_seq_id seq_id, int32_t il, float * dst) const {
+    const auto it = state_grads.find(seq_id);
+    if (it == state_grads.end() || il < 0 || il >= (int32_t) it->second.size()) {
+        return -1;
+    }
+    const auto & g = it->second[il];
+    if (dst && !g.empty()) {
+        std::copy(g.begin(), g.end(), dst);
+    }
+    return (int64_t) g.size();
+}
+
+int64_t llama_context::get_state_grad_shift(llama_seq_id seq_id, int32_t il, float * dst) const {
+    const auto it = shift_grads.find(seq_id);
+    if (it == shift_grads.end() || il < 0 || il >= (int32_t) it->second.size()) {
+        return -1;
+    }
+    const auto & g = it->second[il];
+    if (dst && !g.empty()) {
+        std::copy(g.begin(), g.end(), dst);
+    }
+    return (int64_t) g.size();
+}
+
+bool llama_context::set_state_grad_end(llama_seq_id seq_id, int32_t il, const float * g_s, const float * g_r) {
+    const int32_t n_layer = (int32_t) model.hparams.n_layer();
+    if (il < 0 || il >= n_layer || !model.hparams.is_recr(il)) {
+        return false;
+    }
+    auto & e = state_end_grads[seq_id];
+    e.s.resize(n_layer);
+    e.r.resize(n_layer);
+    const size_t ns = model.hparams.n_embd_s(il);
+    const size_t nr = model.hparams.n_embd_r(il);
+    if (g_s) {
+        e.s[il].assign(g_s, g_s + ns);
+    } else {
+        e.s[il].clear();
+    }
+    if (g_r) {
+        e.r[il].assign(g_r, g_r + nr);
+    } else {
+        e.r[il].clear();
+    }
+    return true;
+}
+
+void llama_context::clear_state_grad_end() {
+    state_end_grads.clear();
+}
+
+void llama_context::set_lora_grad(llama_adapter_lora * adapter, bool train_a, bool train_b) {
+    lora_train = adapter;
+    lora_train_mask.clear();
+    lora_grads.clear();
+    if (!adapter) {
+        return;
+    }
+    for (ggml_tensor * t : adapter->tensors) {
+        const std::string name(t->name);
+        const bool is_a = name.size() > 7 && name.compare(name.size() - 7, 7, ".lora_a") == 0;
+        const bool on   = (is_a ? train_a : train_b) && t->type == GGML_TYPE_F32;
+        if ((is_a ? train_a : train_b) && t->type != GGML_TYPE_F32) {
+            LLAMA_LOG_WARN("%s: '%s' is %s, not trained (F32 only)\n", __func__, t->name, ggml_type_name(t->type));
+        }
+        lora_train_mask.push_back(on);
+        lora_grads.emplace_back(on ? ggml_nelements(t) : 0, 0.0f);
+    }
+}
+
+int64_t llama_context::get_lora_grad(int32_t i, float * dst) const {
+    if (i < 0 || i >= (int32_t) lora_grads.size()) {
+        return -1;
+    }
+    const auto & g = lora_grads[i];
+    if (dst && !g.empty()) {
+        std::copy(g.begin(), g.end(), dst);
+    }
+    return (int64_t) g.size();
+}
+
+void llama_context::clear_lora_grad() {
+    for (auto & g : lora_grads) {
+        std::fill(g.begin(), g.end(), 0.0f);
+    }
+}
+
+float llama_context::get_logprob_ith(int32_t i) {
+    output_reorder();
+
+    if (lp_out.empty()) {
+        throw std::runtime_error("log-prob mode is off");
+    }
+    synchronize();
+    return lp_out[output_resolve_row(i)];
+}
+
 float * llama_context::get_embeddings() {
     output_reorder();
 
@@ -1863,6 +1983,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
+    if (cparams.state_grad) {
+        return process_ubatch_grad(ubatch, gtype, mctx, ret);
+    }
+
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
 
@@ -1926,6 +2050,315 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     ret = GGML_STATUS_SUCCESS;
 
     return res;
+}
+
+llm_graph_result * llama_context::process_ubatch_grad(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    ret = GGML_STATUS_FAILED;
+
+    if (cparams.logprobs_temp <= 0.0f) {
+        LLAMA_LOG_ERROR("%s: the state-gradient mode needs the log-prob mode\n", __func__);
+        return nullptr;
+    }
+    if (!ubatch.equal_seqs()) {
+        LLAMA_LOG_ERROR("%s: the state-gradient mode needs a recurrent model\n", __func__);
+        return nullptr;
+    }
+    // the parameters are the states before the first token, so every sequence has to start in this ubatch
+    for (uint32_t s = 0; s < ubatch.n_seqs; ++s) {
+        if (ubatch.pos[s*ubatch.n_seq_tokens] != 0) {
+            LLAMA_LOG_ERROR("%s: every sequence must start at position 0 and fit in one ubatch\n", __func__);
+            return nullptr;
+        }
+    }
+
+    // forward + backward graph: a larger scheduler, no graph reuse
+    // (the differentiable delta net grows with the number of chunks, so the per-token term stays)
+    const size_t max_nodes = 6*std::max<size_t>(graph_max_nodes(), (size_t) ubatch.n_tokens*40);
+    if (sched_max_nodes_grad < max_nodes) {
+        sched_new({
+            /*.max_nodes  =*/ max_nodes,
+            /*.parallel   =*/ cparams.pipeline_parallel,
+            /*.op_offload =*/ cparams.op_offload,
+        });
+        sched_max_nodes_grad = max_nodes;
+    }
+    gf_res_prev_active = nullptr;
+    if (!gf_res_grad || gf_res_grad->get_max_nodes() < (int64_t) max_nodes) {
+        gf_res_grad.reset(new llm_graph_result(max_nodes));
+    }
+
+    // gradient checkpointing: the layers in segments; a forward pass keeps the hidden states at the segment starts,
+    // then every segment is recomputed from its start and backpropagated, the last one first
+    const int32_t n_layer = (int32_t) model.hparams.n_layer();
+    const int32_t n_seg_layers = cparams.state_grad_ckpt > 0 ? cparams.state_grad_ckpt : n_layer;
+    std::vector<int32_t> bounds;
+    for (int32_t il = 0; il < n_layer; il += n_seg_layers) {
+        bounds.push_back(il);
+    }
+    bounds.push_back(n_layer);
+    const int n_seg = (int) bounds.size() - 1;
+
+    std::vector<std::vector<float>> h(n_seg); // hidden state at the start of segment k (k > 0)
+    for (int k = 0; k + 1 < n_seg; ++k) {
+        llm_graph_grad_seg seg;
+        seg.il0      = bounds[k];
+        seg.il1      = bounds[k + 1];
+        seg.fwd_only = true;
+        seg.inp      = k > 0 ? &h[k] : nullptr;
+        ret = grad_pass(ubatch, gtype, mctx, n_seg > 1 ? &seg : nullptr, &h[k + 1], nullptr);
+        if (ret != GGML_STATUS_SUCCESS) {
+            return nullptr;
+        }
+    }
+
+    state_grads.clear();
+    shift_grads.clear();
+    for (uint32_t s = 0; s < ubatch.n_seqs; ++s) {
+        state_grads[ubatch.seq_id[s*ubatch.n_seq_tokens][0]].resize(n_layer);
+        shift_grads[ubatch.seq_id[s*ubatch.n_seq_tokens][0]].resize(n_layer);
+    }
+
+    std::vector<float> g;      // gradient of the hidden state at the end of the current segment
+    std::vector<float> g_prev; // ... at its start
+    for (int k = n_seg - 1; k >= 0; --k) {
+        llm_graph_grad_seg seg;
+        seg.il0  = bounds[k];
+        seg.il1  = bounds[k + 1];
+        seg.inp  = k > 0 ? &h[k] : nullptr;
+        seg.grad = k < n_seg - 1 ? &g : nullptr;
+        ret = grad_pass(ubatch, gtype, mctx, n_seg > 1 ? &seg : nullptr, nullptr, k > 0 ? &g_prev : nullptr);
+        if (ret != GGML_STATUS_SUCCESS) {
+            return nullptr;
+        }
+        std::swap(g, g_prev);
+    }
+
+    // the log-probs were copied out by the pass of the last segment
+    auto * res = gf_res_grad.get();
+    res->t_logprobs = nullptr;
+    res->t_logits   = nullptr;
+
+    return res;
+}
+
+ggml_status llama_context::grad_pass(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx,
+        const llm_graph_grad_seg * seg, std::vector<float> * out, std::vector<float> * g_inp) {
+    auto * res = gf_res_grad.get();
+    res->reset();
+
+    ggml_backend_sched_reset(sched.get());
+    ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+
+    // the trained LoRA tensors are parameters of this pass only (a parameter is a graph node, not a leaf)
+    std::vector<ggml_tensor *> lora_params;
+    if (lora_train) {
+        for (size_t i = 0; i < lora_train_mask.size(); ++i) {
+            ggml_tensor * t = lora_train_mask[i] ? lora_train->tensors[i] : nullptr;
+            if (t) {
+                t->flags |= GGML_TENSOR_FLAG_PARAM;
+            }
+            lora_params.push_back(t);
+        }
+    }
+    struct lora_flags_reset {
+        std::vector<ggml_tensor *> & ts;
+        ~lora_flags_reset() {
+            for (ggml_tensor * t : ts) {
+                if (t) {
+                    t->flags &= ~GGML_TENSOR_FLAG_PARAM;
+                }
+            }
+        }
+    } lora_flags_reset_ { lora_params };
+
+    grad_seg_cur = seg;
+    ggml_cgraph * gf = model.build_graph(graph_params(res, ubatch, mctx, gtype));
+    grad_seg_cur = nullptr;
+
+    const bool fwd_only = seg && seg->fwd_only;
+    if (!gf || (!fwd_only && !res->t_loss)) {
+        LLAMA_LOG_ERROR("%s: failed to build the graph (the model needs a state-gradient mode)\n", __func__);
+        return GGML_STATUS_FAILED;
+    }
+    if (!fwd_only && !state_end_grads.empty()) {
+        if (res->t_loss_terms.empty()) {
+            LLAMA_LOG_ERROR("%s: the model does not support gradients of the final states\n", __func__);
+            return GGML_STATUS_FAILED;
+        }
+        // the loss plus the dot products of the final states with their gradients
+        ggml_tensor * loss = res->t_loss;
+        loss->flags &= ~GGML_TENSOR_FLAG_LOSS;
+        for (ggml_tensor * t : res->t_loss_terms) {
+            loss = ggml_add(res->get_ctx(), loss, t);
+        }
+        ggml_set_loss(loss);
+        ggml_build_forward_expand(gf, loss);
+        res->t_loss = loss;
+    }
+
+    const int n_nodes = ggml_graph_n_nodes(gf);
+    {
+        const size_t size = ggml_graph_size(gf);
+        ggml_init_params params = {
+            /*.mem_size   =*/ 4*size*ggml_tensor_overhead() + ggml_graph_overhead_custom(size, true),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        ctx_grad.reset(ggml_init(params));
+    }
+    ggml_context * ctx = ctx_grad.get();
+
+    ggml_cgraph * gb   = gf;
+    ggml_tensor * seed = nullptr;
+    std::vector<ggml_tensor *> grads(res->t_state_param.size(), nullptr);
+    std::vector<ggml_tensor *> grads_r(res->t_shift_param.size(), nullptr);
+    ggml_tensor * g_seg_inp = nullptr;
+
+    auto grad_of = [&](ggml_tensor * p) {
+        ggml_tensor * g = ggml_graph_get_grad(gb, p);
+        if (g) {
+            if (!ggml_is_contiguous(g)) {
+                g = ggml_cont(ctx, g);
+                ggml_build_forward_expand(gb, g);
+            }
+            ggml_set_output(g);
+        }
+        return g;
+    };
+
+    if (!fwd_only) {
+        // the gradient of the loss is 1
+        std::vector<ggml_tensor *> grad_accs(n_nodes, nullptr);
+        seed = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+        ggml_set_input(seed);
+        for (int i = 0; i < n_nodes; ++i) {
+            if (ggml_graph_node(gf, i) == res->t_loss) {
+                grad_accs[i] = seed;
+            }
+        }
+
+        gb = ggml_graph_dup(ctx, gf, /*force_grads =*/ true);
+        ggml_build_backward_expand(ctx, gb, grad_accs.data());
+
+        for (size_t il = 0; il < grads.size(); ++il) {
+            if (res->t_state_param[il]) {
+                grads[il] = grad_of(res->t_state_param[il]);
+            }
+        }
+        for (size_t il = 0; il < grads_r.size(); ++il) {
+            if (res->t_shift_param[il]) {
+                grads_r[il] = grad_of(res->t_shift_param[il]);
+            }
+        }
+        if (g_inp && res->t_seg_inp) {
+            g_seg_inp = grad_of(res->t_seg_inp);
+        }
+        // the LoRA tensors of the layers of this segment (the others are not in the graph and get no gradient)
+        lora_grad_t.assign(lora_params.size(), nullptr);
+        for (size_t i = 0; i < lora_params.size(); ++i) {
+            if (lora_params[i]) {
+                lora_grad_t[i] = grad_of(lora_params[i]);
+            }
+        }
+    }
+    if (res->t_logprobs) {
+        ggml_set_output(res->t_logprobs);
+    }
+
+    // inputs the segment does not use (e.g. the tokens after the first one) are allocated anyway, so that they can be set
+    for (ggml_tensor * t = ggml_get_first_tensor(res->get_ctx()); t; t = ggml_get_next_tensor(res->get_ctx(), t)) {
+        if (t->flags & GGML_TENSOR_FLAG_INPUT) {
+            ggml_build_forward_expand(gb, t);
+        }
+    }
+
+    LLAMA_LOG_DEBUG("%s: layers %d .. %d%s: %d forward nodes, %d in all\n", __func__, seg ? seg->il0 : 0,
+            seg ? seg->il1 : (int) model.hparams.n_layer(), fwd_only ? " (forward)" : "", n_nodes, ggml_graph_n_nodes(gb));
+
+    if (!ggml_backend_sched_alloc_graph(sched.get(), gb)) {
+        LLAMA_LOG_ERROR("%s: failed to allocate the graph\n", __func__);
+        return GGML_STATUS_ALLOC_FAILED;
+    }
+
+    for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+        LLAMA_LOG_DEBUG("%s: %s compute buffer %.1f MiB\n", __func__, ggml_backend_name(backend_ptrs[i]),
+                ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]) / 1024.0 / 1024.0);
+    }
+
+    res->set_inputs(&ubatch);
+    if (seed) {
+        const float one = 1.0f;
+        ggml_backend_tensor_set(seed, &one, 0, sizeof(float));
+    }
+
+    const auto status = graph_compute(gb, true);
+    if (status != GGML_STATUS_SUCCESS) {
+        LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
+        return status;
+    }
+
+    // the graph runs asynchronously
+    ggml_backend_sched_synchronize(sched.get());
+
+    auto get = [](ggml_tensor * t, std::vector<float> & dst) {
+        dst.resize(ggml_nelements(t));
+        ggml_backend_tensor_get(t, dst.data(), 0, ggml_nbytes(t));
+    };
+    if (out) {
+        get(res->t_seg_out, *out);
+    }
+    if (g_inp) {
+        if (g_seg_inp) {
+            get(g_seg_inp, *g_inp);
+        } else {
+            g_inp->assign(ggml_nelements(res->t_seg_inp), 0.0f);
+        }
+    }
+    if (res->t_logprobs) {
+        get(res->t_logprobs, lp_grad);
+    }
+
+    if (!fwd_only) {
+        std::vector<float> tmp;
+        for (size_t i = 0; i < lora_grad_t.size(); ++i) {
+            if (lora_grad_t[i]) {
+                get(lora_grad_t[i], tmp);
+                auto & acc = lora_grads[i];
+                GGML_ASSERT(acc.size() == tmp.size());
+                for (size_t k = 0; k < tmp.size(); ++k) {
+                    acc[k] += tmp[k];
+                }
+            }
+        }
+        lora_grad_t.clear();
+    }
+
+    for (uint32_t s = 0; s < ubatch.n_seqs && !fwd_only; ++s) {
+        auto & dst = state_grads[ubatch.seq_id[s*ubatch.n_seq_tokens][0]];
+        for (size_t il = 0; il < grads.size(); ++il) {
+            ggml_tensor * p = res->t_state_param[il];
+            if (!p) {
+                continue;
+            }
+            dst[il].assign(p->ne[0], 0.0f);
+            if (grads[il]) {
+                ggml_backend_tensor_get(grads[il], dst[il].data(), s*grads[il]->nb[1], p->ne[0]*sizeof(float));
+            }
+        }
+        auto & dst_r = shift_grads[ubatch.seq_id[s*ubatch.n_seq_tokens][0]];
+        for (size_t il = 0; il < grads_r.size(); ++il) {
+            ggml_tensor * p = res->t_shift_param[il];
+            if (!p) {
+                continue;
+            }
+            dst_r[il].assign(p->ne[0], 0.0f);
+            if (grads_r[il]) {
+                ggml_backend_tensor_get(grads_r[il], dst_r[il].data(), s*grads_r[il]->nb[1], p->ne[0]*sizeof(float));
+            }
+        }
+    }
+
+    return GGML_STATUS_SUCCESS;
 }
 
 int llama_context::encode(const llama_batch_ext & batch_inp) {
@@ -2436,6 +2869,25 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             n_outputs = n_outputs_new;
         }
 
+        if (cparams.logprobs_temp > 0.0f) {
+            const auto & out_ids = balloc->get_out_ids();
+            GGML_ASSERT((int64_t) out_ids.size() >= n_outputs_prev + n_outputs);
+            lp_targets_ub.resize(n_outputs);
+            for (int32_t r = 0; r < n_outputs; ++r) {
+                const int32_t b = out_ids[n_outputs_prev + r];
+                GGML_ASSERT(b >= 0 && b < (int32_t) lp_targets_batch.size() && "llama_set_logprob_targets: missing targets");
+                lp_targets_ub[r] = lp_targets_batch[b];
+            }
+            if (cparams.state_grad) {
+                lp_weights_ub.resize(n_outputs);
+                for (uint32_t r = 0; r < n_outputs; ++r) {
+                    const int32_t b = out_ids[n_outputs_prev + r];
+                    GGML_ASSERT(b < (int32_t) lp_weights_batch.size() && "llama_set_state_grad_weights: missing weights");
+                    lp_weights_ub[r] = lp_weights_batch[b];
+                }
+            }
+        }
+
         ggml_status status;
 
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
@@ -2476,8 +2928,19 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         //    ggml_graph_dump_dot(gf, NULL, "llama.dot");
         //}
 
-        auto * t_logits  = res->get_logits();
+        auto * t_logprobs = res->get_logprobs();
+        auto * t_logits  = t_logprobs ? nullptr : res->get_logits();
         auto * t_embd    = cparams.embeddings       ? res->get_embd()     : nullptr;
+
+        if (t_logprobs && n_outputs > 0) {
+            ggml_backend_t backend_lp = ggml_backend_sched_get_tensor_backend(sched.get(), t_logprobs);
+            GGML_ASSERT(n_outputs_prev + n_outputs <= (int64_t) lp_out.size());
+            ggml_backend_tensor_get_async(backend_lp, t_logprobs, lp_out.data() + n_outputs_prev, 0, n_outputs*sizeof(float));
+        } else if (cparams.state_grad && n_outputs > 0) {
+            // the state-gradient mode copied them out already
+            GGML_ASSERT(n_outputs_prev + n_outputs <= (int64_t) lp_out.size() && (int64_t) lp_grad.size() == n_outputs);
+            std::copy(lp_grad.begin(), lp_grad.end(), lp_out.begin() + n_outputs_prev);
+        }
         auto * t_h_nextn = cparams.embeddings_nextn ? res->get_h_nextn()  : nullptr;
 
         if (t_embd && res->get_embd_pooled()) {
@@ -2703,8 +3166,10 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     const auto n_embd     = hparams.n_embd;
     const auto n_embd_out = hparams.n_embd_out();
 
-    bool has_logits     = !cparams.embeddings || graph_has_logits;
+    bool has_logits     = (!cparams.embeddings || graph_has_logits) && cparams.logprobs_temp <= 0.0f;
     bool has_embd       = cparams.embeddings;
+
+    lp_out.resize(cparams.logprobs_temp > 0.0f ? n_outputs_max : 0);
     bool has_embd_nextn = cparams.embeddings_nextn;
 
     // TODO: hacky enc-dec support
@@ -2903,6 +3368,10 @@ void llama_context::output_reorder() {
             for (uint64_t k = 0; k < n_vocab; k++) {
                 std::swap(logits.data[i0*n_vocab + k], logits.data[i1*n_vocab + k]);
             }
+        }
+
+        if (!lp_out.empty()) {
+            std::swap(lp_out[i0], lp_out[i1]);
         }
 
         if (embd.size > 0) {
@@ -3169,6 +3638,10 @@ llm_graph_params llama_context::graph_params(
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
+        /*.lp_targets  =*/ &lp_targets_ub,
+        /*.lp_weights  =*/ &lp_weights_ub,
+        /*.grad_seg    =*/ grad_seg_cur,
+        /*.state_end   =*/ cparams.state_grad && !state_end_grads.empty() ? &state_end_grads : nullptr,
     };
 }
 
@@ -4930,6 +5403,131 @@ struct ggml_cgraph * llama_graph_reserve(
         mctx = memory->init_full();
     }
     return ctx->graph_reserve(n_tokens, n_seqs, n_outputs, mctx.get());
+}
+
+static llama_memory_recurrent * get_mem_recr(llama_context * ctx) {
+    llama_memory_i * mem = ctx->get_memory();
+    if (auto * m = dynamic_cast<llama_memory_recurrent *>(mem)) {
+        return m;
+    }
+    if (auto * m = dynamic_cast<llama_memory_hybrid *>(mem)) {
+        return m->get_mem_recr();
+    }
+    if (auto * m = dynamic_cast<llama_memory_hybrid_iswa *>(mem)) {
+        return m->get_mem_recr();
+    }
+    return nullptr;
+}
+
+int64_t llama_memory_seq_state_get(llama_context * ctx, llama_seq_id seq_id, int32_t il, float * dst) {
+    auto * mem = get_mem_recr(ctx);
+    if (!mem) {
+        return 0;
+    }
+    ctx->synchronize();
+    return mem->seq_state_s(seq_id, il, dst, nullptr);
+}
+
+int64_t llama_memory_seq_state_set(llama_context * ctx, llama_seq_id seq_id, int32_t il, const float * src) {
+    auto * mem = get_mem_recr(ctx);
+    if (!mem) {
+        return 0;
+    }
+    ctx->synchronize();
+    return mem->seq_state_s(seq_id, il, nullptr, src);
+}
+
+void llama_set_logprobs(llama_context * ctx, float temp) {
+    ctx->set_logprobs(temp);
+}
+
+void llama_set_logprob_targets(llama_context * ctx, const llama_token * targets, int32_t n_tokens) {
+    ctx->set_logprob_targets(targets, n_tokens);
+}
+
+void llama_set_state_grad(llama_context * ctx, bool on) {
+    ctx->set_state_grad(on);
+}
+
+void llama_set_state_grad_ckpt(llama_context * ctx, int32_t n_layers) {
+    ctx->set_state_grad_ckpt(n_layers);
+}
+
+void llama_set_state_grad_weights(llama_context * ctx, const float * w, int32_t n_tokens) {
+    ctx->set_state_grad_weights(w, n_tokens);
+}
+
+int64_t llama_get_state_grad(llama_context * ctx, llama_seq_id seq_id, int32_t il, float * dst) {
+    return ctx->get_state_grad(seq_id, il, dst);
+}
+
+int64_t llama_get_state_grad_shift(llama_context * ctx, llama_seq_id seq_id, int32_t il, float * dst) {
+    return ctx->get_state_grad_shift(seq_id, il, dst);
+}
+
+bool llama_set_state_grad_end(llama_context * ctx, llama_seq_id seq_id, int32_t il, const float * g_s, const float * g_r) {
+    return ctx->set_state_grad_end(seq_id, il, g_s, g_r);
+}
+
+void llama_clear_state_grad_end(llama_context * ctx) {
+    ctx->clear_state_grad_end();
+}
+
+int64_t llama_memory_seq_shift_get(llama_context * ctx, llama_seq_id seq_id, int32_t il, float * dst) {
+    auto * mem = get_mem_recr(ctx);
+    if (!mem) {
+        return 0;
+    }
+    ctx->synchronize();
+    return mem->seq_state_r(seq_id, il, dst, nullptr);
+}
+
+int64_t llama_memory_seq_shift_set(llama_context * ctx, llama_seq_id seq_id, int32_t il, const float * src) {
+    auto * mem = get_mem_recr(ctx);
+    if (!mem) {
+        return 0;
+    }
+    ctx->synchronize();
+    return mem->seq_state_r(seq_id, il, nullptr, src);
+}
+
+void llama_set_lora_grad(llama_context * ctx, llama_adapter_lora * adapter, bool train_a, bool train_b) {
+    ctx->set_lora_grad(adapter, train_a, train_b);
+}
+
+int64_t llama_get_lora_grad(llama_context * ctx, int32_t i, float * dst) {
+    return ctx->get_lora_grad(i, dst);
+}
+
+void llama_clear_lora_grad(llama_context * ctx) {
+    ctx->clear_lora_grad();
+}
+
+float llama_get_logprob_ith(llama_context * ctx, int32_t i) {
+    try {
+        return ctx->get_logprob_ith(i);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: invalid log-prob id %d, reason: %s\n", __func__, i, err.what());
+        return NAN;
+    }
+}
+
+bool llama_memory_seq_unshare(llama_context * ctx, llama_seq_id seq_id) {
+    auto * mem = get_mem_recr(ctx);
+    if (!mem) {
+        return true;
+    }
+    ctx->synchronize();
+    return mem->seq_unshare(seq_id);
+}
+
+bool llama_memory_seq_seed(llama_context * ctx, llama_seq_id seq_id) {
+    auto * mem = get_mem_recr(ctx);
+    if (!mem) {
+        return false;
+    }
+    ctx->synchronize();
+    return mem->seq_seed(seq_id);
 }
 
 // llama adapter API
