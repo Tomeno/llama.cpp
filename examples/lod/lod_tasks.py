@@ -59,6 +59,9 @@ def main():
     ap.add_argument("--chars-per-token", type=float, default=4.5)
     ap.add_argument("--n-keys", type=int, default=4)
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--chat", default="raw", choices=["raw", "chatml-nothink"],
+                    help="raw completion, or a ChatML user turn with the answer prefix in the assistant turn "
+                         "(thinking disabled with an empty think block)")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
@@ -77,7 +80,7 @@ def main():
                         key = str(rng.randrange(10000, 99999))
                         needle = f"The pass key is {key}. Remember it. {key} is the pass key."
                         body = insert_at(hay, depth, needle)
-                        prompt = intro + body + "\n\nWhat is the pass key? The pass key is"
+                        question, prefix = "What is the pass key?", "The pass key is"
                         answer = key
                     elif task == "multikey":
                         words = rng.sample(WORDS, args.n_keys)
@@ -88,8 +91,8 @@ def main():
                         body = hay
                         for w, num, d in sorted(zip(words, nums, depths), key=lambda x: -x[2]):
                             body = insert_at(body, d, f"One of the special magic numbers for {w} is: {num}.")
-                        prompt = (intro + body + f"\n\nWhat is the special magic number for {words[target]} "
-                                  f"mentioned in the text? The special magic number for {words[target]} is:")
+                        question = f"What is the special magic number for {words[target]} mentioned in the text?"
+                        prefix = f"The special magic number for {words[target]} is:"
                         answer = nums[target]
                     elif task == "vartrack":
                         names = ["".join(rng.choice("ABCDEFGHIJKLMNOPQRSTUVWXYZ") for _ in range(5)) for _ in range(4)]
@@ -100,11 +103,17 @@ def main():
                         body = hay
                         for s, d in sorted(zip(stmts, depths), key=lambda x: -x[1]):
                             body = insert_at(body, d, s)
-                        prompt = (intro + body + f"\n\nQuestion: which value does VAR {names[3]} hold, following the chain of "
-                                  f"assignments in the text? Answer: VAR {names[3]} holds the value")
+                        question = (f"Which value does VAR {names[3]} hold, following the chain of assignments in the text? "
+                                    f"Answer with the number.")
+                        prefix = f"VAR {names[3]} holds the value"
                         answer = val
                     else:
                         raise SystemExit(f"unknown task {task}")
+                    if args.chat == "raw":
+                        prompt = intro + body + "\n\n" + question + " " + prefix
+                    else:
+                        prompt = ("<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\n" + intro +
+                                  body + "\n\n" + question + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n" + prefix)
                     rec = {"id": f"{task}-{length}-{i}", "task": task, "length": length,
                            "depth": round(depth, 3), "prompt": prompt, "answer": answer}
                     f.write(json.dumps(rec) + "\n")

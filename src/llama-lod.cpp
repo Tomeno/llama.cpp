@@ -979,8 +979,14 @@ ggml_tensor * llama_lod::build_attn_gpu(ggml_context * ctx, ggml_tensor * q, ggm
         cv = ggml_mul_mat(ctx, G.kvar, ggml_sqr(ctx, ggml_cont(ctx, qp)));
     }
 
+    // splits of the exact keys per query: enough blocks to fill the GPU in decode
+    const int64_t n_split = std::max<int64_t>(1, std::min<int64_t>(32, (384 + n_q * H - 1) / (n_q * H)));
+    // row: weights [R_max], numerator [dv], denominator + pad [4], routed regions [4 + 2*128], splits x [dv + 2]
+    int64_t row = R_max + dv + 4 + (4 + 2 * 128) + n_split * (dv + 2);
+    row = (row + 3) / 4 * 4;
+
     ggml_tensor * args[] = { q, k, v, c, cv, G.meta, G.dyn, k_cpy, v_cpy };
-    ggml_tensor * out = ggml_custom_4d(ctx, GGML_TYPE_F32, R_max + dv + 1, n_q, H, 1, args, 9, nullptr, 1,
+    ggml_tensor * out = ggml_custom_4d(ctx, GGML_TYPE_F32, row, n_q, H, 1, args, 9, nullptr, 1,
                                        (void *) "ggml_internal_lod_attn");
     int32_t * op = out->op_params + GGML_INTERNAL_OP_PARAMS;
     std::memcpy(op + 0, &scale, sizeof(float));
@@ -991,6 +997,7 @@ ggml_tensor * llama_lod::build_attn_gpu(ggml_context * ctx, ggml_tensor * q, ggm
             (params.open_all ? 8 : 0);
     std::memcpy(op + 5, &params.summary_gamma, sizeof(float));
     std::memcpy(op + 6, &params.summary_soft, sizeof(float));
+    op[7] = (int32_t) n_split;
     ggml_set_name(out, "lod_attn");
 
     // closed summaries: mean_v^T . weights, then (exact + summaries) / denominator
