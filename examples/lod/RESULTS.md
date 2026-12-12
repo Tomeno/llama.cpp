@@ -418,3 +418,7 @@ Decode t/s (gamma 0.75, route_err, prefill=dense):
 
 Profile of Nanbeige decode at 32K (rc16, union), LoD time per layer: grouped exact kernel 37%, region score
 products 32%, summary values 15%, route + union + combine 15%; together about the cost of the layer's weight matvecs.
+
+Recommended spec `route_count=16,summary=diag,summary_gamma=0.75,route_err=1,group_union=1`, KL vs dense: Nanbeige
+32K layers 22-43 0.0227 (`best` 0.0371, rc32 mean only 0.0264), all layers 0.289 (median 0.0105; `best` 0.349);
+2B base 128K 0.00335 (`best` 0.0059, rc32 routed 0.00294).
