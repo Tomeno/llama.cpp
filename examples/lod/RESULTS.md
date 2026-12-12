@@ -438,3 +438,17 @@ KL vs dense, wikitext (open_all noise floor at 32K: 0.00043):
 | recommended (gamma 0.75, route_err, group_union) | 0.00138 | 0.00267 | 67.9 |
 
 The recommended spec cuts KL by 40% at the same speed (1.5x dense at 128K); the worst token at 32K drops 1.17 -> 0.12.
+
+### LoD prompt processing: the early attention layer
+
+The 2B multikey prompts that fail with LoD prompt processing (multikey-2, multikey-8 at 128K) both pass when layer 7
+(the second attention layer) is dense; layer 3 dense fixes only multikey-8, any later layer neither. LoD on layers
+12-23 only also passes both. More routes on that layer work as well: `rc_layers=7-7/64` passes both (`rc_layers=0-7/32`
+does not), with the answer's first digit at logprob -0.37 / -0.58 (rc 32: -0.98 / -1.71).
+
+Full 2B 128K set, LoD prompt, recommended spec + `rc_layers=7-7/64`: 19/20 (also with `rc_layers=0-7/64`), the same as
+dense (multikey-4 fails in every mode); without it 17/20. KL at 128K 0.00312 (0.00335 without). Decode cost not
+measured cleanly yet (the GPU was shared).
+
+`lod-gen`'s `lp_answer` scored the answer's first token, which for Qwen is a lone space; it now scores the first
+non-blank answer token (earlier `lp_answer` values are not meaningful).
