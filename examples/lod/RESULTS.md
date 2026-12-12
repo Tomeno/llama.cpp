@@ -314,3 +314,7 @@ distractor's number on multikey-2. With dense K/V the replay routes the final qu
 dense digit mass of the retrieval heads in opened regions), and with `prefill=dense` both prompts pass in every
 setting (the six later digits of multikey-2 come from LoD decode): the losses come from LoD prompt processing,
 whose errors compound over the layers into the K/V of the needle and the question.
+All 20 prompts with `prefill=dense` (ubatch 2048): paper 19/20 (as dense), best 18/20, summary_gamma 1.0 +
+route_gamma 0.5 + rebalance=3 18/20. passkey-5 and multikey-2 pass; the one new loss (multikey-7, best and
+split gamma) takes a distractor's number at the first decoded digit (Qwen tokenizes ' ' and each digit apart, so the
+dense prefill only gives the space; the digits are all LoD decode). multikey-4 fails in every mode, dense too.
