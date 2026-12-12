@@ -48,6 +48,7 @@ struct llama_lod_params {
     bool    route_norm_query   = true;  // rank regions by query direction
     bool    open_all           = false; // open every region (must equal dense attention)
     bool    tile               = true;  // gpu: prompt ubatches compute the sink + local window in query tiles (tensor cores)
+    bool    prefill_dense      = false; // gpu: ubatches of >= 16 tokens use dense attention, the regions are still built
 
     // closed-region mass estimate: the paper's s(q, mean k) + log n is a Jensen lower bound on the
     // region's log-mass; add the second-order term v = scale^2 q^T Cov(k) q / 2, with Cov(k)
@@ -125,7 +126,7 @@ struct llama_lod {
 
     // builds the attention of layer il; q: [dk, n_head, n_tokens], k/v: the layer's KV cache
     // views; k_cpy/v_cpy: the nodes that store the ubatch into the cache (for ordering).
-    // returns [dv * n_head, n_tokens]
+    // returns [dv * n_head, n_tokens], or nullptr when the caller must use dense attention (prefill=dense)
     ggml_tensor * build_attn(ggml_context * ctx, ggml_tensor * q, ggml_tensor * k, ggml_tensor * v,
                              ggml_tensor * k_cpy, ggml_tensor * v_cpy, float scale, int il,
                              ggml_tensor * k_cur = nullptr, ggml_tensor * v_cur = nullptr);

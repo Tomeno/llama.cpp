@@ -49,6 +49,10 @@ bool llama_lod_params::parse(const std::string & spec, std::string & err) {
             else if (key == "route_norm_query")   { route_norm_query   = std::stoi(val) != 0; }
             else if (key == "open_all")           { open_all           = std::stoi(val) != 0; }
             else if (key == "tile")               { tile               = std::stoi(val) != 0; }
+            else if (key == "prefill") {
+                if (val != "lod" && val != "dense") { err = "prefill must be lod or dense"; return false; }
+                prefill_dense = val == "dense";
+            }
             else if (key == "stats")              { stats              = std::stoi(val) != 0; }
             else if (key == "trace")              { trace              = val; }
             else if (key == "trace_every")        { trace_every        = std::max(1, std::stoi(val)); }
@@ -133,7 +137,7 @@ std::string llama_lod_params::to_string() const {
        << ",state_growth=" << state_growth << ",state_min_size=" << state_min_size
        << ",route_count=" << route_count << ",max_region_size=" << max_region_size
        << ",exact_decode_limit=" << exact_decode_limit << ",route_norm_query=" << route_norm_query
-       << ",open_all=" << open_all << ",tile=" << tile << ",summary=" << (summary == 0 ? "mean" : summary == 1 ? "iso" : "diag")
+       << ",open_all=" << open_all << ",tile=" << tile << ",prefill=" << (prefill_dense ? "dense" : "lod") << ",summary=" << (summary == 0 ? "mean" : summary == 1 ? "iso" : "diag")
        << ",summary_gamma=" << summary_gamma << ",summary_soft=" << summary_soft << ",summary_route=" << summary_route
        << ",impl=" << (impl < 0 ? "auto" : impl == 0 ? "cpu" : "gpu") << ",archive=" << (archive ? "host" : "gpu") << ",kv=" << (kv ? "host" : "gpu");
     if (!rc_layers.empty()) {
@@ -293,6 +297,7 @@ llama_lod::llama_lod(const llama_lod_params & params, int n_layer, int n_head, i
         pimpl->R_max = (pimpl->R_max + 31) / 32 * 32;
         if (params.kv) {
             GGML_ASSERT(params.layers.empty() && "LoD: kv=host needs LoD on every attention layer");
+            GGML_ASSERT(!params.prefill_dense && "LoD: kv=host does not support prefill=dense");
             const int64_t need = std::max<int64_t>(params.exact_decode_limit, params.local_window + params.chunk_size) + params.chunk_size;
             pimpl->W = 1;
             while (pimpl->W < need) { pimpl->W *= 2; }
@@ -1172,6 +1177,9 @@ ggml_tensor * llama_lod::build_attn_gpu(ggml_context * ctx, ggml_tensor * q, ggm
     G.k_src  = k->view_src; G.k_offs = k->view_offs; G.k_nb1 = k->nb[1]; G.k_nb2 = k->nb[2]; G.k_type = k->type;
     G.v_src  = v->view_src; G.v_offs = v->view_offs; G.v_nb1 = v->nb[1]; G.v_nb2 = v->nb[2]; G.v_type = v->type;
     GGML_ASSERT(G.k_nb2 == (size_t) n_head_kv * G.k_nb1 && G.v_nb2 == (size_t) n_head_kv * G.v_nb1);
+    if (params.prefill_dense && q->ne[2] >= 16) {
+        return nullptr;
+    }
 
     const int64_t R_max = pimpl->R_max;
     const int64_t n_q   = q->ne[2];

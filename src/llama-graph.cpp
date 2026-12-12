@@ -3589,14 +3589,15 @@ ggml_tensor * llm_graph_context::build_attn(
     const auto & kq_mask = inp->self_attn_mask.raw;
     const auto & kv_rows = inp->self_attn_mask.rows;
 
-    ggml_tensor * cur;
+    ggml_tensor * cur = nullptr;
     if (cparams.lod && !cparams.training && !cparams.state_grad && static_cast<llama_lod *>(cparams.lod)->applies(il)) {
         // Level-of-Detail attention: replaces the dense attention of this layer
         // (a KV rotation is fine: q and k share it, and the output is rotated back below)
         GGML_ASSERT(kq_b == nullptr && sinks == nullptr &&
                     "LoD: attention biases and sinks are not supported");
         cur = static_cast<llama_lod *>(cparams.lod)->build_attn(ctx0, q, k, v, k_cpy, v_cpy, kq_scale, il, k_cur, v_cur);
-    } else {
+    }
+    if (cur == nullptr) {
         cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
                 mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
     }
@@ -3894,14 +3895,15 @@ static ggml_tensor * build_attn_iswa_impl(
     ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
 
-    ggml_tensor * cur;
+    ggml_tensor * cur = nullptr;
     if (cparams.lod && !cparams.training && !cparams.state_grad && !is_swa && !use_kv_cur &&
         static_cast<llama_lod *>(cparams.lod)->applies(il)) {
         // Level-of-Detail attention on the full-attention layers only (a KV rotation is fine, see build_attn)
         GGML_ASSERT(bias == nullptr && sinks == nullptr && k_cpy && v_cpy &&
                     "LoD: attention biases, sinks and shared KV layers are not supported");
         cur = static_cast<llama_lod *>(cparams.lod)->build_attn(ctx0, q, k, v, k_cpy, v_cpy, kq_scale, il, k_cur, v_cur);
-    } else {
+    }
+    if (cur == nullptr) {
         cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
                 mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
     }
