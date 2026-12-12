@@ -306,3 +306,11 @@ Replay (`lod_replay.py`, 32K wikitext dump, last 256 queries) against KL on the 
 Both rank the settings alike and find route_gamma flat and summary_gamma flat around 1.0, but the replay
 overstates the gain of the mass correction (-19% vs -7% in KL). Gamma sweep in KL at 32K: summary_gamma
 0.75 / 1.25 with route_gamma 0.5: 0.0028 / 0.0027; summary_gamma 1.0 with route_gamma 0.75 / 0.35: 0.0026 / 0.0027.
+
+Retrieval at 128K (20 raw passkey + multikey prompts, LoD prompt processing, ubatch 256): dense 19/20 (mean
+first-token logprob -0.16; Qwen3.5-0.8B: -0.83), best 17/20, summary_gamma 1.0 + route_gamma 0.5 + rebalance=3
+17/20. LoD loses passkey-5 completely (answers "a security feature used in ...", logprob -2.3) and takes a
+distractor's number on multikey-2. With dense K/V the replay routes the final query to the needle (88% of the
+dense digit mass of the retrieval heads in opened regions), and with `prefill=dense` both prompts pass in every
+setting (the six later digits of multikey-2 come from LoD decode): the losses come from LoD prompt processing,
+whose errors compound over the layers into the K/V of the needle and the question.
