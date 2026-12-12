@@ -63,6 +63,9 @@ struct llama_lod_params {
     int32_t     trace_every    = 1;
     int32_t     trace_near     = 8;     // also log the regions ranked just after the routed ones
     int32_t     impl           = -1;    // -1 auto, 0 cpu reference, 1 gpu
+    // gpu: where the exact kernel reads the opened regions' members: 0 the KV cache in VRAM, 1 a copy of the
+    // archived K/V rows in pinned host memory (zero-copy over PCIe; the sink and local window stay in VRAM)
+    int32_t     archive        = 0;
     // layers using LoD (the others keep dense attention), e.g. "layers=0-9:20-21"; empty: all
     std::vector<std::pair<int, int>> layers;
 

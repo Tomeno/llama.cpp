@@ -9,7 +9,8 @@
 //   3 c     F32 [R_max, n_q, H]: q . (mean key of region r), unscaled
 //   4 cv    F32 [R_max, n_q, H]: q^2 . (key variance of region r), or NULL (no summary correction)
 //   5 meta  I32 [R_max + 1 + n_mem, n_kv_head]: CSR offsets of the regions' members, then the members (positions)
-//   6 dyn   I32 [4]: pos0 of the ubatch, coverage (positions 1..coverage are in regions), R, LoD ready
+//   6 dyn   I32 [8]: pos0 of the ubatch, coverage (positions 1..coverage are in regions), R, LoD ready, then two
+//           64-bit pointers (0 if none): pinned host copies of the archived K and V rows, read for the opened members
 //   7, 8    the K/V cache stores of this ubatch (ordering only)
 // dst F32 [row, n_q, H], row = lod_attn_row(R_max, D, n_split) (see below), per (token, head):
 //   [0, R_max)        weight exp(coarse_r - M) of every closed region (0 for opened and unused regions)
@@ -264,6 +265,12 @@ static __global__ void __launch_bounds__(LOD_X_NT) lod_exact_kernel(
 
     const char * kbase = k + (int64_t) kvh*p.nbk1;
     const char * vbase = v + (int64_t) kvh*p.nbv1;
+    // opened members: from the host archive if there is one (zero-copy), else from the cache
+    unsigned long long ak, av;
+    memcpy(&ak, dyn + 4, sizeof(ak));
+    memcpy(&av, dyn + 6, sizeof(av));
+    const char * kmem = ak ? (const char *) ak + (int64_t) kvh*p.nbk1 : kbase;
+    const char * vmem = av ? (const char *) av + (int64_t) kvh*p.nbv1 : vbase;
 
     float m = -INFINITY, s = 0.0f;
     float acc[DL];
@@ -273,9 +280,11 @@ static __global__ void __launch_bounds__(LOD_X_NT) lod_exact_kernel(
     int cur = 0; // segment cursor of this warp (indices only increase)
     for (int64_t base = b + (int64_t) warp*LOD_ILP; base < e; base += (int64_t) LOD_X_NW*LOD_ILP) {
         int64_t ps[LOD_ILP];
+        bool    arch[LOD_ILP];
 #pragma unroll
         for (int j = 0; j < LOD_ILP; ++j) {
             const int64_t i = base + j;
+            arch[j] = false;
             if (i >= e) {
                 ps[j] = -1;
             } else if (i < n_loc) {
@@ -284,14 +293,15 @@ static __global__ void __launch_bounds__(LOD_X_NT) lod_exact_kernel(
                 const int64_t li = i - n_loc;
                 while (cur + 1 < n_open && li >= s_pre[cur + 1]) { cur++; }
                 ps[j] = mem[s_ids[cur] + (li - s_pre[cur])];
+                arch[j] = true;
             }
         }
         float kr[LOD_ILP][DL], vr[LOD_ILP][DL];
 #pragma unroll
         for (int j = 0; j < LOD_ILP; ++j) {
             const int64_t pj = ps[j] < 0 ? 0 : ps[j];
-            const char * krow = kbase + pj*p.nbk2;
-            const char * vrow = vbase + pj*p.nbv2;
+            const char * krow = (arch[j] ? kmem : kbase) + pj*p.nbk2;
+            const char * vrow = (arch[j] ? vmem : vbase) + pj*p.nbv2;
 #pragma unroll
             for (int x = 0; x < DL; ++x) {
                 kr[j][x] = lod_load<TK>(krow, lane + WARP_SIZE*x);

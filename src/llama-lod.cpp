@@ -71,6 +71,11 @@ bool llama_lod_params::parse(const std::string & spec, std::string & err) {
                     layers.push_back({ a, b });
                 }
             }
+            else if (key == "archive") {
+                if      (val == "gpu"  || val == "0") { archive = 0; }
+                else if (val == "host" || val == "1") { archive = 1; }
+                else { err = "archive must be gpu or host"; return false; }
+            }
             else if (key == "impl") {
                 if      (val == "auto") { impl = -1; }
                 else if (val == "cpu")  { impl = 0; }
@@ -109,7 +114,7 @@ std::string llama_lod_params::to_string() const {
        << ",exact_decode_limit=" << exact_decode_limit << ",route_norm_query=" << route_norm_query
        << ",open_all=" << open_all << ",summary=" << (summary == 0 ? "mean" : summary == 1 ? "iso" : "diag")
        << ",summary_gamma=" << summary_gamma << ",summary_soft=" << summary_soft << ",summary_route=" << summary_route
-       << ",impl=" << (impl < 0 ? "auto" : impl == 0 ? "cpu" : "gpu");
+       << ",impl=" << (impl < 0 ? "auto" : impl == 0 ? "cpu" : "gpu") << ",archive=" << (archive ? "host" : "gpu");
     if (!layers.empty()) {
         os << ",layers=";
         for (size_t i = 0; i < layers.size(); ++i) {
@@ -207,7 +212,11 @@ struct lod_gpu_layer {
     ggml_tensor * vc   = nullptr; // F16 [dv, R_max, n_kv_head] region mean values
     ggml_tensor * kvar = nullptr; // F32 [dk, R_max, n_kv_head] per-dimension key variance (summary=diag)
     ggml_tensor * meta = nullptr; // I32 [R_max + 1 + n_ctx, n_kv_head] CSR offsets, then the members
-    ggml_tensor * dyn  = nullptr; // I32 [4] pos0, coverage, R, ready
+    ggml_tensor * dyn  = nullptr; // I32 [8] pos0, coverage, R, ready, then the host archive pointers of K and V (or 0)
+
+    // archive=host: pinned host copies of the archived K/V rows (same row layout as the cache)
+    ggml_backend_buffer_type_t host_buft = nullptr;
+    ggml_backend_buffer_t ak = nullptr, av = nullptr;
 
     // the layer's KV cache tensors, recorded when the graph is built
     const ggml_tensor * k_src = nullptr, * v_src = nullptr;
@@ -271,7 +280,11 @@ llama_lod::llama_lod(const llama_lod_params & params, int n_layer, int n_head, i
             G.vc   = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, dv, pimpl->R_max, n_head_kv);
             G.kvar = params.summary == 2 ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, dk, pimpl->R_max, n_head_kv) : nullptr;
             G.meta = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, pimpl->R_max + 1 + n_ctx, n_head_kv);
-            G.dyn  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4);
+            G.dyn  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 8);
+            if (params.archive) {
+                G.host_buft = ggml_backend_dev_host_buffer_type(ggml_backend_buft_get_device(layer_buft[il]));
+                GGML_ASSERT(G.host_buft && "LoD: archive=host needs a device with a pinned host buffer type");
+            }
             G.host.heads.resize(n_head_kv);
         }
         size_t total = 0;
@@ -305,6 +318,10 @@ llama_lod::llama_lod(const llama_lod_params & params, int n_layer, int n_head, i
 }
 
 llama_lod::~llama_lod() {
+    for (auto & G : pimpl->gpu_layers) {
+        if (G.ak) { ggml_backend_buffer_free(G.ak); }
+        if (G.av) { ggml_backend_buffer_free(G.av); }
+    }
     for (auto * b : pimpl->gpu_bufs) {
         ggml_backend_buffer_free(b);
     }
@@ -569,9 +586,17 @@ void llama_lod::update_gpu() {
         std::vector<std::vector<float>> kf(n_layer), vf(n_layer);
         {
             std::vector<uint8_t> raw;
-            auto fetch = [&](const ggml_tensor * src, size_t offs, size_t nb1, size_t nb2, ggml_type type, int d, std::vector<float> & out) {
+            auto fetch = [&](const ggml_tensor * src, size_t offs, size_t nb1, size_t nb2, ggml_type type, int d, std::vector<float> & out,
+                             ggml_backend_buffer_t & arch, ggml_backend_buffer_type_t host_buft) {
                 raw.resize(cnt * nb2);
                 ggml_backend_tensor_get(src, raw.data(), offs + first * nb2, cnt * nb2);
+                if (host_buft) {
+                    if (!arch) {
+                        arch = ggml_backend_buft_alloc_buffer(host_buft, (size_t) pimpl->n_ctx * nb2);
+                        GGML_ASSERT(arch && "LoD: cannot allocate the host archive");
+                    }
+                    std::memcpy((uint8_t *) ggml_backend_buffer_get_base(arch) + first * nb2, raw.data(), cnt * nb2);
+                }
                 out.resize((size_t) cnt * nkv * d);
                 const auto * traits = ggml_get_type_traits(type);
                 for (int64_t i = 0; i < cnt; ++i) {
@@ -592,8 +617,8 @@ void llama_lod::update_gpu() {
             for (int il : todo) {
                 auto & G = pimpl->gpu_layers[il];
                 GGML_ASSERT(G.host.coverage + 1 == first);
-                fetch(G.k_src, G.k_offs, G.k_nb1, G.k_nb2, G.k_type, dk, kf[il]);
-                fetch(G.v_src, G.v_offs, G.v_nb1, G.v_nb2, G.v_type, dv, vf[il]);
+                fetch(G.k_src, G.k_offs, G.k_nb1, G.k_nb2, G.k_type, dk, kf[il], G.ak, G.host_buft);
+                fetch(G.v_src, G.v_offs, G.v_nb1, G.v_nb2, G.v_type, dv, vf[il], G.av, G.host_buft);
             }
         }
 
@@ -688,8 +713,14 @@ void llama_lod::update_gpu() {
             continue;
         }
         G.host.n_pos = pos0 + n;
-        const int32_t dyn[4] = { (int32_t) pos0, (int32_t) G.host.coverage, G.host.heads[0].n_regions(),
-                                 G.host.coverage > 0 ? 1 : 0 };
+        int32_t dyn[8] = { (int32_t) pos0, (int32_t) G.host.coverage, G.host.heads[0].n_regions(),
+                           G.host.coverage > 0 ? 1 : 0, 0, 0, 0, 0 };
+        // zero-copy reads for decode only (a prompt ubatch would read the same pages once per query)
+        const bool zc = n == 1;
+        const uint64_t pk = zc && G.ak ? (uint64_t) (uintptr_t) ggml_backend_buffer_get_base(G.ak) : 0;
+        const uint64_t pv = zc && G.av ? (uint64_t) (uintptr_t) ggml_backend_buffer_get_base(G.av) : 0;
+        std::memcpy(dyn + 4, &pk, sizeof(pk));
+        std::memcpy(dyn + 6, &pv, sizeof(pv));
         ggml_backend_tensor_set(G.dyn, dyn, 0, sizeof(dyn));
     }
 }
