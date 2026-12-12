@@ -330,7 +330,7 @@ llama_lod::llama_lod(const llama_lod_params & params, int n_layer, int n_head, i
             G.active = true;
             G.kc   = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, dk, pimpl->R_max, n_head_kv);
             G.vct  = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, pimpl->R_max, dv, n_head_kv);
-            G.kvar = params.summary == 2 ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, dk, pimpl->R_max, n_head_kv) : nullptr;
+            G.kvar = params.summary == 2 ? ggml_new_tensor_3d(ctx, GGML_TYPE_F16, dk, pimpl->R_max, n_head_kv) : nullptr;
             G.meta = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, pimpl->R_max + 1 + n_ctx, n_head_kv);
             G.dyn  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 12);
             if (params.kv) {
@@ -684,7 +684,11 @@ static void lod_upload_head(const lod_gpu_layer & G, int h, const lod_head & hs,
             ggml_fp32_to_fp16_row(f32.data(), f16.data(), (int64_t) R_max * dv);
             ggml_backend_tensor_set(G.vct, f16.data(), (size_t) h * G.vct->nb[2], (size_t) R_max * dv * sizeof(ggml_fp16_t));
             if (G.kvar) {
-                ggml_backend_tensor_set(G.kvar, hs.kvar.data(), (size_t) h * G.kvar->nb[2], (size_t) R * dk * sizeof(float));
+                f16.resize((size_t) R * dk);
+                for (size_t i = 0; i < f16.size(); ++i) {
+                    f16[i] = ggml_fp32_to_fp16(std::min(hs.kvar[i], 65504.0f));
+                }
+                ggml_backend_tensor_set(G.kvar, f16.data(), (size_t) h * G.kvar->nb[2], (size_t) R * dk * sizeof(ggml_fp16_t));
             }
             // CSR: offsets [R_max + 1] (padded with the total), then the members
             std::vector<int32_t> meta(R_max + 1, 0);
@@ -1432,9 +1436,9 @@ ggml_tensor * llama_lod::build_attn_gpu(ggml_context * ctx, ggml_tensor * q, ggm
 
     // splits of the exact keys per query: enough blocks to fill the GPU in decode
     const int64_t n_split = std::max<int64_t>(1, std::min<int64_t>(32, (384 + n_q * H - 1) / (n_q * H)));
-    // row: weights [R_max], numerator [dv], denominator + pad [4], routed regions [4 + 2*128], splits x [dv + 2]
+    // row: weights [R_max], numerator [dv], denominator + pad [4], routed regions [8 + 2*128], splits x [dv + 2]
     // the extra partial slot holds the tiled sink + local window
-    int64_t row = R_max + dv + 4 + (4 + 2 * 128) + (n_split + 1) * (dv + 2);
+    int64_t row = R_max + dv + 4 + (8 + 2 * 128) + (n_split + 1) * (dv + 2);
     row = (row + 3) / 4 * 4;
 
     ggml_tensor * ka = k, * va = v, * kord = k_cpy, * vord = v_cpy;

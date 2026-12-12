@@ -43,7 +43,7 @@
 #define LOD_X_NT (LOD_X_NW*WARP_SIZE)
 #define LOD_ILP 4                  // keys per warp in flight
 #define LOD_MAXOPEN 128            // max routed regions per query
-#define LOD_SEL (4 + 2*LOD_MAXOPEN) // scratch: n_open, dense, pad, pad, region ids, member prefix sums
+#define LOD_SEL (8 + 2*LOD_MAXOPEN) // scratch: n_open, dense, pad, pad, region ids [LOD_MAXOPEN], member prefix sums [LOD_MAXOPEN + 1], pad
 
 enum {
     LOD_F_ROUTE_NORM = 1,
@@ -193,6 +193,12 @@ static __device__ __forceinline__ lod_pos_info lod_pos(const int32_t * dyn, cons
     return i;
 }
 
+// float -> uint32 with the same order
+static __device__ __forceinline__ uint32_t lod_fkey(const float x) {
+    const uint32_t u = __float_as_uint(x);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
 // coarse scores and routing of one (token, head) by a block of LOD_NT threads, for a non-dense token:
 // the coarse logits go to orow[0, R), sel gets n_open, dense = 0, then the opened regions and their member prefix sums
 static __device__ void lod_route_dev(
@@ -234,39 +240,111 @@ static __device__ void lod_route_dev(
         const float rcorr = p.gamma != 0.0f ? corr * (p.rgamma / p.gamma) : 0.0f;
         route[r] = dd / qr + logn + ((p.flags & LOD_F_SROUTE) ? rcorr / qr : 0.0f);
     }
-    if (tid == 0) { n_open = 0; }
-    __syncthreads();
+    __shared__ int      hist[256];
+    __shared__ int      cand[2*LOD_MAXOPEN];
+    __shared__ int      ord[LOD_MAXOPEN];
+    __shared__ uint32_t s_prefix;
+    __shared__ int      s_need, s_nc;
 
     const int K = min(p.route_count, R);
-    for (int i = 0; i < K; ++i) {
-        float best = -INFINITY;
-        int   arg  = -1;
+    if (tid == 0) { n_open = 0; s_prefix = 0; s_need = K; s_nc = 0; }
+    __syncthreads();
+
+    // radix select of the K-th largest route key, 8 bits per pass
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int i = tid; i < 256; i += LOD_NT) { hist[i] = 0; }
+        __syncthreads();
+        const uint32_t prefix = s_prefix;
+        const uint32_t hmask  = shift == 24 ? 0u : 0xffffffffu << (shift + 8);
         for (int r = tid; r < R; r += LOD_NT) {
-            if (route[r] > best) { best = route[r]; arg = r; }
+            const uint32_t key = lod_fkey(route[r]);
+            if ((key & hmask) == prefix) { atomicAdd(&hist[(key >> shift) & 0xff], 1); }
         }
+        __syncthreads();
+        if (warp == 0) {
+            const int need = s_need;
+            int c[256/WARP_SIZE], sum = 0;
 #pragma unroll
-        for (int off = WARP_SIZE/2; off > 0; off >>= 1) {
-            const float ob = __shfl_xor_sync(0xffffffff, best, off);
-            const int   oa = __shfl_xor_sync(0xffffffff, arg,  off);
-            if (ob > best || (ob == best && oa >= 0 && (arg < 0 || oa < arg))) { best = ob; arg = oa; }
+            for (int j = 0; j < 256/WARP_SIZE; ++j) { c[j] = hist[255 - (256/WARP_SIZE)*lane - j]; sum += c[j]; }
+            int inc = sum;
+#pragma unroll
+            for (int off = 1; off < WARP_SIZE; off <<= 1) {
+                const int o = __shfl_up_sync(0xffffffff, inc, off);
+                if (lane >= off) { inc += o; }
+            }
+            int acc = inc - sum;
+            if (acc < need && inc >= need) {
+                int j = 0;
+                while (acc + c[j] < need) { acc += c[j]; ++j; }
+                s_need   = need - acc;
+                s_prefix = prefix | ((uint32_t) (255 - (256/WARP_SIZE)*lane - j) << shift);
+            }
         }
-        if (lane == 0) { red[warp] = best; red_i[warp] = arg; }
+        __syncthreads();
+    }
+
+    // candidates >= the K-th key, ranked by (route desc, index asc)
+    const uint32_t thr = s_prefix;
+    for (int r = tid; r < R; r += LOD_NT) {
+        if (lod_fkey(route[r]) >= thr) {
+            const int i = atomicAdd(&s_nc, 1);
+            if (i < 2*LOD_MAXOPEN) { cand[i] = r; }
+        }
+    }
+    __syncthreads();
+    const int nc = s_nc;
+    if (nc <= 2*LOD_MAXOPEN) {
+        for (int i = tid; i < nc; i += LOD_NT) {
+            const int      r  = cand[i];
+            const uint32_t kr = lod_fkey(route[r]);
+            int rank = 0;
+            for (int j = 0; j < nc; ++j) {
+                const int      o  = cand[j];
+                const uint32_t ko = lod_fkey(route[o]);
+                rank += ko > kr || (ko == kr && o < r);
+            }
+            if (rank < K) { ord[rank] = r; }
+        }
         __syncthreads();
         if (tid == 0) {
-            float bb = red[0];
-            int   ba = red_i[0];
-            for (int w = 1; w < LOD_NW; ++w) {
-                if (red[w] > bb || (red[w] == bb && red_i[w] >= 0 && (ba < 0 || red_i[w] < ba))) { bb = red[w]; ba = red_i[w]; }
-            }
-            if (ba >= 0) {
-                route[ba] = -INFINITY;
-                if (offs[ba + 1] - offs[ba] <= p.max_region) {
-                    sel[4 + n_open] = ba;
-                    n_open++;
-                }
+            for (int j = 0; j < K; ++j) {
+                const int r = ord[j];
+                if (offs[r + 1] - offs[r] <= p.max_region) { sel[4 + n_open++] = r; }
             }
         }
         __syncthreads();
+    } else {
+        // many ties: one argmax pass per region
+        for (int i = 0; i < K; ++i) {
+            float best = -INFINITY;
+            int   arg  = -1;
+            for (int r = tid; r < R; r += LOD_NT) {
+                if (route[r] > best) { best = route[r]; arg = r; }
+            }
+#pragma unroll
+            for (int off = WARP_SIZE/2; off > 0; off >>= 1) {
+                const float ob = __shfl_xor_sync(0xffffffff, best, off);
+                const int   oa = __shfl_xor_sync(0xffffffff, arg,  off);
+                if (ob > best || (ob == best && oa >= 0 && (arg < 0 || oa < arg))) { best = ob; arg = oa; }
+            }
+            if (lane == 0) { red[warp] = best; red_i[warp] = arg; }
+            __syncthreads();
+            if (tid == 0) {
+                float bb = red[0];
+                int   ba = red_i[0];
+                for (int w = 1; w < LOD_NW; ++w) {
+                    if (red[w] > bb || (red[w] == bb && red_i[w] >= 0 && (ba < 0 || red_i[w] < ba))) { bb = red[w]; ba = red_i[w]; }
+                }
+                if (ba >= 0) {
+                    route[ba] = -INFINITY;
+                    if (offs[ba + 1] - offs[ba] <= p.max_region) {
+                        sel[4 + n_open] = ba;
+                        n_open++;
+                    }
+                }
+            }
+            __syncthreads();
+        }
     }
     if (tid == 0) {
         // member prefix sums of the opened regions
