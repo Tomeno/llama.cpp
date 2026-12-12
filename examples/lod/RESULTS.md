@@ -82,3 +82,26 @@ VRAM page cache, LRU, mass falling back to summaries in "lenient" mode (miss rat
 - Cold tier, RAM = LRU of 25% of the archive, the rest on SSD, read only if the
   estimated share >= 0.001: 2.8 SSD reads per token (vs 9.1 ungated) losing
   0.17% of the mass at 32K.
+
+## Offline policy and calibration studies (Qwen3.5-0.8B, `lod_policy_sim.py`)
+
+Eviction at 16K, mass on summaries (lenient) / miss rate:
+
+| Cache | LRU | LRU-2 | layer-schedule (alpha 2) | near-touch | near-prefetch | Belady |
+|---|---|---|---|---|---|---|
+| 5% | 0.076 (37%) | 0.070 (30%) | 0.069 (34%) | 0.092 (42%) | 0.235 (89%) | 0.033 (16%) |
+| 10% | 0.023 (11%) | 0.034 (13%) | 0.023 (11%) | 0.023 (10%) | 0.066 (28%) | 0.015 (6%) |
+| 20% | 0.0097 (3.4%) | 0.015 (4.5%) | 0.0097 (3.4%) | 0.0096 (3.2%) | **0.0059 (2.1%)** | 0.0061 (1.9%) |
+
+Exact tokens fetched per token at 20%: LRU 164, near-touch 150, near-prefetch 718.
+Near misses are the 16 regions each query ranked right after its 8 routed ones
+(trace v3, `trace_near=16`). Prefetching them matches Belady's loss once the
+cache is big enough, at ~4.4x the transfers; with small caches it evicts pages
+that are needed and is much worse.
+
+Mass estimate calibration (fit on 16K, tested on 32K):
+log(true/est) = -1.015 + 0.141 log(region size) + 0.210 log(position).
+The underestimate depends mostly on region size (x1.13 for 1-3 members, x3.2
+for 64+). The corrected estimate ranks slightly better (Spearman 0.911 -> 0.927
+at 16K; 4-6% less lost mass at equal reads) and a threshold set on 16K for 0.2%
+lost mass keeps 0.19% on 32K (raw estimate: 0.25%).
