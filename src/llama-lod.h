@@ -12,8 +12,13 @@
 // other region by one summary with logit s(q, mean k) + log n. Everything is
 // normalized by one softmax.
 //
-// This is a reference for correctness experiments, not a fast kernel:
-//   - CPU only; it runs as ggml custom ops that read the KV cache
+// Two implementations:
+//   - CPU reference (impl=cpu): ggml custom ops that read the KV cache
+//   - GPU (impl=gpu, the default when the KV cache is offloaded): the regions are updated on the host
+//     between ubatches from the newly archived K/V rows, their means/variances/member lists are uploaded
+//     to persistent tensors, cuBLAS matmuls score the region means, and the CUDA internal op
+//     ggml_internal_lod_attn does routing + exact attention (F16, Q8_0 or F32 KV cache)
+// Common limits:
 //   - one sequence per context, positions 0, 1, 2, ... in order, and no KV
 //     cache edits (the state resets whenever a ubatch starts at position 0)
 //   - requires flash attention (non-transposed V cache)
@@ -23,6 +28,7 @@
 //   LLAMA_LOD="local_window=32,chunk_size=16,..."  overrides (see llama_lod_params)
 
 #include "ggml.h"
+#include "ggml-backend.h"
 
 #include <cstdint>
 #include <memory>
@@ -56,6 +62,7 @@ struct llama_lod_params {
     std::string trace;
     int32_t     trace_every    = 1;
     int32_t     trace_near     = 8;     // also log the regions ranked just after the routed ones
+    int32_t     impl           = -1;    // -1 auto, 0 cpu reference, 1 gpu
 
     // parse "key=value,key=value"; returns false and sets err on failure
     bool parse(const std::string & spec, std::string & err);
@@ -72,7 +79,10 @@ struct llama_lod_layer_op {
 };
 
 struct llama_lod {
-    llama_lod(const llama_lod_params & params, int n_layer, int n_head, int n_head_kv, int head_dim_k, int head_dim_v);
+    // layer_buft: for the GPU implementation, the buffer type of each LoD layer's state (nullptr: not a LoD layer);
+    // empty for the CPU reference
+    llama_lod(const llama_lod_params & params, int n_layer, int n_head, int n_head_kv, int head_dim_k, int head_dim_v,
+              int64_t n_ctx = 0, const std::vector<ggml_backend_buffer_type_t> & layer_buft = {});
     ~llama_lod();
 
     const llama_lod_params params;
@@ -82,7 +92,10 @@ struct llama_lod {
     const int dk;
     const int dv;
 
-    // set by llama_context before each ubatch is computed
+    bool gpu() const { return use_gpu; }
+
+    // called by llama_context before the graph of each ubatch is built (GPU: after the backends are synchronized);
+    // the GPU implementation updates and uploads the region state here
     void begin_ubatch(const llama_ubatch & ubatch);
 
     // builds the attention of layer il; q: [dk, n_head, n_tokens], k/v: the layer's KV cache
@@ -93,7 +106,15 @@ struct llama_lod {
 
     struct impl;
     std::unique_ptr<impl> pimpl;
+
+private:
+    bool use_gpu = false;
+    ggml_tensor * build_attn_gpu(ggml_context * ctx, ggml_tensor * q, ggml_tensor * k, ggml_tensor * v,
+                                 ggml_tensor * k_cpy, ggml_tensor * v_cpy, float scale, int il);
+    void update_gpu();
 };
 
 // returns nullptr when LLAMA_LOD is not set
-std::unique_ptr<llama_lod> llama_lod_from_env(int n_layer, int n_head, int n_head_kv, int head_dim_k, int head_dim_v);
+// layer_buft: see llama_lod::llama_lod; used when impl resolves to gpu (auto: any LoD layer has a non-host buffer type)
+std::unique_ptr<llama_lod> llama_lod_from_env(int n_layer, int n_head, int n_head_kv, int head_dim_k, int head_dim_v,
+                                              int64_t n_ctx = 0, const std::vector<ggml_backend_buffer_type_t> & layer_buft = {});

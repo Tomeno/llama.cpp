@@ -620,8 +620,18 @@ llama_context::llama_context(
             lod_n_head    = std::max(lod_n_head,    model.hparams.n_head(il));
             lod_n_head_kv = std::max(lod_n_head_kv, model.hparams.n_head_kv(il));
         }
+        std::vector<ggml_backend_buffer_type_t> lod_buft;
+        if (std::getenv("LLAMA_LOD") && cparams.offload_kqv) {
+            // the attention layers with their own KV cache (not recurrent, not SWA), on their layer's device
+            for (uint32_t il = 0; il < model.hparams.n_layer(); ++il) {
+                const auto & hp = model.hparams;
+                const bool lod_layer = hp.n_head_kv(il) > 0 && !hp.is_recr(il) && !hp.is_swa(il) && hp.has_kv(il);
+                ggml_backend_dev_t dev = lod_layer ? model.dev_layer(il) : nullptr;
+                lod_buft.push_back(dev ? ggml_backend_dev_buffer_type(dev) : nullptr);
+            }
+        }
         lod = llama_lod_from_env(model.hparams.n_layer(), lod_n_head, lod_n_head_kv,
-                                 model.hparams.n_embd_head_k(), model.hparams.n_embd_head_v());
+                                 model.hparams.n_embd_head_k(), model.hparams.n_embd_head_v(), cparams.n_ctx, lod_buft);
         if (lod) {
             if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_ENABLED) {
                 throw std::runtime_error("LLAMA_LOD requires flash attention to be enabled (-fa on)");
@@ -1987,6 +1997,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return process_ubatch_grad(ubatch, gtype, mctx, ret);
     }
 
+    if (lod) {
+        if (lod->gpu()) {
+            // the GPU implementation reads the KV cache written by the previous ubatches
+            ggml_backend_sched_synchronize(sched.get());
+        }
+        lod->begin_ubatch(ubatch);
+    }
+
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
 
@@ -2034,10 +2052,6 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         res->set_inputs(&ubatch);
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
-    }
-
-    if (lod) {
-        lod->begin_ubatch(ubatch);
     }
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
