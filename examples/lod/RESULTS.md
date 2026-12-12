@@ -425,3 +425,16 @@ Recommended spec `route_count=16,summary=diag,summary_gamma=0.75,route_err=1,gro
 2B base 128K retrieval (20 prompts) with the recommended spec: prefill=dense 19/20, the same as dense (multikey-4
 fails in every mode; multikey-7 now passes); LoD prompt 17/20 (passkey-5 now passes, multikey-2 and multikey-8 take
 a distractor's number).
+
+## Qwen3.5-4B-Base (mradermacher i1 Q6_K)
+
+KL vs dense, wikitext (open_all noise floor at 32K: 0.00043):
+
+| spec | 32K | 128K | tg t/s at 128K |
+|---|---|---|---|
+| dense | | | 44.7 |
+| paper | 0.00588 | | |
+| best | 0.00237 | 0.00446 | 68.3 |
+| recommended (gamma 0.75, route_err, group_union) | 0.00138 | 0.00267 | 67.9 |
+
+The recommended spec cuts KL by 40% at the same speed (1.5x dense at 128K); the worst token at 32K drops 1.17 -> 0.12.
