@@ -284,3 +284,19 @@ outliers are positions where the dense model is confidently wrong (true-token NL
 overlap with those of open_all (log-KL correlation 0.84). LoD on the first loop lowers the PPL, on the second loop
 raises it, by a shift at almost every position; the two cancel on all layers. On Nanbeige the PPL shows the
 direction of LoD's bias, not its fidelity: judge LoD by KL.
+
+## Qwen3.5-2B-Base (base model, same attention geometry as Qwen3.5-0.8B)
+
+Instruct models are miscalibrated on raw wikitext (confidently wrong positions whose KL explodes under any
+perturbation); a base model measures LoD's fidelity without that noise. Q6_K (mradermacher i1), F16 KV,
+wikitext, LoD prompt processing, ubatch 256:
+
+| KL mean (median) | 32K | 128K | PPL 128K (dense 7.850) |
+|---|---|---|---|
+| open_all | 0.00056 (0.00041), max 0.017 | | |
+| paper | 0.0074 (0.0027) | 0.0129 (0.0047) | 7.951 |
+| best | 0.0030 (0.0014) | 0.0059 (0.0024) | 7.892 |
+| summary_gamma 1.0, route_gamma 0.5 | 0.0028 (0.0012) | 0.0055 (0.0023) | 7.880 |
+| + rebalance=3 | | 0.0053 (0.0022) | 7.883 |
+
+The noise floor is 50x below Nanbeige's, and the top 1% of positions carry ~20% of the KL (Nanbeige: 86%).
