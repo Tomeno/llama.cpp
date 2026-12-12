@@ -100,8 +100,12 @@ There are two implementations:
   op `ggml_internal_lod_attn` (`ggml/src/ggml-cuda/lod-attn.cu`) runs three
   kernels: route (coarse scores, top-K), exact (the sink, local window and
   opened members, split over several blocks per query in decode) and combine.
-  A second `mul_mat` then adds the closed summaries' mean values. KV cache types: F16, F32,
-  Q8_0, Q5_1; head sizes 64, 128, 256 (K and V equal). CUDA only.
+  Prompt ubatches (16+ tokens, Ampere or newer) replace the exact kernel by a
+  tile kernel (sink + local window for 64 queries of a head, `mma.sync`) and a
+  members kernel (one warp per query). A second `mul_mat` then adds the closed
+  summaries' mean values. The region assignment of new keys is scored on the
+  GPU (`LLAMA_LOD_CPU_ASSIGN=1`: on the host). KV cache types: F16, F32, Q8_0,
+  Q5_1; head sizes 64, 128, 256 (K and V equal). CUDA only.
 - **CPU reference** (`impl=cpu`, or when the KV cache is on the host): two ggml
   custom ops per layer. It is slow, but it supports `trace=` and `summary=iso`.
 
@@ -121,13 +125,18 @@ corrected mass. Further keys:
 | `layers=a-b:c-d` | LoD only on these layers, dense attention elsewhere |
 | `rc_layers=a-b/N:c-d/M` | per-layer `route_count` (gpu) |
 | `archive=gpu\|host` | host: decode reads opened members from a pinned host copy of the archive, zero-copy over PCIe (a prototype of the CPU/GPU split; the KV cache in VRAM is still complete) |
+| `kv=gpu\|host` | host: the KV cache of the LoD layers lives in pinned host memory; a VRAM ring holds the last 4096 positions; decode reads older positions zero-copy, prompt ubatches get the cache copied by the scheduler |
+| `prefill=lod\|dense` | dense: ubatches of 16+ tokens use dense attention (exact prompt, LoD decode); the regions are still built (not with `kv=host`) |
+| `tile=0` | prompt ubatches use the per-query exact kernel (gpu) |
 | `stats=1` | at exit: regions per head, and (gpu) host time of the region updates |
 | `trace=FILE` | route trace (cpu only), see section 5 |
 
 Limitations: one sequence per context with consecutive positions, no KV cache
 edits (the state resets when a ubatch starts at position 0), flash attention
-required (`-fa on`), and a ubatch must not cross a chunk boundary (use `-ub`
-equal to the chunk size, 256 by default). A KV cache rotation (quantized KV) is
+required (`-fa on`). On the CPU path a ubatch must not cross a chunk boundary
+(use `-ub` equal to the chunk size, 256 by default); on the GPU path a ubatch
+uses the coverage of its first token, so larger ubatches see a wider exact
+window (lower KL). A KV cache rotation (quantized KV) is
 fine: q and k share it. The GPU path supports `route_count` up to 128.
 
 ## 3b. Retrieval tests: `llama-lod-gen`, `lod_tasks.py`
