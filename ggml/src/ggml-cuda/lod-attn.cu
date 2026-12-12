@@ -51,6 +51,7 @@ enum {
     LOD_F_SROUTE     = 4,
     LOD_F_OPEN_ALL   = 8,
     LOD_F_TILE       = 16,
+    LOD_F_RERR       = 32, // route by the expected summary error: coarse logit + log(correction + 0.5)
 };
 
 #define LOD_T_NW 4                 // warps per block of the tile kernel, 16 query rows each
@@ -238,7 +239,7 @@ static __device__ void lod_route_dev(
         }
         orow[r]  = dd + logn + corr; // coarse logit, replaced by the weight in the combine kernel
         const float rcorr = p.gamma != 0.0f ? corr * (p.rgamma / p.gamma) : 0.0f;
-        route[r] = dd / qr + logn + ((p.flags & LOD_F_SROUTE) ? rcorr / qr : 0.0f);
+        route[r] = (p.flags & LOD_F_RERR) ? orow[r] + logf(corr + 0.5f) : dd / qr + logn + ((p.flags & LOD_F_SROUTE) ? rcorr / qr : 0.0f);
     }
     __shared__ int      hist[256];
     __shared__ int      cand[2*LOD_MAXOPEN];

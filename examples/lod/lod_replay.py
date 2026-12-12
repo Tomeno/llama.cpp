@@ -260,7 +260,7 @@ def build(P, K, V, n_tok):
     return heads, coverage, n_split, Kh, Vh
 
 
-def attend(P, h, q, K, V, pos, coverage, scale):
+def attend(P, h, q, K, V, pos, coverage, scale, force=None):
     """LoD attention of one query against one KV head's state."""
     cnt0 = h.view("count")
     empty = cnt0 < 0.5
@@ -290,12 +290,28 @@ def attend(P, h, q, K, V, pos, coverage, scale):
         route = torch.maximum(h.view("kmax") * q, h.view("kmin") * q).sum(1).double() * scale / qr
     route = route.masked_fill(empty, -torch.inf)
     coarse = coarse.masked_fill(empty, -torch.inf)
+    if P.rank_err:
+        # expected summary error: estimated mass times the second-order spread term
+        route = coarse + torch.log(corr.clamp_min(0) + P.rank_err) if P.summary else route
     order = torch.sort(-route, stable=True).indices
     rank = torch.empty_like(order)
     rank[order] = torch.arange(len(order), device=order.device)
     opened = torch.zeros(h.R, dtype=torch.bool, device=q.device)
-    top = order[:min(P.route_count, h.R)]
+    n_top = min(P.route_count, h.R)
+    if P.route_p:
+        # open regions in route order until the exact part plus the opened estimated mass reaches route_p of the total
+        dev = q.device
+        loc = torch.cat([torch.zeros(1, dtype=torch.long, device=dev), torch.arange(coverage + 1, pos + 1, device=dev)])
+        lloc = torch.logsumexp((K[loc].double() @ q64) * scale, 0)
+        lc = coarse[order]
+        lt = torch.logaddexp(lloc, torch.logsumexp(lc, 0))
+        cum = torch.logaddexp(lloc, torch.logcumsumexp(lc, 0)) - lt
+        n_top = int((cum < math.log(P.route_p)).sum()) + 1
+        n_top = max(P.route_min, min(n_top, P.route_count, h.R))
+    top = order[:n_top]
     opened[top[cnt[top] <= P.max_region_size]] = True
+    if force is not None:
+        opened = force.clone()
     dev = q.device
     sel = opened[h.owner[1:coverage + 1]]
     if h.outl is not None:
@@ -360,13 +376,26 @@ def run_layer(P, dump_dir, il, needle, q_eval, dev):
                n_over_max=[int((h.view("count") > P.max_region_size).sum()) for h in heads],
                err=[], heads=[], heavy_tot=0.0, heavy_open=0.0, heavy_n=0, n_exact=0, n_q=0)
     needle_t = torch.as_tensor(needle, device=dev) if needle is not None else None
+    union = {}
+    if P.group_union:
+        # per (kv head, position): union of the regions the group's query heads open, and the keys it reads once
+        for kvh in range(nkv):
+            h = heads[kvh]
+            for p in range(n_tok - q_eval, n_tok):
+                u = None
+                for qh in range(kvh * g, (kvh + 1) * g):
+                    _, det = attend(P, h, Q[p - q_first, qh], Kh[kvh], Vh[kvh], p, coverage, scale)
+                    u = det["opened"] if u is None else u | det["opened"]
+                union[(kvh, p)] = u
+                res["n_union"] = res.get("n_union", 0) + int(u[h.owner[1:coverage + 1]].sum()) + 1 + p - coverage
+                res["n_uq"] = res.get("n_uq", 0) + 1
     for qh in range(nh):
         kvh = qh // g
         h, Kk, Vv = heads[kvh], Kh[kvh], Vh[kvh]
         errs = []
         for p in range(n_tok - q_eval, n_tok):
             q = Q[p - q_first, qh]
-            out, det = attend(P, h, q, Kk, Vv, p, coverage, scale)
+            out, det = attend(P, h, q, Kk, Vv, p, coverage, scale, union.get((kvh, p)))
             w = torch.softmax((Kk[:p + 1].double() @ q.double()) * scale, 0)
             ref = w @ Vv[:p + 1].double()
             errs.append(float((out - ref).norm() / ref.norm().clamp_min(1e-12)))
@@ -428,6 +457,10 @@ def main():
     ap.add_argument("--resist", type=float, default=0.0, help="join score is cos - resist * ln(region size)")
     ap.add_argument("--rebalance", type=int, default=0, help="k-means passes over all keys after the prompt")
     ap.add_argument("--outliers", type=int, default=0, help="per region, the N members farthest from the mean are always exact")
+    ap.add_argument("--route-p", type=float, default=0.0, help="open regions until this share of the estimated mass is covered (route_count is the cap)")
+    ap.add_argument("--route-min", type=int, default=1, help="least regions opened with --route-p")
+    ap.add_argument("--rank-err", type=float, default=0.0, help="rank regions by coarse mass + log(correction + this)")
+    ap.add_argument("--group-union", action="store_true", help="every query head opens the union of its kv group's routed regions")
     ap.add_argument("--oracle", choices=["mass", "value", "both"], help="closed regions use their exact log-mass and/or weighted value")
     ap.add_argument("--heavy", type=float, default=0.01, help="dense weight of a heavy archived key")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -458,6 +491,9 @@ def main():
     ht, ho, hn = (sum(r[k] for r in results) for k in ("heavy_tot", "heavy_open", "heavy_n"))
     nx = sum(r["n_exact"] for r in results) / max(sum(r["n_q"] for r in results), 1)
     print(f"exact keys per query {nx:.0f}")
+    if P.group_union:
+        nu = sum(r.get("n_union", 0) for r in results) / max(sum(r.get("n_uq", 0) for r in results), 1)
+        print(f"keys read per kv head (group union) {nu:.0f}, per-head reads {nx * meta['n_head'] / meta['n_head_kv']:.0f}")
     print(f"heavy keys {hn}, dense mass {ht:.3f}, in opened regions {ho:.3f} ({ho / max(ht, 1e-12):.3f})")
     print(f"all err mean {e.mean():.4f} p50 {np.median(e):.4f} p99 {np.quantile(e, 0.99):.4f}")
     if P.json:

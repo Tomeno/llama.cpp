@@ -130,6 +130,7 @@ corrected mass. Further keys:
 | `prefill=lod\|dense` | dense: ubatches of 16+ tokens use dense attention (exact prompt, LoD decode); the regions are still built (not with `kv=host`) |
 | `tile=0` | prompt ubatches use the per-query exact kernel (gpu) |
 | `route_gamma=g` | gamma of the summary correction used for routing (default: `summary_gamma`); e.g. `summary_gamma=1.0,route_gamma=0.5` |
+| `route_err=1` | rank regions by the expected summary error, `coarse logit + log(correction + 0.5)`, instead of the routing score; needs `summary=diag` |
 | `rebalance=N` | gpu: N k-means passes over all archived keys (same region count) once the coverage reaches `rebalance_min` (8192) and grew by `rebalance_grow` (0.25) since the last rebalance |
 | `stats=1` | at exit: regions per head, and (gpu) host time of the region updates |
 | `trace=FILE` | route trace (cpu only), see section 5 |
