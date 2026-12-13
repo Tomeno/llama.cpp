@@ -469,5 +469,19 @@ Nanbeige at 128K (Q8_0 KV: 12.5 GB, does not fit in 16 GB VRAM next to the 3.7 G
 | dense, q4_0 KV in VRAM | 8/8 | 329 s (402 t/s) | |
 
 Prompt processing with the cache in RAM is 14% slower than dense on the GPU (region build + per-ubatch cache copies).
-At 256K the Q8_0 cache needs 24.5 GB of pinned RAM; with the desktop running this ran the 64 GB machine out of memory,
-so 256K is not measured.
+
+Decode speed, timed by `llama-lod-gen` (`LOD_GEN_BENCH=128`: 128 greedy tokens after the answer, one prompt per
+depth). llama-bench is not usable here: it keeps a host copy of the whole context state to reuse the depth prompt
+(another 23 GiB at 256K) and its restore does not refill the LoD VRAM ring.
+
+| depth | LoD, KV in RAM | LoD, KV in VRAM | dense, KV in VRAM | dense, `-nkvo` (CPU attention) |
+|---|---|---|---|---|
+| 32K | | | | 5.3 |
+| 64K | 17.7 (9.0 GB VRAM) | 30.7 (15.2 GB) | 11.2 (14.2 GB) | |
+| 128K | 13.5 (9.9 GB) | does not fit | 6.3 with q4_0 KV (14.0 GB) | |
+| 256K | 10.7-11.9 (12.4 GB) | does not fit | does not fit | |
+
+Nanbeige 256K (~254K tokens, 2 passkey + 2 multikey): 4/4 with the KV cache in RAM (23.4 GiB pinned, ~33 GB for
+the process); prompt 183-192 t/s. At 64K the RAM cache costs 24 ms per token (56.5 vs 32.6 ms): decode reads the
+opened members zero-copy as scattered 136-byte rows, ~150 MB per token at 64K (estimate), ~6 GB/s on a PCIe 4.0 x16
+link.

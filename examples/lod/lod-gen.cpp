@@ -64,6 +64,8 @@ int main(int argc, char ** argv) {
     }
     const std::vector<std::string> specs = split(std::getenv("LOD_GEN_SPECS") ? std::getenv("LOD_GEN_SPECS") : "0;1", ';');
     const int n_new = std::getenv("LOD_GEN_N") ? std::atoi(std::getenv("LOD_GEN_N")) : 24;
+    // decode speed: after the answer, decode this many more greedy tokens without stopping
+    const int n_bench = std::getenv("LOD_GEN_BENCH") ? std::atoi(std::getenv("LOD_GEN_BENCH")) : 0;
     FILE * fout = stdout;
     if (const char * p = std::getenv("LOD_GEN_OUT")) {
         fout = std::fopen(p, "a");
@@ -187,6 +189,24 @@ int main(int argc, char ** argv) {
                 }
             }
             const auto t2 = std::chrono::steady_clock::now();
+            double tg_tps = NAN;
+            if (n_bench > 0 && pos + n_bench <= n_ctx) {
+                const auto t3 = std::chrono::steady_clock::now();
+                for (int step = 0; step < n_bench; ++step) {
+                    const float * logits = llama_get_logits_ith(ctx, -1);
+                    int best = 0;
+                    for (int v = 1; v < n_vocab; ++v) {
+                        if (logits[v] > logits[best]) { best = v; }
+                    }
+                    common_batch batch(ctx);
+                    batch.add(best, pos++, 0, true);
+                    if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                        LOG_ERR("decode failed\n");
+                        return 1;
+                    }
+                }
+                tg_tps = n_bench / std::chrono::duration<double>(std::chrono::steady_clock::now() - t3).count();
+            }
 
             const bool correct = !answer.empty() && out.find(answer) != std::string::npos;
             n_ok += correct;
@@ -196,6 +216,7 @@ int main(int argc, char ** argv) {
                 { "answer", answer }, { "output", out }, { "correct", correct }, { "lp_answer", lp_answer },
                 { "t_prompt", std::chrono::duration<double>(t1 - t0).count() },
                 { "t_gen", std::chrono::duration<double>(t2 - t1).count() },
+                { "tg_tps", tg_tps },
             };
             for (auto it = task.begin(); it != task.end(); ++it) {
                 if (it.key() != "prompt" && !rec.contains(it.key())) {
