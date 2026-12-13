@@ -452,3 +452,22 @@ measured cleanly yet (the GPU was shared).
 
 `lod-gen`'s `lp_answer` scored the answer's first token, which for Qwen is a lone space; it now scores the first
 non-blank answer token (earlier `lp_answer` values are not meaningful).
+
+## KV cache in host RAM (`kv=host`, Nanbeige4.3-3B)
+
+`kv=host` keeps the KV cache of the LoD layers in pinned host memory with a 4096-position VRAM ring; decode reads the
+opened members zero-copy over PCIe, prompt ubatches get the cache copied to VRAM by the scheduler. `prefill=dense` now
+works with it (dense prompt ubatches still fill the ring). Qwen3.5-2B-Base 128K retrieval, recommended spec +
+`prefill=dense,kv=host`: 19/20, the same as with the cache in VRAM.
+
+Nanbeige at 128K (Q8_0 KV: 12.5 GB, does not fit in 16 GB VRAM next to the 3.7 GB weights), 8 prompts
+(4 passkey + 4 multikey with 8 keys, ChatML no-think, ~132K tokens):
+
+| setting | correct | prompt time | VRAM |
+|---|---|---|---|
+| recommended + `prefill=dense,kv=host`, Q8_0 KV in RAM | 8/8 | 380 s (348 t/s) | 9.4 GB |
+| dense, q4_0 KV in VRAM | 8/8 | 329 s (402 t/s) | |
+
+Prompt processing with the cache in RAM is 14% slower than dense on the GPU (region build + per-ubatch cache copies).
+At 256K the Q8_0 cache needs 24.5 GB of pinned RAM; with the desktop running this ran the 64 GB machine out of memory,
+so 256K is not measured.
