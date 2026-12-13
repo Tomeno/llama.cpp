@@ -307,7 +307,6 @@ llama_lod::llama_lod(const llama_lod_params & params, int n_layer, int n_head, i
         pimpl->R_max = (pimpl->R_max + 31) / 32 * 32;
         if (params.kv) {
             GGML_ASSERT(params.layers.empty() && "LoD: kv=host needs LoD on every attention layer");
-            GGML_ASSERT(!params.prefill_dense && "LoD: kv=host does not support prefill=dense");
             const int64_t need = std::max<int64_t>(params.exact_decode_limit, params.local_window + params.chunk_size) + params.chunk_size;
             pimpl->W = 1;
             while (pimpl->W < need) { pimpl->W *= 2; }
@@ -1379,13 +1378,13 @@ static void lod_attn_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
 
 ggml_tensor * llama_lod::build_attn(ggml_context * ctx, ggml_tensor * q, ggml_tensor * k, ggml_tensor * v,
                                     ggml_tensor * k_cpy, ggml_tensor * v_cpy, float scale, int il,
-                                    ggml_tensor * k_cur, ggml_tensor * v_cur) {
+                                    ggml_tensor * k_cur, ggml_tensor * v_cur, ggml_cgraph * gf) {
     GGML_ASSERT(q->ne[0] == dk && q->ne[1] == n_head);
     GGML_ASSERT(k->ne[0] == dk && k->ne[1] == n_head_kv);
     GGML_ASSERT(v->ne[0] == dv && v->ne[1] == n_head_kv && "LoD: requires a non-transposed V cache (flash attention)");
 
     if (use_gpu) {
-        return build_attn_gpu(ctx, q, k, v, k_cpy, v_cpy, scale, il, k_cur, v_cur);
+        return build_attn_gpu(ctx, q, k, v, k_cpy, v_cpy, scale, il, k_cur, v_cur, gf);
     }
 
     auto & op = pimpl->ops[il];
@@ -1413,14 +1412,29 @@ bool llama_lod::applies(int il) const {
 
 ggml_tensor * llama_lod::build_attn_gpu(ggml_context * ctx, ggml_tensor * q, ggml_tensor * k, ggml_tensor * v,
                                         ggml_tensor * k_cpy, ggml_tensor * v_cpy, float scale, int il,
-                                        ggml_tensor * k_cur, ggml_tensor * v_cur) {
+                                        ggml_tensor * k_cur, ggml_tensor * v_cur, ggml_cgraph * gf) {
     auto & G = pimpl->gpu_layers[il];
     GGML_ASSERT(G.active && "LoD gpu: not a LoD layer");
     GGML_ASSERT(k->view_src && v->view_src);
     G.k_src  = k->view_src; G.k_offs = k->view_offs; G.k_nb1 = k->nb[1]; G.k_nb2 = k->nb[2]; G.k_type = k->type;
     G.v_src  = v->view_src; G.v_offs = v->view_offs; G.v_nb1 = v->nb[1]; G.v_nb2 = v->nb[2]; G.v_type = v->type;
     GGML_ASSERT(G.k_nb2 == (size_t) n_head_kv * G.k_nb1 && G.v_nb2 == (size_t) n_head_kv * G.v_nb1);
+    // kv=host: write this ubatch's K/V into the VRAM ring that decode reads for recent positions
+    ggml_tensor * kr = nullptr, * vr = nullptr;
+    if (G.ring_k) {
+        GGML_ASSERT(k_cur && v_cur && "LoD: kv=host needs k_cur/v_cur");
+        const int64_t n_tok = k_cur->ne[2];
+        GGML_ASSERT(n_tok <= pimpl->ring_idx->ne[0]);
+        ggml_tensor * idx = ggml_view_1d(ctx, pimpl->ring_idx, n_tok, 0);
+        kr = ggml_set_rows(ctx, G.ring_k, ggml_reshape_2d(ctx, ggml_cont(ctx, k_cur), dk * n_head_kv, n_tok), idx);
+        vr = ggml_set_rows(ctx, G.ring_v, ggml_reshape_2d(ctx, ggml_cont(ctx, v_cur), dv * n_head_kv, n_tok), idx);
+    }
     if (params.prefill_dense && q->ne[2] >= 16) {
+        if (kr) {
+            GGML_ASSERT(gf && "LoD: kv=host with prefill=dense needs the graph");
+            ggml_build_forward_expand(gf, kr);
+            ggml_build_forward_expand(gf, vr);
+        }
         return nullptr;
     }
 
@@ -1448,15 +1462,10 @@ ggml_tensor * llama_lod::build_attn_gpu(ggml_context * ctx, ggml_tensor * q, ggm
     row = (row + 3) / 4 * 4;
 
     ggml_tensor * ka = k, * va = v, * kord = k_cpy, * vord = v_cpy;
-    if (G.ring_k) {
-        // kv=host: write this ubatch's K/V into the VRAM ring; the op reads the ring for recent positions
+    if (kr) {
+        // kv=host: the op reads the ring for recent positions
         // and the host cache (by pointer, not as a source: that would copy it) for older ones
-        GGML_ASSERT(k_cur && v_cur && "LoD: kv=host needs k_cur/v_cur");
         const int64_t n_tok = k_cur->ne[2];
-        GGML_ASSERT(n_tok <= pimpl->ring_idx->ne[0]);
-        ggml_tensor * idx = ggml_view_1d(ctx, pimpl->ring_idx, n_tok, 0);
-        ggml_tensor * kr  = ggml_set_rows(ctx, G.ring_k, ggml_reshape_2d(ctx, ggml_cont(ctx, k_cur), dk * n_head_kv, n_tok), idx);
-        ggml_tensor * vr  = ggml_set_rows(ctx, G.ring_v, ggml_reshape_2d(ctx, ggml_cont(ctx, v_cur), dv * n_head_kv, n_tok), idx);
         ka = ggml_view_3d(ctx, kr, dk, n_head_kv, pimpl->W, ggml_row_size(kr->type, dk), kr->nb[1], 0);
         va = ggml_view_3d(ctx, vr, dv, n_head_kv, pimpl->W, ggml_row_size(vr->type, dv), vr->nb[1], 0);
         GGML_ASSERT(ka->nb[2] == G.k_nb2 && va->nb[2] == G.v_nb2 && "LoD: ring and cache row layouts differ");

@@ -138,7 +138,7 @@ struct llama_lod {
     // returns [dv * n_head, n_tokens], or nullptr when the caller must use dense attention (prefill=dense)
     ggml_tensor * build_attn(ggml_context * ctx, ggml_tensor * q, ggml_tensor * k, ggml_tensor * v,
                              ggml_tensor * k_cpy, ggml_tensor * v_cpy, float scale, int il,
-                             ggml_tensor * k_cur = nullptr, ggml_tensor * v_cur = nullptr);
+                             ggml_tensor * k_cur = nullptr, ggml_tensor * v_cur = nullptr, ggml_cgraph * gf = nullptr);
 
     struct impl;
     std::unique_ptr<impl> pimpl;
@@ -147,7 +147,7 @@ private:
     bool use_gpu = false;
     ggml_tensor * build_attn_gpu(ggml_context * ctx, ggml_tensor * q, ggml_tensor * k, ggml_tensor * v,
                                  ggml_tensor * k_cpy, ggml_tensor * v_cpy, float scale, int il,
-                                 ggml_tensor * k_cur, ggml_tensor * v_cur);
+                                 ggml_tensor * k_cur, ggml_tensor * v_cur, ggml_cgraph * gf);
     void update_gpu();
     void rebalance_gpu();
 };
