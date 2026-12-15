@@ -395,7 +395,11 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
                 continue;
             }
 
-            const auto buft = ggml_backend_buffer_get_type(cache->buffer);
+            auto buft = ggml_backend_buffer_get_type(cache->buffer);
+            if (ggml_backend_buffer_is_host(cache->buffer) && model.dev_layer(layer.il)) {
+                // LoD kv=host: the cache is in pinned host memory, keep the rotation on the device
+                buft = ggml_backend_dev_buffer_type(model.dev_layer(layer.il));
+            }
             auto & ctx = ctx_map[buft];
             if (!ctx) {
                 ggml_init_params params = { 2*layers.size()*ggml_tensor_overhead(), nullptr, true };

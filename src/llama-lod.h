@@ -129,6 +129,13 @@ struct llama_lod {
     // whether layer il uses LoD (see llama_lod_params::layers)
     bool applies(int il) const;
 
+    // kv=host: single-token ubatches skip the store into the host KV cache; their K/V go only to the VRAM ring,
+    // and flush() copies the ring rows to the host cache later
+    bool skip_store(int il, int64_t n_tokens) const;
+
+    // kv=host: copy the ring rows of positions not yet in the host KV cache there (call before reading the cache)
+    void flush();
+
     // called by llama_context before the graph of each ubatch is built (GPU: after the backends are synchronized);
     // the GPU implementation updates and uploads the region state here
     void begin_ubatch(const llama_ubatch & ubatch);

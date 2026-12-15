@@ -3572,7 +3572,8 @@ ggml_tensor * llm_graph_context::build_attn(
         k = k_cur;
         v = v_cur;
     } else {
-        {
+        // LoD kv=host: a single token goes only to the VRAM ring (no CPU split for the host cache store)
+        if (!(cparams.lod && static_cast<llama_lod *>(cparams.lod)->skip_store(il, n_tokens))) {
             const auto & k_idxs = inp->get_k_idxs();
             const auto & v_idxs = inp->get_v_idxs();
 
@@ -3871,7 +3872,9 @@ static ggml_tensor * build_attn_iswa_impl(
         GGML_ASSERT(mctx_cur->get_n_kv() == gctx.n_tokens);
     }
 
-    const bool store_kv = !use_kv_cur || hparams.n_layer_kv_from_start >= 0;
+    // LoD kv=host: a single token goes only to the VRAM ring (no CPU split for the host cache store)
+    const bool store_kv = (!use_kv_cur || hparams.n_layer_kv_from_start >= 0) &&
+        !(cparams.lod && !is_swa && static_cast<llama_lod *>(cparams.lod)->skip_store(il, gctx.n_tokens));
 
     // optionally store to KV cache
     ggml_tensor * k_cpy = nullptr;
@@ -3899,7 +3902,7 @@ static ggml_tensor * build_attn_iswa_impl(
     if (cparams.lod && !cparams.training && !cparams.state_grad && !is_swa && !use_kv_cur &&
         static_cast<llama_lod *>(cparams.lod)->applies(il)) {
         // Level-of-Detail attention on the full-attention layers only (a KV rotation is fine, see build_attn)
-        GGML_ASSERT(bias == nullptr && sinks == nullptr && k_cpy && v_cpy &&
+        GGML_ASSERT(bias == nullptr && sinks == nullptr && (k_cpy || !store_kv) &&
                     "LoD: attention biases, sinks and shared KV layers are not supported");
         cur = static_cast<llama_lod *>(cparams.lod)->build_attn(ctx0, q, k, v, k_cpy, v_cpy, kq_scale, il, k_cur, v_cur, gf);
     }

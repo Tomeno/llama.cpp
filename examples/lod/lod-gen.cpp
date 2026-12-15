@@ -190,6 +190,7 @@ int main(int argc, char ** argv) {
             }
             const auto t2 = std::chrono::steady_clock::now();
             double tg_tps = NAN;
+            std::vector<llama_token> bench_toks;
             if (n_bench > 0 && pos + n_bench <= n_ctx) {
                 const auto t3 = std::chrono::steady_clock::now();
                 for (int step = 0; step < n_bench; ++step) {
@@ -198,6 +199,7 @@ int main(int argc, char ** argv) {
                     for (int v = 1; v < n_vocab; ++v) {
                         if (logits[v] > logits[best]) { best = v; }
                     }
+                    bench_toks.push_back(best);
                     common_batch batch(ctx);
                     batch.add(best, pos++, 0, true);
                     if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
@@ -216,7 +218,7 @@ int main(int argc, char ** argv) {
                 { "answer", answer }, { "output", out }, { "correct", correct }, { "lp_answer", lp_answer },
                 { "t_prompt", std::chrono::duration<double>(t1 - t0).count() },
                 { "t_gen", std::chrono::duration<double>(t2 - t1).count() },
-                { "tg_tps", tg_tps },
+                { "tg_tps", tg_tps }, { "bench_tokens", bench_toks },
             };
             for (auto it = task.begin(); it != task.end(); ++it) {
                 if (it.key() != "prompt" && !rec.contains(it.key())) {

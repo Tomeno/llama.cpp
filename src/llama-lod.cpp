@@ -275,6 +275,8 @@ struct llama_lod::impl {
     int64_t R_max = 0;
     int64_t n_ctx = 0;
     int64_t W     = 0;                  // kv=host: ring size
+    int64_t n_written = 0;              // kv=host: positions < n_written are in the ring or the host cache
+    int64_t n_stored  = 0;              // kv=host: positions < n_stored are in the host cache
     // region assignment scores on the GPU: a backend of the state's device and an allocator for small graphs
     ggml_backend_t sbk    = nullptr;
     ggml_gallocr_t salloc = nullptr;
@@ -623,6 +625,21 @@ void llama_lod::begin_ubatch(const llama_ubatch & ubatch) {
     pimpl->ubatch_pos0 = pos0;
     pimpl->ubatch_n    = ubatch.n_tokens;
     if (use_gpu) {
+        if (params.kv) {
+            if (pos0 == 0) {
+                pimpl->n_written = pimpl->n_stored = 0;
+            }
+            pimpl->n_written = std::min(pimpl->n_written, pos0);
+            pimpl->n_stored  = std::min(pimpl->n_stored,  pos0);
+            // the region update and multi-token ubatches read the host cache
+            if (ubatch.n_tokens > 1 || pos0 - pimpl->n_stored >= params.chunk_size) {
+                flush();
+            }
+            if (ubatch.n_tokens > 1) {
+                pimpl->n_stored = pos0 + ubatch.n_tokens; // stored by the graph
+            }
+            pimpl->n_written = pos0 + ubatch.n_tokens;
+        }
         update_gpu();
     }
 }
@@ -1396,6 +1413,35 @@ ggml_tensor * llama_lod::build_attn(ggml_context * ctx, ggml_tensor * q, ggml_te
     ggml_tensor * attn_args[] = { q, upd };
     return ggml_custom_4d(ctx, GGML_TYPE_F32, (int64_t) dv * n_head, q->ne[2], 1, 1, attn_args, 2,
                           lod_attn_op, GGML_N_TASKS_MAX, &op);
+}
+
+bool llama_lod::skip_store(int il, int64_t n_tokens) const {
+    return use_gpu && params.kv && n_tokens == 1 && il < (int) pimpl->gpu_layers.size() && pimpl->gpu_layers[il].active;
+}
+
+void llama_lod::flush() {
+    if (!use_gpu || !params.kv) {
+        return;
+    }
+    const int64_t W = pimpl->W;
+    const int64_t a = std::max(pimpl->n_stored, pimpl->n_written - W);
+    const int64_t b = pimpl->n_written;
+    if (b <= a) {
+        return;
+    }
+    for (auto & G : pimpl->gpu_layers) {
+        if (!G.active || !G.k_src) {
+            continue;
+        }
+        GGML_ASSERT(ggml_backend_buffer_is_host(G.k_src->buffer) && ggml_backend_buffer_is_host(G.v_src->buffer));
+        for (int64_t p = a; p < b;) {
+            const int64_t n = std::min(b - p, W - p % W); // rows up to the end of the ring
+            ggml_backend_tensor_get(G.ring_k, (char *) G.k_src->data + G.k_offs + p * G.k_nb2, (p % W) * G.k_nb2, n * G.k_nb2);
+            ggml_backend_tensor_get(G.ring_v, (char *) G.v_src->data + G.v_offs + p * G.v_nb2, (p % W) * G.v_nb2, n * G.v_nb2);
+            p += n;
+        }
+    }
+    pimpl->n_stored = b;
 }
 
 bool llama_lod::applies(int il) const {
