@@ -541,3 +541,31 @@ Whole-prompt time, Nanbeige, one passkey prompt per depth (`llama-lod-gen`, all 
 Last 2048-token ubatch at 32K depth (Nanbeige, KV in VRAM): dense flash attention 2270 ms; LoD attention 2750 ms before, now ~1840 ms (members 715, select 344, summaries 361, sink/local tile 154, combine + union 76). A 32-query tile walks 10-18K keys at 32K (routing favours large regions), so the members kernel is the largest part.
 
 Not kept: raw-row staging without async copies (slower: 202 vs 119 ms on the 0.8B), `__launch_bounds__(512)` for 32-query tiles (register spills, 5x slower).
+
+## Three tiers: pages inside routed regions (replay, 2026-12-15)
+
+`lod_replay.py --pages N` splits each region's members, in position order, into pages of `--page-size` keys (16) with their own key sum, key square sum and value sum. A routed region no longer opens all its members: it opens its N best pages, ranked by the same estimated log-mass as regions (mean + diag correction). The closed pages of a routed region become one leftover summary (region sums minus opened pages), or one summary per page with `--page-rest pages`. `--page-global` opens the best `route_count * N` pages over all routed regions instead of N per region. With all pages open the replay matches two-tier exactly.
+
+Base: diag 0.75, route_err, group union, last 16 queries. Keys: exact keys read per KV head (group union). Nanbeige 64K multikey layers 22/28/34/40, Qwen3.5-0.8B 128K passkey prompts 1/2/7 (all 6 attention layers). sg32: `state_growth=32` (2x regions).
+
+| setting | Nanbeige keys | err mean | p99 | Qwen pk1 keys | err mean | p99 | Qwen pk2 err | Qwen pk7 err |
+|---|---|---|---|---|---|---|---|---|
+| two-tier rc16 (current) | 6721 | 0.0442 | 0.244 | 5350 | 0.0614 | 0.240 | 0.0693 | 0.0633 |
+| two-tier rc32 | 11480 | 0.0355 | 0.201 | 9317 | 0.0476 | 0.191 | 0.0546 | 0.0506 |
+| two-tier rc64 | 18052 | 0.0268 | 0.160 | 15807 | 0.0348 | 0.139 | 0.0404 | 0.0365 |
+| two-tier rc16 sg32 | 5696 | 0.0389 | 0.218 | 3541 | 0.0584 | 0.209 | 0.0666 | 0.0600 |
+| two-tier rc32 sg32 | 9287 | 0.0316 | 0.182 | 6106 | 0.0475 | 0.175 | 0.0529 | 0.0484 |
+| two-tier rc64 sg32 | 13978 | 0.0248 | 0.152 | 10395 | 0.0360 | 0.141 | 0.0405 | 0.0376 |
+| rc64, 2 pages per region | 5155 | 0.0397 | 0.202 | 4228 | 0.0532 | 0.201 | 0.0604 | 0.0587 |
+| rc64, 2 per region, page summaries | 5155 | 0.0362 | 0.187 | 4228 | 0.0499 | 0.192 | 0.0574 | 0.0554 |
+| rc64, best 128 pages | 5165 | 0.0346 | 0.187 | 4348 | 0.0447 | 0.172 | 0.0521 | 0.0473 |
+| rc128, best 128 pages | 4948 | 0.0328 | 0.176 | 4176 | 0.0429 | 0.160 | 0.0496 | 0.0460 |
+| rc128, best 128 pages, page summaries | 4948 | 0.0288 | 0.159 | 4176 | 0.0403 | 0.156 | 0.0471 | 0.0434 |
+| rc64, best 128 pages, page summaries, sg32 | 4844 | 0.0269 | 0.154 | 4158 | 0.0374 | 0.145 | 0.0432 | 0.0392 |
+| rc128, best 128 pages, page summaries, sg32 | 4624 | 0.0237 | 0.139 | 3866 | 0.0359 | 0.135 | 0.0411 | 0.0373 |
+| rc64, best 64 pages, page summaries, sg32 | 2679 | 0.0321 | 0.175 | 2121 | 0.0469 | 0.169 | 0.0539 | 0.0495 |
+| rc128, best 256 pages, page summaries | 9127 | 0.0227 | 0.139 | 8143 | 0.0296 | 0.129 | 0.0349 | 0.0318 |
+
+N pages per region (the paper's rule) is only even with two-tier at 2x regions. The gain comes from ranking pages over all routed regions and keeping per-page summaries for the closed pages of routed regions; 2x regions adds to it. The best setting (rc128, best 128 pages, page summaries, sg32) has the error of two-tier rc64 sg32 at 3x fewer exact keys (Nanbeige 4624 vs 13978, Qwen 3866 vs 10395), and vs the current rc16: 31% fewer keys, 46% (Nanbeige) / 41% (Qwen) lower error. Heavy-key recall is 0.985-0.993 on Qwen (rc16: 0.939-0.953). The passkey digit mass of the last query moves the same way for all settings.
+
+Not measured yet: end-to-end KL and retrieval (needs the GPU path), and the cost of scoring 2x regions plus the pages of 128 routed regions per query.
