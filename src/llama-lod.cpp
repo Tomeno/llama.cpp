@@ -70,6 +70,8 @@ bool llama_lod_params::parse(const std::string & spec, std::string & err) {
             else if (key == "route_err")          { route_err          = std::stoi(val) != 0; }
             else if (key == "group_union")        { group_union        = std::stoi(val) != 0; }
             else if (key == "table_q8")           { table_q8           = std::stoi(val) != 0; }
+            else if (key == "tile_union")         { tile_union         = std::stoi(val) != 0; }
+            else if (key == "prefill_route")      { prefill_route      = std::stoi(val); }
             else if (key == "cache")              { cache              = std::stoi(val); }
             else if (key == "cache_every")        { cache_every        = std::max(1, std::stoi(val)); }
             else if (key == "route_gamma")        { route_gamma        = std::stof(val); }
@@ -150,6 +152,7 @@ std::string llama_lod_params::to_string() const {
        << ",open_all=" << open_all << ",tile=" << tile << ",prefill=" << (prefill_dense ? "dense" : "lod") << ",summary=" << (summary == 0 ? "mean" : summary == 1 ? "iso" : "diag")
        << ",summary_gamma=" << summary_gamma << ",summary_soft=" << summary_soft << ",summary_route=" << summary_route
        << ",route_gamma=" << route_gamma_eff() << ",route_err=" << route_err << ",group_union=" << group_union << ",table_q8=" << table_q8
+       << ",tile_union=" << tile_union << ",prefill_route=" << prefill_route
        << ",rebalance=" << rebalance << ",rebalance_min=" << rebalance_min << ",rebalance_grow=" << rebalance_grow
        << ",impl=" << (impl < 0 ? "auto" : impl == 0 ? "cpu" : "gpu") << ",archive=" << (archive ? "host" : "gpu") << ",kv=" << (kv ? "host" : "gpu") << ",cache=" << cache;
     if (!rc_layers.empty()) {
@@ -1860,9 +1863,13 @@ ggml_tensor * llama_lod::build_attn_gpu(ggml_context * ctx, ggml_tensor * q, ggm
 
     // decode with group_union: the op scores the regions itself from the tables (cv goes to the partial slots)
     const bool scores = n_q == 1 && params.group_union && dk == dv && dk <= 128 && (n_split + 1) * (dv + 2) >= R_max;
+    // prompt: the op routes from the tables and adds the closed summaries itself (no score tensors)
+    const int  rc_p = n_q >= 16 && params.prefill_route > 0 ? params.prefill_route : params.route_count_of(il);
+    const bool psum = n_q >= 16 && params.tile && (params.group_union || n_g == 1) && params.summary != 1 && !params.table_q8 &&
+                      dk == dv && dk % 16 == 0 && dk <= 256 && rc_p <= 32 && std::getenv("LOD_NO_PSUM") == nullptr;
     ggml_tensor * c  = G.kc;
     ggml_tensor * cv = G.kvar;
-    if (!scores) {
+    if (!scores && !psum) {
         ggml_tensor * qg = ggml_reshape_4d(ctx, ggml_is_contiguous(q) ? q : ggml_cont(ctx, q), dk, n_g, n_head_kv, n_q);
         qg = ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_permute(ctx, qg, 0, 2, 3, 1)), dk, n_q * n_g, n_head_kv); // [dk, n_q*n_g, n_kv]
         c  = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, G.kc, qg), R_max, n_q, H);
@@ -1870,7 +1877,7 @@ ggml_tensor * llama_lod::build_attn_gpu(ggml_context * ctx, ggml_tensor * q, ggm
     }
     // row: weights [R_max], numerator [dv], denominator + pad [4], routed regions [8 + 2*512], splits x [dv + 2]
     // the extra partial slot holds the tiled sink + local window
-    int64_t row = R_max + dv + 4 + (8 + 2 * 512) + (n_split + 1) * (dv + 2);
+    int64_t row = R_max + dv + 4 + (8 + 2 * 512) + (n_split + 1 + (psum ? 1 : 0)) * (dv + 2);
     row = (row + 3) / 4 * 4;
 
     ggml_tensor * ka = k, * va = v, * kord = k_cpy, * vord = v_cpy;
@@ -1896,12 +1903,12 @@ ggml_tensor * llama_lod::build_attn_gpu(ggml_context * ctx, ggml_tensor * q, ggm
                                        (void *) "ggml_internal_lod_attn");
     int32_t * op = out->op_params + GGML_INTERNAL_OP_PARAMS;
     std::memcpy(op + 0, &scale, sizeof(float));
-    op[1] = params.route_count_of(il);
+    op[1] = rc_p;
     op[2] = params.max_region_size;
     op[3] = params.exact_decode_limit;
     op[4] = (params.route_norm_query ? 1 : 0) | (params.summary == 2 ? 2 : 0) | (params.summary_route ? 4 : 0) |
             (params.open_all ? 8 : 0) | (params.tile ? 16 : 0) | (params.route_err ? 32 : 0) | (params.group_union ? 64 : 0) |
-            (sumv ? 128 : 0) | (scores ? 256 : 0) | ((int32_t) n_split << 12);
+            (sumv ? 128 : 0) | (scores ? 256 : 0) | (params.tile_union ? 512 : 0) | (psum ? 1024 : 0) | ((int32_t) n_split << 12);
     const float route_gamma = params.route_gamma_eff();
     std::memcpy(op + 5, &params.summary_gamma, sizeof(float));
     std::memcpy(op + 6, &params.summary_soft, sizeof(float));
@@ -1911,7 +1918,7 @@ ggml_tensor * llama_lod::build_attn_gpu(ggml_context * ctx, ggml_tensor * q, ggm
     // closed summaries: mean_v^T . weights, then (exact + summaries) / denominator
     ggml_tensor * acc   = ggml_view_3d(ctx, out, dv, n_q, H, out->nb[1], out->nb[2], R_max * sizeof(float));
     ggml_tensor * den   = ggml_view_3d(ctx, out, 1,  n_q, H, out->nb[1], out->nb[2], (R_max + dv) * sizeof(float));
-    if (!sumv) {
+    if (!sumv && !psum) {
         ggml_tensor * w     = ggml_view_3d(ctx, out, R_max, n_q * n_g, n_head_kv, out->nb[1], out->nb[1] * n_q * n_g, 0);
         ggml_tensor * numer = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, G.vct, w), dv, n_q, H); // [dv, n_q, H]
         acc = ggml_add(ctx, numer, acc);

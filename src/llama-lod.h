@@ -61,6 +61,8 @@ struct llama_lod_params {
     float   route_gamma        = -1.0f; // gamma of the correction used for routing (< 0: summary_gamma)
     float   route_gamma_eff() const { return route_gamma < 0.0f ? summary_gamma : route_gamma; }
     bool    group_union        = false; // gpu: every query head of a kv group opens the union of the group's routed regions
+    bool    tile_union         = false; // gpu prompt: a query opens the union of the routed regions of its 16-query tile
+    int32_t prefill_route      = 0;     // gpu prompt: route count of ubatches of >= 16 tokens (0: route_count)
     bool    table_q8           = false; // gpu: mean key and key variance tables in Q8_0 (half the bytes of the region scores)
     bool    route_err          = false; // rank regions by the expected summary error: coarse logit + log(correction + 0.5)
     // gpu: k-means passes over all archived keys (same region count) once the coverage reaches rebalance_min

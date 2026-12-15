@@ -1,4 +1,5 @@
 #include "lod-attn.cuh"
+#include "cp-async.cuh"
 
 // Level-of-Detail attention: the per-(token, head) part of the GPU path of src/llama-lod.cpp.
 //
@@ -61,6 +62,8 @@ enum {
     LOD_F_UNION      = 64, // every query head of a kv group opens the union of the group's routed regions
     LOD_F_SUMV       = 128, // the op adds the closed summaries' values to the numerator
     LOD_F_SCORES     = 256, // the op scores the regions itself: srcs 3, 4 are the mean key and key variance tables
+    LOD_F_TUNION     = 512, // prompt: a query opens the union of the opened regions of its query tile (mtile kernel)
+    LOD_F_PSUM       = 1024, // prompt: no score tensors, srcs 3, 4 are the tables; the op routes and adds the summaries itself
 };
 
 #define LOD_T_NW 4                 // warps per block of the tile kernel, 16 query rows each
@@ -1611,6 +1614,860 @@ static __global__ void __launch_bounds__(LOD_NT) lod_members_kernel(
     }
 }
 
+// 8-byte asynchronous copy from global to shared memory
+static __device__ __forceinline__ void lod_cp_async_8(void * dst, const void * src) {
+#ifdef CP_ASYNC_AVAILABLE
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" : : "r"(ggml_cuda_cvta_generic_to_shared(dst)), "l"(src));
+#else
+    GGML_UNUSED_VARS(dst, src);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// opened regions of the queries t0 .. t0 + nt of a block: bit i of qmask[r] is set when query t0 + i opens region r
+// (group_union: all query heads of a query open the same regions); tile_union: every non-dense query of the block
+// opens the union, mark_closed: the union regions also get coarse logit -inf, so the combine kernel does not count them
+template <int QM>
+static __device__ void lod_tile_qmask(std::conditional_t<QM <= 16, uint16_t, uint32_t> * qmask, float * dst, const int32_t * dyn,
+        const lod_attn_params & p, const int t0, const int nt, const int kvh, const int G, const int R, const int NT, const bool mark_closed) {
+    using mask_t = std::conditional_t<QM <= 16, uint16_t, uint32_t>;
+    const int tid = threadIdx.x;
+    for (int r = tid; r < (R + 1)/2*2; r += NT) { qmask[r] = 0; }
+    __syncthreads();
+    for (int i = 0; i < nt; ++i) {
+        const int32_t * sel = (const int32_t *) (dst + ((int64_t) (kvh*G)*p.n_q + t0 + i)*p.row + p.off_sel);
+        const int n = sel[0];
+        for (int j = tid; j < n; j += NT) {
+            const int r = sel[4 + j];
+            if constexpr (QM <= 16) {
+                atomicOr((uint32_t *) (qmask + (r & ~1)), 1u << (i + 16*(r & 1)));
+            } else {
+                atomicOr((uint32_t *) &qmask[r], 1u << i);
+            }
+        }
+    }
+    __syncthreads();
+    if (p.flags & LOD_F_TUNION) {
+        uint32_t tmask = 0;
+        for (int i = 0; i < nt; ++i) {
+            if (!lod_pos(dyn, p, t0 + i).dense) { tmask |= 1u << i; }
+        }
+        for (int r = tid; r < R; r += NT) {
+            if (qmask[r]) {
+                qmask[r] = (mask_t) tmask;
+                if (mark_closed) {
+                    for (int i = 0; i < nt*G; ++i) {
+                        if ((tmask >> (i % nt)) & 1u) {
+                            dst[((int64_t) (kvh*G + i / nt)*p.n_q + t0 + i % nt)*p.row + r] = -INFINITY;
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// tiled prompt path, opened members on tensor cores: grid (ceil(n_q/QM), n_kv_head), G*QM/16 warps,
+// warp w takes query head w / (QM/16) and 16 queries of the block
+// the QM queries of a block walk the union of their opened regions; a key counts for a query only if its region
+// is opened for that query (bit i of qmask[region] for query t0 + i); result in partial slot 0 (n_split == 1)
+// needs group_union or one query head per kv head (all heads of a query then open the same regions)
+// K/V rows are copied raw (8-byte loads, coalesced) to shared memory, then converted to half tiles
+template <int D> static constexpr __host__ __device__ int lod_mtile_kt() { return D <= 128 ? 64 : 32; }
+#define LOD_M32_NT 384 // max threads of a 32-query block (12 warps: up to 6 query heads per kv head)
+
+template <int D, ggml_type TK, ggml_type TV>
+static size_t lod_mtile_smem(const int G, const int QM, const bool raw_rows, const int R_max) {
+    constexpr int KT = lod_mtile_kt<D>();
+    const size_t tiles = (size_t) 2*KT*(D + 8)*sizeof(half);
+    const size_t qs    = D <= 128 ? 0 : (size_t) G*QM*(D + 8)*sizeof(half);
+    const size_t raw   = raw_rows ? (size_t) 2*KT*(lod_row_bytes<TK, D>() + lod_row_bytes<TV, D>()) : 0;
+    return tiles + qs + raw + (size_t) (R_max + 1)*(QM <= 16 ? sizeof(uint16_t) : sizeof(uint32_t));
+}
+
+template <int D, ggml_type TK, ggml_type TV, int QM, bool RAW>
+static __global__ void __launch_bounds__(QM == 16 ? LOD_GMAX*WARP_SIZE : LOD_M32_NT) lod_mtile_kernel(
+        const char * __restrict__ q, const char * __restrict__ k, const char * __restrict__ v,
+        const char * __restrict__ k_old, const char * __restrict__ v_old,
+        const int32_t * __restrict__ meta, const int32_t * __restrict__ dyn, float * __restrict__ dst, const lod_attn_params p) {
+#if defined(LOD_MMA) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+    constexpr int  KT = lod_mtile_kt<D>(), LQ = D + 8, NQB = QM/16;
+    constexpr int  RK = lod_row_bytes<TK, D>(), RV = lod_row_bytes<TV, D>(), WK = RK/8, WV = RV/8;
+    constexpr bool QREG = D <= 128;
+    static_assert(QM <= 32, "mtile: qmask has 32 bits");
+    using mask_t = std::conditional_t<QM <= 16, uint16_t, uint32_t>;
+    static_assert(QREG || QM == 16, "mtile: D > 128 keeps Q in shared memory, 16 queries per block");
+    const int G  = p.H / p.n_kv_head, NT = G*NQB*WARP_SIZE;
+    const int t0 = blockIdx.x*QM, kvh = blockIdx.y, tid = threadIdx.x, lane = tid % WARP_SIZE, warp = tid / WARP_SIZE;
+    const int g = lane / 4, c = lane % 4;
+    const int h  = kvh*G + warp / NQB;
+    const int q0 = (warp % NQB)*16; // first query of the warp in the block
+    const int nt = min(QM, p.n_q - t0);
+    const int R  = lod_pos(dyn, p, t0).R;
+
+    extern __shared__ __align__(16) char lod_mtile_smem_buf[];
+    half * Ks = (half *) lod_mtile_smem_buf;
+    half * Vs = Ks + KT*LQ;
+    half * Qs = Vs + KT*LQ; // D > 128 only
+    char * Kr = (char *) (Qs + (QREG ? 0 : G*QM*LQ));
+    char * Vr = Kr + 2*KT*RK; // RAW: 2 buffers each
+    mask_t * qmask = (mask_t *) (RAW ? Vr + 2*KT*RV : Kr); // bit i: query t0 + i opened the region
+    __shared__ int32_t  s_pos[2][KT];
+    __shared__ uint32_t s_km[2][KT];
+    __shared__ const char * s_kp[2][KT];
+    __shared__ const char * s_vp[2][KT];
+    __shared__ int      s_n[2];
+
+    const int32_t * offs = meta + (int64_t) kvh*p.meta_ne0;
+    const int32_t * mem  = offs + p.R_max + 1;
+
+    lod_tile_qmask<QM>(qmask, dst, dyn, p, t0, nt, kvh, G, R, NT, !(p.flags & LOD_F_PSUM));
+
+    const char * kbase = k + (int64_t) kvh*p.nbk1;
+    const char * vbase = v + (int64_t) kvh*p.nbv1;
+    unsigned long long ak, av;
+    memcpy(&ak, dyn + 4, sizeof(ak));
+    memcpy(&av, dyn + 6, sizeof(av));
+    const int64_t W = dyn[8];
+    const char * kold = ak ? (const char *) ak + (int64_t) kvh*p.nbk1 : (k_old ? k_old + (int64_t) kvh*p.nbk1 : kbase);
+    const char * vold = av ? (const char *) av + (int64_t) kvh*p.nbv1 : (v_old ? v_old + (int64_t) kvh*p.nbv1 : vbase);
+    const int64_t ring_lo = (int64_t) dyn[0] + p.n_q - W;
+
+    const int  ra = q0 + g, rb = q0 + g + 8;
+    const bool va = ra < nt, vb = rb < nt;
+
+    // Q of this warp: 16 query rows of head h (D <= 128: staged in the K/V tiles, 128 rows per pass, then kept in registers)
+    uint32_t qa[QREG ? D/16 : 1][4];
+    if constexpr (QREG) {
+        constexpr int PW = 2*KT/16; // warps per pass
+        for (int w0 = 0; w0 < G*NQB; w0 += PW) {
+            if (warp >= w0 && warp < w0 + PW) {
+                half * Qw = Ks + (warp - w0)*16*LQ;
+                for (int i = lane; i < 16*D; i += WARP_SIZE) {
+                    const int r = i / D, d = i % D;
+                    const float x = q0 + r < nt ? ((const float *) (q + (int64_t) (t0 + q0 + r)*p.nbq2 + (int64_t) h*p.nbq1))[d] * p.scale : 0.0f;
+                    Qw[r*LQ + d] = __float2half(x);
+                }
+                __syncwarp();
+#pragma unroll
+                for (int kk = 0; kk < D/16; ++kk) {
+                    lod_ldsm_x4<false>(qa[kk], Qw + (lane % 16)*LQ + kk*16 + (lane / 16)*8);
+                }
+            }
+            __syncthreads();
+        }
+    } else {
+        half * Qw = Qs + warp*16*LQ;
+        for (int i = lane; i < 16*D; i += WARP_SIZE) {
+            const int r = i / D, d = i % D;
+            const float x = q0 + r < nt ? ((const float *) (q + (int64_t) (t0 + q0 + r)*p.nbq2 + (int64_t) h*p.nbq1))[d] * p.scale : 0.0f;
+            Qw[r*LQ + d] = __float2half(x);
+        }
+        __syncthreads();
+    }
+    const half * Qw = Qs + warp*16*LQ;
+
+    float o[D/8][4];
+#pragma unroll
+    for (int j = 0; j < D/8; ++j) {
+        o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.0f;
+    }
+    float ma = -INFINITY, mb = -INFINITY, la = 0.0f, lb = 0.0f;
+
+    // cursor of warp 0 over the regions: region r_cur, m_cur of its members already taken;
+    // fill(bb) puts the next KT keys (position, query mask, row pointers, count) into buffer bb
+    int r_cur = 0, m_cur = 0;
+    auto fill = [&](const int bb) {
+        int filled = 0;
+        while (filled < KT && r_cur < R) {
+            const int      r   = r_cur + lane;
+            const uint32_t msk = r < R ? (uint32_t) qmask[r] : 0u;
+            const int      m0  = lane == 0 ? m_cur : 0;
+            const int      sz  = msk ? offs[r + 1] - offs[r] - m0 : 0;
+            int inc = sz;
+#pragma unroll
+            for (int off = 1; off < WARP_SIZE; off <<= 1) {
+                const int y = __shfl_up_sync(0xffffffff, inc, off);
+                if (lane >= off) { inc += y; }
+            }
+            const int exc   = inc - sz;
+            const int total = __shfl_sync(0xffffffff, inc, WARP_SIZE - 1);
+            const int room  = KT - filled;
+            for (int x = exc; x < min(inc, room); ++x) {
+                s_pos[bb][filled + x] = mem[offs[r] + m0 + x - exc];
+                s_km [bb][filled + x] = msk;
+            }
+            if (total <= room) {
+                filled += total;
+                r_cur  += WARP_SIZE;
+                m_cur   = 0;
+            } else {
+                const int L  = __ffs(__ballot_sync(0xffffffff, inc > room)) - 1;
+                const int eL = __shfl_sync(0xffffffff, exc, L);
+                m_cur  = (L == 0 ? m_cur : 0) + room - eL;
+                r_cur += L;
+                filled = KT;
+            }
+        }
+        __syncwarp();
+        for (int j = lane; j < filled; j += WARP_SIZE) {
+            const int64_t pk   = s_pos[bb][j];
+            const bool    ring = W > 0 && pk >= ring_lo;
+            const int64_t rp   = ring ? pk % W : pk;
+            s_kp[bb][j] = (W > 0 && !ring ? kold : kbase) + rp*p.nbk2;
+            s_vp[bb][j] = (W > 0 && !ring ? vold : vbase) + rp*p.nbv2;
+        }
+        if (lane == 0) { s_n[bb] = filled; }
+    };
+    // RAW: the raw rows of the next chunk are copied (cp.async, 8 bytes, consecutive threads take consecutive words)
+    // while this chunk is converted and multiplied
+    auto issue = [&](const int bb) {
+        const int n = s_n[bb];
+        for (int i = tid; i < n*(WK + WV); i += NT) {
+            const bool isv = i >= n*WK;
+            const int  ii  = isv ? i - n*WK : i;
+            const int  j   = isv ? ii / WV : ii / WK, w = isv ? ii % WV : ii % WK;
+            lod_cp_async_8(isv ? Vr + bb*KT*RV + j*RV + 8*w : Kr + bb*KT*RK + j*RK + 8*w, (isv ? s_vp[bb][j] : s_kp[bb][j]) + 8*w);
+        }
+        cp_async_commit_group();
+    };
+    if constexpr (RAW) {
+        if (warp == 0) { fill(0); }
+        __syncthreads();
+        issue(0);
+    }
+    for (int b = 0;; b ^= RAW ? 1 : 0) {
+        if (warp == 0) { fill(RAW ? b ^ 1 : b); }
+        if constexpr (RAW) {
+            cp_async_wait_group<0>();
+        }
+        __syncthreads();
+        const int n_k = s_n[b];
+        if (n_k == 0) {
+            break;
+        }
+        if constexpr (RAW) {
+            issue(b ^ 1);
+        }
+        for (int i = tid; i < 2*KT*(D/32); i += NT) {
+            const bool isv = i >= KT*(D/32);
+            const int  ii  = isv ? i - KT*(D/32) : i;
+            const int  j   = ii / (D/32), blk = ii % (D/32);
+            half2 * out = (half2 *) ((isv ? Vs : Ks) + j*LQ + 32*blk);
+            if (j < n_k) {
+                if (isv) {
+                    lod_load32<TV>(RAW ? Vr + b*KT*RV + j*RV : s_vp[b][j], blk, out);
+                } else {
+                    lod_load32<TK>(RAW ? Kr + b*KT*RK + j*RK : s_kp[b][j], blk, out);
+                }
+            } else {
+#pragma unroll
+                for (int x = 0; x < 16; ++x) { out[x] = __float2half2_rn(0.0f); }
+            }
+        }
+        __syncthreads();
+
+        float sc[KT/8][4];
+#pragma unroll
+        for (int j = 0; j < KT/8; ++j) {
+            sc[j][0] = sc[j][1] = sc[j][2] = sc[j][3] = 0.0f;
+        }
+#pragma unroll
+        for (int kk = 0; kk < D/16; ++kk) {
+            uint32_t a[4];
+            if constexpr (QREG) {
+#pragma unroll
+                for (int x = 0; x < 4; ++x) { a[x] = qa[kk][x]; }
+            } else {
+                lod_ldsm_x4<false>(a, Qw + (lane % 16)*LQ + kk*16 + (lane / 16)*8);
+            }
+#pragma unroll
+            for (int nb = 0; nb < KT/16; ++nb) {
+                uint32_t b[4];
+                lod_ldsm_x4<false>(b, Ks + (nb*16 + (lane / 16)*8 + lane % 8)*LQ + kk*16 + ((lane / 8) % 2)*8);
+                lod_mma(sc[2*nb + 0], a, b[0], b[1]);
+                lod_mma(sc[2*nb + 1], a, b[2], b[3]);
+            }
+        }
+
+        float xa = -INFINITY, xb = -INFINITY;
+#pragma unroll
+        for (int j = 0; j < KT/8; ++j) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int  kj = j*8 + 2*c + (e & 1);
+                const bool ok = kj < n_k && ((s_km[b][kj] >> (e < 2 ? ra : rb)) & 1u);
+                sc[j][e] = ok ? sc[j][e] : -INFINITY;
+            }
+            xa = fmaxf(xa, fmaxf(sc[j][0], sc[j][1]));
+            xb = fmaxf(xb, fmaxf(sc[j][2], sc[j][3]));
+        }
+#pragma unroll
+        for (int off = 1; off < 4; off <<= 1) {
+            xa = fmaxf(xa, __shfl_xor_sync(0xffffffff, xa, off));
+            xb = fmaxf(xb, __shfl_xor_sync(0xffffffff, xb, off));
+        }
+        const float na = fmaxf(ma, xa), nb_ = fmaxf(mb, xb);
+        const float fa = na  == -INFINITY ? 1.0f : expf(ma - na);
+        const float fb = nb_ == -INFINITY ? 1.0f : expf(mb - nb_);
+        ma = na;
+        mb = nb_;
+        la *= fa;
+        lb *= fb;
+#pragma unroll
+        for (int j = 0; j < D/8; ++j) {
+            o[j][0] *= fa; o[j][1] *= fa;
+            o[j][2] *= fb; o[j][3] *= fb;
+        }
+
+        uint32_t pf[KT/16][4];
+#pragma unroll
+        for (int j = 0; j < KT/8; ++j) {
+            float pv[4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float m = e < 2 ? ma : mb;
+                pv[e] = sc[j][e] == -INFINITY ? 0.0f : expf(sc[j][e] - m);
+            }
+            la += pv[0] + pv[1];
+            lb += pv[2] + pv[3];
+            const half2 h01 = __floats2half2_rn(pv[0], pv[1]);
+            const half2 h23 = __floats2half2_rn(pv[2], pv[3]);
+            pf[j/2][(j % 2)*2 + 0] = *(const uint32_t *) &h01;
+            pf[j/2][(j % 2)*2 + 1] = *(const uint32_t *) &h23;
+        }
+
+#pragma unroll
+        for (int kk = 0; kk < KT/16; ++kk) {
+#pragma unroll
+            for (int nd = 0; nd < D/16; ++nd) {
+                uint32_t b[4];
+                lod_ldsm_x4<true>(b, Vs + (kk*16 + lane % 16)*LQ + nd*16 + (lane / 16)*8);
+                lod_mma(o[2*nd + 0], pf[kk], b[0], b[1]);
+                lod_mma(o[2*nd + 1], pf[kk], b[2], b[3]);
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int off = 1; off < 4; off <<= 1) {
+        la += __shfl_xor_sync(0xffffffff, la, off);
+        lb += __shfl_xor_sync(0xffffffff, lb, off);
+    }
+    float * parta = dst + ((int64_t) h*p.n_q + t0 + ra)*p.row + p.off_part;
+    float * partb = dst + ((int64_t) h*p.n_q + t0 + rb)*p.row + p.off_part;
+#pragma unroll
+    for (int j = 0; j < D/8; ++j) {
+        if (va) { parta[2 + j*8 + 2*c] = o[j][0]; parta[2 + j*8 + 2*c + 1] = o[j][1]; }
+        if (vb) { partb[2 + j*8 + 2*c] = o[j][2]; partb[2 + j*8 + 2*c + 1] = o[j][3]; }
+    }
+    if (c == 0) {
+        if (va) { parta[0] = la > 0.0f ? ma : -INFINITY; parta[1] = la; }
+        if (vb) { partb[0] = lb > 0.0f ? mb : -INFINITY; partb[1] = lb; }
+    }
+#else
+    GGML_UNUSED_VARS(q, k, v, k_old, v_old, meta, dyn, dst, p);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// prompt path without score tensors (LOD_F_PSUM): lod_psel_kernel scores the regions on tensor cores and keeps
+// the top route_count per (query, head) in shared memory; lod_psum_kernel scores them again and adds the closed
+// regions' mean values flash-style into partial slot n_split + tiled. grid (ceil(n_q/QM), n_kv_head), G*QM/16 warps,
+// warp w takes query head w / (QM/16) and 16 queries of the block (the same blocks as lod_mtile_kernel)
+template <int D> static constexpr __host__ __device__ int lod_p_rt() { return D <= 128 ? 32 : 16; } // regions per step
+#define LOD_P_QS 0.125f // q is scaled down in half precision, q^2 by LOD_P_QS^2
+#define LOD_P_MAXK 32   // max route_count of the fused prompt path
+#define LOD_P_MAXW 12   // max warps of a block
+
+// table chunks are double-buffered (cp.async) except the mean values of D > 128 (shared memory)
+template <int D> static constexpr __host__ __device__ int lod_psum_nbuf() { return D <= 128 ? 2 : 1; }
+template <int D> static size_t lod_psel_smem(const int G, const int QM, const int K) {
+    constexpr int RT = lod_p_rt<D>();
+    return (size_t) (2*2*RT + (D <= 128 ? 0 : G*QM))*(D + 8)*sizeof(half) + (size_t) G*QM*K*(sizeof(float) + sizeof(int));
+}
+template <int D> static size_t lod_psum_smem(const int G, const int QM, const int R_max) {
+    constexpr int RT = lod_p_rt<D>(), NB = lod_psum_nbuf<D>();
+    return (size_t) (NB*2*RT + (D <= 128 ? 0 : G*QM))*(D + 8)*sizeof(half) + (size_t) NB*D*(RT + 8)*sizeof(half) +
+           (size_t) (R_max + 2)*(QM <= 16 ? sizeof(uint16_t) : sizeof(uint32_t));
+}
+
+// Q of a warp's 16 query rows of head h, scaled by qs: registers (D <= 128, staged in stage[] 2*RT rows at a time) or Qs
+template <int D, int RT>
+static __device__ __forceinline__ void lod_p_load_q(uint32_t (&qa)[D <= 128 ? D/16 : 1][4], half * stage, half * Qs,
+        const char * __restrict__ q, const lod_attn_params & p, const int t0, const int nt, const int h, const int q0, const int NW) {
+    constexpr int LQ = D + 8;
+    const int lane = threadIdx.x % WARP_SIZE, warp = threadIdx.x / WARP_SIZE;
+    if constexpr (D <= 128) {
+        constexpr int PW = 2*RT/16;
+        for (int w0 = 0; w0 < NW; w0 += PW) {
+            if (warp >= w0 && warp < w0 + PW) {
+                half * Qw = stage + (warp - w0)*16*LQ;
+                for (int i = lane; i < 16*D; i += WARP_SIZE) {
+                    const int r = i / D, d = i % D;
+                    const float x = q0 + r < nt ? ((const float *) (q + (int64_t) (t0 + q0 + r)*p.nbq2 + (int64_t) h*p.nbq1))[d] * LOD_P_QS : 0.0f;
+                    Qw[r*LQ + d] = __float2half(x);
+                }
+                __syncwarp();
+#pragma unroll
+                for (int kk = 0; kk < D/16; ++kk) {
+                    lod_ldsm_x4<false>(qa[kk], Qw + (lane % 16)*LQ + kk*16 + (lane / 16)*8);
+                }
+            }
+            __syncthreads();
+        }
+    } else {
+        half * Qw = Qs + warp*16*LQ;
+        for (int i = lane; i < 16*D; i += WARP_SIZE) {
+            const int r = i / D, d = i % D;
+            const float x = q0 + r < nt ? ((const float *) (q + (int64_t) (t0 + q0 + r)*p.nbq2 + (int64_t) h*p.nbq1))[d] * LOD_P_QS : 0.0f;
+            Qw[r*LQ + d] = __float2half(x);
+        }
+        __syncthreads();
+    }
+}
+
+// rows r0 .. r0 + RT of the mean key and key variance tables (and the mean values: Ms [D][RT + 8]) to shared memory,
+// asynchronous, one commit group (R_max is a multiple of 32)
+template <int D, int RT>
+static __device__ __forceinline__ void lod_p_load_tables(half * Kt, half * Vt, half * Ms, const char * kt, const char * vt,
+        const half * mv, const int64_t R_max, const int r0, const int NT) {
+    constexpr int LQ = D + 8, U = D/8, LV = RT + 8; // uint4 per row
+    for (int i = threadIdx.x; i < RT*U; i += NT) {
+        const int j = i / U, u = i % U;
+        cp_async_cg_16<0>(ggml_cuda_cvta_generic_to_shared(Kt + j*LQ + 8*u), kt + ((int64_t) r0 + j)*D*sizeof(half) + 16*u);
+        if (vt) { cp_async_cg_16<0>(ggml_cuda_cvta_generic_to_shared(Vt + j*LQ + 8*u), vt + ((int64_t) r0 + j)*D*sizeof(half) + 16*u); }
+    }
+    if (Ms) {
+        for (int i = threadIdx.x; i < D*RT/8; i += NT) {
+            const int d = i / (RT/8), u = i % (RT/8);
+            cp_async_cg_16<0>(ggml_cuda_cvta_generic_to_shared(Ms + d*LV + 8*u), mv + (int64_t) d*R_max + r0 + 8*u);
+        }
+    }
+    cp_async_commit_group();
+}
+
+// s1 = (q qs) . mean_k, s2 = (q qs)^2 . var_k for the warp's 16 rows and RT regions
+template <int D, int RT>
+static __device__ __forceinline__ void lod_p_scores(float (&s1)[RT/8][4], float (&s2)[RT/8][4],
+        const uint32_t (&qa)[D <= 128 ? D/16 : 1][4], const half * Qw, const half * Kt, const half * Vt, const bool var) {
+    constexpr int LQ = D + 8;
+    const int lane = threadIdx.x % WARP_SIZE;
+#pragma unroll
+    for (int j = 0; j < RT/8; ++j) {
+#pragma unroll
+        for (int e = 0; e < 4; ++e) { s1[j][e] = 0.0f; s2[j][e] = 0.0f; }
+    }
+#pragma unroll
+    for (int kk = 0; kk < D/16; ++kk) {
+        uint32_t a[4], a2[4];
+        if constexpr (D <= 128) {
+#pragma unroll
+            for (int x = 0; x < 4; ++x) { a[x] = qa[kk][x]; }
+        } else {
+            lod_ldsm_x4<false>(a, Qw + (lane % 16)*LQ + kk*16 + (lane / 16)*8);
+        }
+#pragma unroll
+        for (int x = 0; x < 4; ++x) {
+            const half2 y = __hmul2(*(const half2 *) &a[x], *(const half2 *) &a[x]);
+            a2[x] = *(const uint32_t *) &y;
+        }
+#pragma unroll
+        for (int nb = 0; nb < RT/16; ++nb) {
+            uint32_t b[4];
+            lod_ldsm_x4<false>(b, Kt + (nb*16 + (lane / 16)*8 + lane % 8)*LQ + kk*16 + ((lane / 8) % 2)*8);
+            lod_mma(s1[2*nb + 0], a, b[0], b[1]);
+            lod_mma(s1[2*nb + 1], a, b[2], b[3]);
+            if (var) {
+                lod_ldsm_x4<false>(b, Vt + (nb*16 + (lane / 16)*8 + lane % 8)*LQ + kk*16 + ((lane / 8) % 2)*8);
+                lod_mma(s2[2*nb + 0], a2, b[0], b[1]);
+                lod_mma(s2[2*nb + 1], a2, b[2], b[3]);
+            }
+        }
+    }
+}
+
+// coarse logit (dd + log n + corr) and the correction of one region
+static __device__ __forceinline__ float lod_p_logit(const float s1, const float s2, const int n, const float logn, const bool var,
+        const lod_attn_params & p, float * dd_out, float * corr_out) {
+    const float dd = s1 * (p.scale / LOD_P_QS);
+    float corr = 0.0f;
+    if (var && n > 1) {
+        float vv = 0.5f * p.scale * p.scale * s2 * (1.0f / (LOD_P_QS*LOD_P_QS));
+        if (p.soft > 0.0f) {
+            vv = vv / (1.0f + vv / p.soft);
+        }
+        corr = p.gamma * vv;
+    }
+    *dd_out = dd;
+    *corr_out = corr;
+    return dd + logn + corr;
+}
+
+// a ranks before b: larger key, then smaller index
+static __device__ __forceinline__ bool lod_p_better(const float ka, const int ia, const float kb, const int ib) {
+    const uint32_t ua = lod_fkey(ka), ub = lod_fkey(kb);
+    return ua > ub || (ua == ub && ia < ib);
+}
+
+template <int D, int QM>
+static __global__ void __launch_bounds__(QM == 16 ? LOD_GMAX*WARP_SIZE : LOD_M32_NT) lod_psel_kernel(
+        const char * __restrict__ q, const char * __restrict__ kc, const char * __restrict__ kvar,
+        const int32_t * __restrict__ meta, const int32_t * __restrict__ dyn, float * __restrict__ dst, const lod_attn_params p, const int64_t nb2) {
+#if defined(LOD_MMA) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+    constexpr int RT = lod_p_rt<D>(), LQ = D + 8;
+    constexpr int NQB = QM/16;
+    const int G  = p.H / p.n_kv_head, NW = G*NQB, NT = NW*WARP_SIZE;
+    const int t0 = blockIdx.x*QM, kvh = blockIdx.y, tid = threadIdx.x, lane = tid % WARP_SIZE, warp = tid / WARP_SIZE;
+    const int g = lane / 4, c = lane % 4;
+    const int h  = kvh*G + warp / NQB;
+    const int q0 = (warp % NQB)*16;
+    const int nt = min(QM, p.n_q - t0);
+    const int R  = lod_pos(dyn, p, t0).R;
+    const int K  = p.route_count;
+    const bool var = kvar != nullptr;
+
+    extern __shared__ __align__(16) char lod_psel_buf[];
+    half  * Tb   = (half *) lod_psel_buf; // 2 buffers of [Kt RT rows | Vt RT rows]
+    half  * Qs   = Tb + 2*2*RT*LQ; // D > 128
+    float * tk_k = (float *) (Qs + (D <= 128 ? 0 : NW*16*LQ));
+    int   * tk_i = (int *) (tk_k + NW*16*K);
+    __shared__ float s_qr[LOD_P_MAXW*16];
+    __shared__ int   s_n[2][RT];
+    __shared__ float s_logn[2][RT];
+    __shared__ int   s_ord[LOD_P_MAXW][LOD_P_MAXK];
+
+    const int32_t * offs = meta + (int64_t) kvh*p.meta_ne0;
+
+    // route_norm: rms of the query rows
+    for (int r = 0; r < 16; ++r) {
+        float sq = 0.0f;
+        if (q0 + r < nt) {
+            const float * qrow = (const float *) (q + (int64_t) (t0 + q0 + r)*p.nbq2 + (int64_t) h*p.nbq1);
+            for (int d = lane; d < D; d += WARP_SIZE) { sq += qrow[d]*qrow[d]; }
+        }
+        sq = warp_reduce_sum(sq);
+        if (lane == 0) {
+            s_qr[warp*16 + r] = (p.flags & LOD_F_ROUTE_NORM) ? sqrtf(fmaxf(sq / D, 1e-12f)) : 1.0f;
+        }
+    }
+    for (int i = tid; i < NW*16*K; i += NT) {
+        tk_k[i] = -INFINITY;
+        tk_i[i] = INT_MAX;
+    }
+    uint32_t qa[D <= 128 ? D/16 : 1][4];
+    lod_p_load_q<D, RT>(qa, Tb, Qs, q, p, t0, nt, h, q0, NW);
+    const half * Qw = Qs + warp*16*LQ;
+
+    const int ra = g, rb = g + 8;
+    const float qra = s_qr[warp*16 + ra], qrb = s_qr[warp*16 + rb];
+    const char * kt = kc + (int64_t) kvh*nb2;
+    const char * vt = var ? kvar + (int64_t) kvh*nb2 : nullptr;
+    const float rg = p.gamma != 0.0f ? p.rgamma / p.gamma : 0.0f;
+    float wka = -INFINITY, wkb = -INFINITY; // K-th best of rows ra, rb: key, index, slot
+    int   wia = INT_MAX, wib = INT_MAX, wsa = 0, wsb = 0;
+
+    if (R > 0) {
+        lod_p_load_tables<D, RT>(Tb, Tb + RT*LQ, nullptr, kt, vt, nullptr, p.R_max, 0, NT);
+    }
+    for (int r0 = 0, b = 0; r0 < R; r0 += RT, b ^= 1) {
+        half * Kt = Tb + b*2*RT*LQ;
+        half * Vt = Kt + RT*LQ;
+        if (r0 + RT < R) {
+            lod_p_load_tables<D, RT>(Tb + (b ^ 1)*2*RT*LQ, Tb + (b ^ 1)*2*RT*LQ + RT*LQ, nullptr, kt, vt, nullptr, p.R_max, r0 + RT, NT);
+        } else {
+            cp_async_commit_group();
+        }
+        if (tid < RT) {
+            const int r = r0 + tid;
+            const int n = r < R ? offs[r + 1] - offs[r] : 0;
+            s_n[b][tid]    = n;
+            s_logn[b][tid] = n > 0 ? logf((float) n) : 0.0f;
+        }
+        cp_async_wait_group<1>();
+        __syncthreads();
+        float s1[RT/8][4], s2[RT/8][4];
+        lod_p_scores<D, RT>(s1, s2, qa, Qw, Kt, Vt, var);
+        float key[RT/8][4];
+#pragma unroll
+        for (int j = 0; j < RT/8; ++j) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int rr = j*8 + 2*c + (e & 1);
+                float dd, corr;
+                const float L = lod_p_logit(s1[j][e], s2[j][e], s_n[b][rr], s_logn[b][rr], var, p, &dd, &corr);
+                const float qr = e < 2 ? qra : qrb;
+                key[j][e] = (p.flags & LOD_F_RERR) ? L + logf(corr + 0.5f) :
+                    dd / qr + s_logn[b][rr] + ((p.flags & LOD_F_SROUTE) ? corr * rg / qr : 0.0f);
+            }
+        }
+        // insert into the rows' top K: the 4 lanes of a row take turns (8 independent rows per turn); every lane keeps the
+        // K-th best of its two rows in registers, it only rises, so a candidate below it is never inserted
+        uint32_t cand = 0;
+#pragma unroll
+        for (int j = 0; j < RT/8; ++j) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int r = r0 + j*8 + 2*c + (e & 1);
+                const bool ok = r < R && lod_p_better(key[j][e], r, e < 2 ? wka : wkb, e < 2 ? wia : wib);
+                cand |= (ok ? 1u : 0u) << (j*4 + e);
+            }
+        }
+        if (__any_sync(0xffffffff, cand != 0)) {
+            for (int cc = 0; cc < 4; ++cc) {
+                if (c == cc) {
+                    uint32_t m = cand;
+                    while (m) {
+                        const int bit = __ffs(m) - 1;
+                        m &= m - 1;
+                        const int j = bit / 4, e = bit % 4;
+                        const int r = r0 + j*8 + 2*c + (e & 1);
+                        float kx = 0.0f;
+#pragma unroll
+                        for (int jj = 0; jj < RT/8; ++jj) {
+#pragma unroll
+                            for (int ee = 0; ee < 4; ++ee) {
+                                kx = jj == j && ee == e ? key[jj][ee] : kx;
+                            }
+                        }
+                        const bool  ia  = e < 2;
+                        const int   ro  = warp*16 + (ia ? ra : rb);
+                        if (!lod_p_better(kx, r, ia ? wka : wkb, ia ? wia : wib)) {
+                            continue;
+                        }
+                        float * kk_ = tk_k + ro*K;
+                        int   * ii_ = tk_i + ro*K;
+                        const int slot = ia ? wsa : wsb;
+                        kk_[slot] = kx;
+                        ii_[slot] = r;
+                        float wk = kk_[0];
+                        int   wi = ii_[0], ws = 0;
+                        for (int x = 1; x < K; ++x) {
+                            if (lod_p_better(wk, wi, kk_[x], ii_[x])) { wk = kk_[x]; wi = ii_[x]; ws = x; }
+                        }
+                        if (ia) { wka = wk; wia = wi; wsa = ws; } else { wkb = wk; wib = wi; wsb = ws; }
+                    }
+                }
+                const int src = (lane & ~3) | cc;
+                wka = __shfl_sync(0xffffffff, wka, src); wia = __shfl_sync(0xffffffff, wia, src); wsa = __shfl_sync(0xffffffff, wsa, src);
+                wkb = __shfl_sync(0xffffffff, wkb, src); wib = __shfl_sync(0xffffffff, wib, src); wsb = __shfl_sync(0xffffffff, wsb, src);
+            }
+        }
+        __syncthreads();
+    }
+
+    // rank order, then keep the regions that are not too large
+    for (int r = 0; r < 16 && q0 + r < nt; ++r) {
+        const int t  = t0 + q0 + r;
+        const int ro = warp*16 + r;
+        int32_t * sel = (int32_t *) (dst + ((int64_t) h*p.n_q + t)*p.row + p.off_sel);
+        if (lod_pos(dyn, p, t).dense) {
+            if (lane == 0) { sel[0] = 0; sel[1] = 1; }
+            continue;
+        }
+        if (lane < K) {
+            const float mk = tk_k[ro*K + lane];
+            const int   mi = tk_i[ro*K + lane];
+            int rank = 0;
+            for (int x = 0; x < K; ++x) {
+                const float xk = tk_k[ro*K + x];
+                const int   xi = tk_i[ro*K + x];
+                rank += lod_p_better(xk, xi, mk, mi) || (x < lane && xi == mi && lod_fkey(xk) == lod_fkey(mk));
+            }
+            s_ord[warp][rank] = mi;
+        }
+        __syncwarp();
+        const int  rr = lane < K ? s_ord[warp][lane] : INT_MAX;
+        const int  sz = rr < R ? offs[rr + 1] - offs[rr] : 0;
+        const bool ok = rr < R && sz <= p.max_region;
+        const uint32_t bal = __ballot_sync(0xffffffff, ok);
+        const int pos = __popc(bal & ((1u << lane) - 1));
+        if (ok) { sel[4 + pos] = rr; }
+        if (!(p.flags & LOD_F_UNION)) {
+            int inc = ok ? sz : 0;
+#pragma unroll
+            for (int off = 1; off < WARP_SIZE; off <<= 1) {
+                const int y = __shfl_up_sync(0xffffffff, inc, off);
+                if (lane >= off) { inc += y; }
+            }
+            if (ok) { sel[4 + LOD_MAXSEL + pos] = inc - sz; }
+            if (lane == WARP_SIZE - 1) { sel[4 + LOD_MAXSEL + __popc(bal)] = inc; }
+        }
+        if (lane == 0) {
+            sel[0] = __popc(bal);
+            sel[1] = 0;
+        }
+        __syncwarp();
+    }
+#else
+    GGML_UNUSED_VARS(q, kc, kvar, meta, dyn, dst, p, nb2);
+    NO_DEVICE_CODE;
+#endif
+}
+
+template <int D, int QM>
+static __global__ void __launch_bounds__(QM == 16 ? LOD_GMAX*WARP_SIZE : LOD_M32_NT) lod_psum_kernel(
+        const char * __restrict__ q, const char * __restrict__ kc, const char * __restrict__ kvar,
+        const int32_t * __restrict__ meta, const int32_t * __restrict__ dyn, float * __restrict__ dst, const lod_attn_params p, const int64_t nb2) {
+#if defined(LOD_MMA) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+    constexpr int RT = lod_p_rt<D>(), LQ = D + 8, LV = RT + 8;
+    constexpr int NQB = QM/16;
+    const int G  = p.H / p.n_kv_head, NW = G*NQB, NT = NW*WARP_SIZE;
+    const int t0 = blockIdx.x*QM, kvh = blockIdx.y, tid = threadIdx.x, lane = tid % WARP_SIZE, warp = tid / WARP_SIZE;
+    const int g = lane / 4, c = lane % 4;
+    const int h  = kvh*G + warp / NQB;
+    const int q0 = (warp % NQB)*16;
+    const int nt = min(QM, p.n_q - t0);
+    const int R  = lod_pos(dyn, p, t0).R;
+    const bool var = kvar != nullptr;
+
+    extern __shared__ __align__(16) char lod_psum_buf[];
+    constexpr int NB = lod_psum_nbuf<D>();
+    half * Tb = (half *) lod_psum_buf; // NB buffers of [Kt RT rows | Vt RT rows]
+    half * Qs = Tb + NB*2*RT*LQ; // D > 128
+    half * Mb = Qs + (D <= 128 ? 0 : NW*16*LQ); // NB buffers of mean values [D][LV]
+    auto * qmask = (std::conditional_t<QM <= 16, uint16_t, uint32_t> *) (Mb + NB*D*LV);
+    __shared__ int   s_n[2][RT];
+    __shared__ float s_logn[2][RT];
+    const int32_t * offs = meta + (int64_t) kvh*p.meta_ne0;
+
+    lod_tile_qmask<QM>(qmask, dst, dyn, p, t0, nt, kvh, G, R, NT, false);
+
+    uint32_t qa[D <= 128 ? D/16 : 1][4];
+    lod_p_load_q<D, RT>(qa, Tb, Qs, q, p, t0, nt, h, q0, NW);
+    const half * Qw = Qs + warp*16*LQ;
+
+    const int  ra = q0 + g, rb = q0 + g + 8;
+    const bool va = ra < nt && !lod_pos(dyn, p, t0 + ra).dense, vb = rb < nt && !lod_pos(dyn, p, t0 + rb).dense;
+    const char * kt = kc + (int64_t) kvh*nb2;
+    const char * vt = var ? kvar + (int64_t) kvh*nb2 : nullptr;
+    unsigned long long vp;
+    memcpy(&vp, dyn + 16, sizeof(vp));
+    const half * mv = (const half *) vp + (int64_t) kvh*D*p.R_max;
+
+    float o[D/8][4];
+#pragma unroll
+    for (int j = 0; j < D/8; ++j) {
+        o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.0f;
+    }
+    float ma = -INFINITY, mb = -INFINITY, la = 0.0f, lb = 0.0f;
+
+    if (R > 0 && NB == 2) {
+        lod_p_load_tables<D, RT>(Tb, Tb + RT*LQ, Mb, kt, vt, mv, p.R_max, 0, NT);
+    }
+    for (int r0 = 0, b = 0; r0 < R; r0 += RT, b ^= NB - 1) {
+        half * Kt = Tb + b*2*RT*LQ;
+        half * Vt = Kt + RT*LQ;
+        half * Ms = Mb + b*D*LV;
+        if (NB == 1) {
+            lod_p_load_tables<D, RT>(Kt, Vt, Ms, kt, vt, mv, p.R_max, r0, NT);
+        } else if (r0 + RT < R) {
+            half * Kn = Tb + (b ^ 1)*2*RT*LQ;
+            lod_p_load_tables<D, RT>(Kn, Kn + RT*LQ, Mb + (b ^ 1)*D*LV, kt, vt, mv, p.R_max, r0 + RT, NT);
+        } else {
+            cp_async_commit_group();
+        }
+        if (tid < RT) {
+            const int r = r0 + tid;
+            const int n = r < R ? offs[r + 1] - offs[r] : 0;
+            s_n[b][tid]    = n;
+            s_logn[b][tid] = n > 0 ? logf((float) n) : 0.0f;
+        }
+        if (NB == 1) {
+            cp_async_wait_group<0>();
+        } else {
+            cp_async_wait_group<1>();
+        }
+        __syncthreads();
+        float sc[RT/8][4], s2[RT/8][4];
+        lod_p_scores<D, RT>(sc, s2, qa, Qw, Kt, Vt, var);
+        float xa = -INFINITY, xb = -INFINITY;
+#pragma unroll
+        for (int j = 0; j < RT/8; ++j) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int rr = j*8 + 2*c + (e & 1);
+                const int r  = r0 + rr;
+                float dd, corr;
+                const float L = lod_p_logit(sc[j][e], s2[j][e], s_n[b][rr], s_logn[b][rr], var, p, &dd, &corr);
+                const bool ok = r < R && (e < 2 ? va : vb) && !((qmask[r] >> (e < 2 ? ra : rb)) & 1u);
+                sc[j][e] = ok ? L : -INFINITY;
+            }
+            xa = fmaxf(xa, fmaxf(sc[j][0], sc[j][1]));
+            xb = fmaxf(xb, fmaxf(sc[j][2], sc[j][3]));
+        }
+#pragma unroll
+        for (int off = 1; off < 4; off <<= 1) {
+            xa = fmaxf(xa, __shfl_xor_sync(0xffffffff, xa, off));
+            xb = fmaxf(xb, __shfl_xor_sync(0xffffffff, xb, off));
+        }
+        const float na = fmaxf(ma, xa), nb_ = fmaxf(mb, xb);
+        const float fa = na  == -INFINITY ? 1.0f : expf(ma - na);
+        const float fb = nb_ == -INFINITY ? 1.0f : expf(mb - nb_);
+        ma = na;
+        mb = nb_;
+        la *= fa;
+        lb *= fb;
+#pragma unroll
+        for (int j = 0; j < D/8; ++j) {
+            o[j][0] *= fa; o[j][1] *= fa;
+            o[j][2] *= fb; o[j][3] *= fb;
+        }
+        uint32_t pf[RT/16][4];
+#pragma unroll
+        for (int j = 0; j < RT/8; ++j) {
+            float pv[4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float m = e < 2 ? ma : mb;
+                pv[e] = sc[j][e] == -INFINITY ? 0.0f : expf(sc[j][e] - m);
+            }
+            la += pv[0] + pv[1];
+            lb += pv[2] + pv[3];
+            const half2 h01 = __floats2half2_rn(pv[0], pv[1]);
+            const half2 h23 = __floats2half2_rn(pv[2], pv[3]);
+            pf[j/2][(j % 2)*2 + 0] = *(const uint32_t *) &h01;
+            pf[j/2][(j % 2)*2 + 1] = *(const uint32_t *) &h23;
+        }
+#pragma unroll
+        for (int kk = 0; kk < RT/16; ++kk) {
+#pragma unroll
+            for (int nd = 0; nd < D/16; ++nd) {
+                uint32_t b[4];
+                lod_ldsm_x4<false>(b, Ms + (nd*16 + (lane / 16)*8 + lane % 8)*LV + kk*16 + ((lane / 8) % 2)*8);
+                lod_mma(o[2*nd + 0], pf[kk], b[0], b[1]);
+                lod_mma(o[2*nd + 1], pf[kk], b[2], b[3]);
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int off = 1; off < 4; off <<= 1) {
+        la += __shfl_xor_sync(0xffffffff, la, off);
+        lb += __shfl_xor_sync(0xffffffff, lb, off);
+    }
+    const int64_t slot = p.off_part + (int64_t) (p.n_split + p.tiled)*(D + 2);
+    float * parta = dst + ((int64_t) h*p.n_q + t0 + ra)*p.row + slot;
+    float * partb = dst + ((int64_t) h*p.n_q + t0 + rb)*p.row + slot;
+    const bool wa = ra < nt, wb = rb < nt;
+#pragma unroll
+    for (int j = 0; j < D/8; ++j) {
+        if (wa) { parta[2 + j*8 + 2*c] = o[j][0]; parta[2 + j*8 + 2*c + 1] = o[j][1]; }
+        if (wb) { partb[2 + j*8 + 2*c] = o[j][2]; partb[2 + j*8 + 2*c + 1] = o[j][3]; }
+    }
+    if (c == 0) {
+        if (wa) { parta[0] = la > 0.0f ? ma : -INFINITY; parta[1] = la; }
+        if (wb) { partb[0] = lb > 0.0f ? mb : -INFINITY; partb[1] = lb; }
+    }
+#else
+    GGML_UNUSED_VARS(q, kc, kvar, meta, dyn, dst, p, nb2);
+    NO_DEVICE_CODE;
+#endif
+}
+
 // merge the splits and add the closed summaries: one block per (token, head)
 static __global__ void __launch_bounds__(LOD_NT) lod_combine_kernel(
         const int32_t * __restrict__ dyn, float * __restrict__ dst, const lod_attn_params p) {
@@ -1630,7 +2487,7 @@ static __global__ void __launch_bounds__(LOD_NT) lod_combine_kernel(
     __shared__ int   sp_id[LOD_NT];
     __shared__ float a_s[LOD_NT];
     __shared__ int   tmp_i[LOD_NW];
-    const int n_all = p.n_split + p.tiled;
+    const int n_all = p.n_split + p.tiled + ((p.flags & LOD_F_PSUM) ? 1 : 0);
     const float pm = tid < n_all ? orow[p.off_part + (int64_t) tid*(p.D + 2)] : -INFINITY;
     const float s1 = tid < n_all ? orow[p.off_part + (int64_t) tid*(p.D + 2) + 1] : 0.0f;
     const float me = lod_block_max<LOD_NW>(pm, red);
@@ -1644,7 +2501,9 @@ static __global__ void __launch_bounds__(LOD_NT) lod_combine_kernel(
     const float se = lod_block_sum<LOD_NW>(s1 * f, red);
 
     float M = me, sum_c = 0.0f;
-    if (!pi.dense) {
+    if (p.flags & LOD_F_PSUM) {
+        // the summaries are partial slot n_split + tiled
+    } else if (!pi.dense) {
         for (int r = tid; r < R; r += LOD_NT) {
             opened[r] = 0;
         }
@@ -1813,13 +2672,32 @@ bool ggml_cuda_internal_lod_attn_supported(const ggml_tensor * op) {
         return false;
     }
     const int64_t D = q->ne[0];
-    const bool sc = (op->op_params[GGML_INTERNAL_OP_PARAMS + 4] & LOD_F_SCORES) != 0;
-    const bool ct = sc ? (c->type == GGML_TYPE_F16 || c->type == GGML_TYPE_Q8_0) && D <= 128 : c->type == GGML_TYPE_F32;
+    const int  fl = op->op_params[GGML_INTERNAL_OP_PARAMS + 4];
+    const bool ct = (fl & LOD_F_SCORES) ? (c->type == GGML_TYPE_F16 || c->type == GGML_TYPE_Q8_0) && D <= 128 :
+                    (fl & LOD_F_PSUM)   ? c->type == GGML_TYPE_F16 : c->type == GGML_TYPE_F32;
     return q->type == GGML_TYPE_F32 && ct && meta->type == GGML_TYPE_I32 && dyn->type == GGML_TYPE_I32 &&
         op->type == GGML_TYPE_F32 && lod_type_ok(k->type) && lod_type_ok(v->type) &&
         k->ne[0] == D && v->ne[0] == D && (D == 64 || D == 128 || D == 256) &&
         q->nb[0] == sizeof(float) && ggml_is_contiguous(c) && ggml_is_contiguous(op) &&
         (op->src[4] == nullptr || (op->src[4]->type == c->type && ggml_is_contiguous(op->src[4])));
+}
+
+// LOD_MQ=16|32: queries per block of the prompt members tile (head size <= 128)
+static int lod_mq() {
+    static const int v = getenv("LOD_MQ") ? atoi(getenv("LOD_MQ")) : 32;
+    return v == 16 ? 16 : 32;
+}
+
+// LOD_MSYNC=1: the prompt members tile reads K/V rows directly, not through the asynchronous raw copy
+static bool lod_msync() {
+    static const bool v = getenv("LOD_MSYNC") != nullptr;
+    return v;
+}
+
+// LOD_NO_MTILE=1: prompt members use the warp-per-query kernel (for A/B tests)
+static bool lod_no_mtile() {
+    static const bool v = getenv("LOD_NO_MTILE") != nullptr;
+    return v;
 }
 
 template <int D, ggml_type TK, ggml_type TV>
@@ -1853,12 +2731,54 @@ static void lod_attn_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
         }
     }
 
-    const size_t smem_route = (size_t) p.R_max * sizeof(float);
-    if (smem_route > 48*1024) {
-        CUDA_CHECK(cudaFuncSetAttribute(lod_route_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem_route));
+    // prompt members tile: queries per block, shared memory, kernel choice
+    const int  G   = p.H / p.n_kv_head;
+    constexpr bool raw8 = lod_row_bytes<TK, D>() % 8 == 0 && lod_row_bytes<TV, D>() % 8 == 0;
+    bool raw = raw8 && D <= 128 && !lod_msync();
+    int  QM  = D <= 128 ? lod_mq() : 16;
+    size_t ms = lod_mtile_smem<D, TK, TV>(G, QM, raw, p.R_max);
+    if (QM == 32 && (G*2*WARP_SIZE > LOD_M32_NT || ms > 99*1024)) {
+        QM = 16;
+        ms = lod_mtile_smem<D, TK, TV>(G, QM, raw, p.R_max);
     }
-    lod_route_kernel<<<dim3(p.n_q, p.H, 1), LOD_NT, smem_route, stream>>>(
-        (const char *) q->data, (const float *) c->data, cv ? (const float *) cv->data : nullptr, meta, dyn, out, p);
+    if (raw && ms > 99*1024) {
+        raw = false;
+        ms  = lod_mtile_smem<D, TK, TV>(G, QM, raw, p.R_max);
+    }
+    const bool mtile = p.tiled && (raw8 || !raw) && ((p.flags & LOD_F_UNION) || G == 1) && G <= LOD_GMAX && ms <= 99*1024 && !lod_no_mtile();
+    const bool psum  = p.flags & LOD_F_PSUM;
+    lod_attn_params pt = p;
+    if (!mtile) {
+        pt.flags &= ~LOD_F_TUNION; // the warp-per-query kernel opens each query's own regions
+    }
+    const size_t ss = lod_psel_smem<D>(G, QM, p.route_count), su = lod_psum_smem<D>(G, QM, p.R_max);
+    GGML_ASSERT((!psum || (p.tiled && D % 16 == 0 && D <= 256 && p.route_count <= LOD_P_MAXK && ((p.flags & LOD_F_UNION) || G == 1) &&
+                c->type == GGML_TYPE_F16 && (!cv || cv->type == GGML_TYPE_F16) && G*(QM/16) <= LOD_P_MAXW && ss <= 99*1024 && su <= 99*1024)) &&
+                "LoD gpu: unsupported fused prompt path");
+    const dim3 grid_p((p.n_q + QM - 1)/QM, p.n_kv_head, 1);
+    const int  nthr_p = G*(QM/16)*WARP_SIZE;
+
+    if (psum) {
+        if constexpr (D % 16 == 0 && D <= 256) {
+            const char * kvp = cv ? (const char *) cv->data : nullptr;
+            auto launch = [&](auto kern) {
+                CUDA_CHECK(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) ss));
+                kern<<<grid_p, nthr_p, ss, stream>>>((const char *) q->data, (const char *) c->data, kvp, meta, dyn, out, pt, c->nb[2]);
+            };
+            if (QM == 32) {
+                if constexpr (D <= 128) { launch(lod_psel_kernel<D, 32>); }
+            } else {
+                launch(lod_psel_kernel<D, 16>);
+            }
+        }
+    } else {
+        const size_t smem_route = (size_t) p.R_max * sizeof(float);
+        if (smem_route > 48*1024) {
+            CUDA_CHECK(cudaFuncSetAttribute(lod_route_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem_route));
+        }
+        lod_route_kernel<<<dim3(p.n_q, p.H, 1), LOD_NT, smem_route, stream>>>(
+            (const char *) q->data, (const float *) c->data, cv ? (const float *) cv->data : nullptr, meta, dyn, out, p);
+    }
     CUDA_CHECK(cudaGetLastError());
     if (p.flags & LOD_F_UNION) {
         lod_union_kernel<<<dim3(p.n_q, p.n_kv_head, 1), LOD_NT, (size_t) (p.R_max + 31)/32*sizeof(uint32_t), stream>>>(meta, dyn, out, p);
@@ -1871,9 +2791,48 @@ static void lod_attn_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
         lod_tile_kernel<D, TK, TV><<<dim3((p.n_q + LOD_T_Q - 1)/LOD_T_Q, p.H, 1), LOD_T_NT, smem, stream>>>(
             (const char *) q->data, (const char *) k->data, (const char *) v->data, k_old, v_old, dyn, out, p);
         CUDA_CHECK(cudaGetLastError());
-        lod_members_kernel<D, TK, TV><<<dim3((p.n_q + LOD_NW - 1)/LOD_NW, p.H, 1), LOD_NT, 0, stream>>>(
-            (const char *) q->data, (const char *) k->data, (const char *) v->data, k_old, v_old, meta, dyn, out, p);
+        if (mtile) {
+            const dim3 grid((p.n_q + QM - 1)/QM, p.n_kv_head, 1);
+            const char * qd = (const char *) q->data, * kd = (const char *) k->data, * vd = (const char *) v->data;
+            auto launch = [&](auto kern, int nthr) {
+                CUDA_CHECK(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) ms));
+                kern<<<grid, nthr, ms, stream>>>(qd, kd, vd, k_old, v_old, meta, dyn, out, pt);
+            };
+            if (QM == 32) {
+                if constexpr (D <= 128) {
+                    if (raw) {
+                        if constexpr (raw8) { launch(lod_mtile_kernel<D, TK, TV, 32, true>, G*2*WARP_SIZE); }
+                    } else {
+                        launch(lod_mtile_kernel<D, TK, TV, 32, false>, G*2*WARP_SIZE);
+                    }
+                }
+            } else {
+                if (raw) {
+                    if constexpr (raw8) { launch(lod_mtile_kernel<D, TK, TV, 16, true>, G*WARP_SIZE); }
+                } else {
+                    launch(lod_mtile_kernel<D, TK, TV, 16, false>, G*WARP_SIZE);
+                }
+            }
+        } else {
+            lod_members_kernel<D, TK, TV><<<dim3((p.n_q + LOD_NW - 1)/LOD_NW, p.H, 1), LOD_NT, 0, stream>>>(
+                (const char *) q->data, (const char *) k->data, (const char *) v->data, k_old, v_old, meta, dyn, out, p);
+        }
         CUDA_CHECK(cudaGetLastError());
+        if (psum) {
+            if constexpr (D % 16 == 0 && D <= 256) {
+                const char * kvp = cv ? (const char *) cv->data : nullptr;
+                auto launch = [&](auto kern) {
+                    CUDA_CHECK(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) su));
+                    kern<<<grid_p, nthr_p, su, stream>>>((const char *) q->data, (const char *) c->data, kvp, meta, dyn, out, pt, c->nb[2]);
+                };
+                if (QM == 32) {
+                    if constexpr (D <= 128) { launch(lod_psum_kernel<D, 32>); }
+                } else {
+                    launch(lod_psum_kernel<D, 16>);
+                }
+                CUDA_CHECK(cudaGetLastError());
+            }
+        }
     } else if ((p.flags & LOD_F_UNION) && p.H / p.n_kv_head <= LOD_GMAX && p.gmma) {
         if constexpr (D <= 128 && TK != GGML_TYPE_F32 && TV != GGML_TYPE_F32 && lod_row_bytes<TK, D>() % 8 == 0 && lod_row_bytes<TV, D>() % 8 == 0) {
             static_assert(lod_gmma_smem<D, TK, TV>() + 10*1024 <= 48*1024, "gexact mma: too much shared memory");
@@ -1950,7 +2909,7 @@ void ggml_cuda_internal_lod_attn(ggml_backend_cuda_context & ctx, ggml_tensor * 
     memcpy(&p.soft,   op + 6, sizeof(float));
     memcpy(&p.rgamma, op + 7, sizeof(float));
     p.n_split   = op[4] >> 12;
-    p.R_max     = (int) ((p.flags & LOD_F_SCORES) ? c->ne[1] : c->ne[0]);
+    p.R_max     = (int) ((p.flags & (LOD_F_SCORES | LOD_F_PSUM)) ? c->ne[1] : c->ne[0]);
     p.D         = (int) q->ne[0];
     p.n_q       = (int) q->ne[2];
     p.H         = (int) q->ne[1];
@@ -1979,7 +2938,7 @@ void ggml_cuda_internal_lod_attn(ggml_backend_cuda_context & ctx, ggml_tensor * 
     GGML_ASSERT((!(p.flags & (LOD_F_SUMV | LOD_F_SCORES)) || (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE)) &&
         "LoD gpu: decode summaries need Ampere or newer");
 
-    GGML_ASSERT(p.row >= p.off_part + (int64_t) (p.n_split + p.tiled)*(p.D + 2) && dst->ne[1] == p.n_q && dst->ne[2] == p.H);
+    GGML_ASSERT(p.row >= p.off_part + (int64_t) (p.n_split + p.tiled + ((p.flags & LOD_F_PSUM) ? 1 : 0))*(p.D + 2) && dst->ne[1] == p.n_q && dst->ne[2] == p.H);
     GGML_ASSERT(p.H % p.n_kv_head == 0);
     GGML_ASSERT(p.route_count <= LOD_MAXOPEN && "LoD gpu: route_count > 128 is not supported");
     GGML_ASSERT((!(p.flags & LOD_F_UNION) || (p.H / p.n_kv_head) * p.route_count <= LOD_MAXSEL) && "LoD gpu: group_union needs n_head/n_head_kv * route_count <= 512");

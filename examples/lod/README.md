@@ -134,6 +134,8 @@ corrected mass. Further keys:
 | `route_err=1` | rank regions by the expected summary error, `coarse logit + log(correction + 0.5)`, instead of the routing score; needs `summary=diag` |
 | `group_union=1` | gpu: every query head of a KV group attends the union of the regions routed by the group's heads (needs `n_head/n_head_kv * route_count <= 512`); on Ampere+ with head size <= 128 the decode kernel uses tensor cores (`LOD_NO_GMMA=1` in the environment selects the scalar kernel) |
 | `table_q8=1` | gpu: the mean key and key variance tables in Q8_0 instead of F16 (half the bytes of the region scores; Nanbeige 32K decode +2%, median KL +4%) |
+| `tile_union=1` | gpu prompt: every query of a tile (16 or 32 consecutive queries) attends exactly the union of the tile's opened regions; same cost as without it, lower KL (0.8B 16K: 0.00122 vs 0.00191) |
+| `prefill_route=N` | gpu prompt: route count of ubatches of >= 16 tokens (0: `route_count`); with `tile_union=1`, 8 gives about the KL of 16 without it |
 | `rebalance=N` | gpu: N k-means passes over all archived keys (same region count) once the coverage reaches `rebalance_min` (8192) and grew by `rebalance_grow` (0.25) since the last rebalance |
 | `stats=1` | at exit: regions per head, and (gpu) host time of the region updates |
 | `trace=FILE` | route trace (cpu only), see section 5 |
@@ -150,6 +152,12 @@ required (`-fa on`). On the CPU path a ubatch must not cross a chunk boundary
 uses the coverage of its first token, so larger ubatches see a wider exact
 window (lower KL). A KV cache rotation (quantized KV) is
 fine: q and k share it. The GPU path supports `route_count` up to 128.
+
+GPU prompt ubatches (>= 16 tokens, Ampere+) with `group_union=1` (or one query head per KV head) and `route_count` <= 32
+use a fused path: no score tensors, the op routes from the region tables and adds the closed summaries itself, and
+the opened members of a query tile run on tensor cores. Environment switches for A/B tests: `LOD_NO_PSUM=1` (score
+tensors and matrix products as before), `LOD_NO_MTILE=1` (warp-per-query members kernel), `LOD_MQ=16` (16 instead of
+32 queries per tile, head size <= 128), `LOD_MSYNC=1` (no asynchronous copy of the K/V rows).
 
 ## 3b. Retrieval tests: `llama-lod-gen`, `lod_tasks.py`
 
