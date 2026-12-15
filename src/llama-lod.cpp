@@ -1761,8 +1761,10 @@ ggml_tensor * llama_lod::build_attn_gpu(ggml_context * ctx, ggml_tensor * q, ggm
     }
 
     // splits of the exact keys per query: enough blocks to fill the GPU in decode
-    const int64_t n_blk   = params.group_union ? n_head_kv : H; // group_union: one block per kv head and split
-    const int64_t n_split = std::max<int64_t>(1, std::min<int64_t>(params.group_union ? 128 : 32, (384 + n_q * n_blk - 1) / (n_q * n_blk)));
+    // group_union: one block per kv head and split; a split takes a fixed key count, so the kv heads with many keys get more of them
+    const int64_t n_blk   = params.group_union ? n_head_kv : H;
+    const int64_t n_want  = params.group_union ? 1024 : 384;
+    const int64_t n_split = std::max<int64_t>(1, std::min<int64_t>(params.group_union ? 128 : 32, (n_want + n_q * n_blk - 1) / (n_q * n_blk)));
     // row: weights [R_max], numerator [dv], denominator + pad [4], routed regions [8 + 2*512], splits x [dv + 2]
     // the extra partial slot holds the tiled sink + local window
     int64_t row = R_max + dv + 4 + (8 + 2 * 512) + (n_split + 1) * (dv + 2);

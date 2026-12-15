@@ -82,6 +82,7 @@ struct lod_attn_params {
     int     flags;
     int     n_split;
     int     tiled;    // 1: the tile kernel did the sink + local window into partial slot n_split
+    int     gmma;     // 1: group exact keys on tensor cores
     int     R_max;
     int     D;
     int     n_q;
@@ -182,6 +183,28 @@ static __device__ __forceinline__ float lod_block_max(float x, float * red) {
 #pragma unroll
     for (int w = 0; w < NW; ++w) { m = fmaxf(m, red[w]); }
     return m;
+}
+
+// exclusive prefix sum over the block's threads (LOD_NT threads); *total gets the sum
+static __device__ __forceinline__ int lod_block_scan(int x, int * tmp, int * total) {
+    const int lane = threadIdx.x % WARP_SIZE, warp = threadIdx.x / WARP_SIZE;
+    int inc = x;
+#pragma unroll
+    for (int off = 1; off < WARP_SIZE; off <<= 1) {
+        const int y = __shfl_up_sync(0xffffffff, inc, off);
+        if (lane >= off) { inc += y; }
+    }
+    __syncthreads();
+    if (lane == WARP_SIZE - 1) { tmp[warp] = inc; }
+    __syncthreads();
+    int base = 0, all = 0;
+#pragma unroll
+    for (int w = 0; w < LOD_NW; ++w) {
+        base += w < warp ? tmp[w] : 0;
+        all  += tmp[w];
+    }
+    *total = all;
+    return base + inc - x;
 }
 
 struct lod_pos_info {
@@ -312,11 +335,18 @@ static __device__ void lod_route_dev(
             if (rank < K) { ord[rank] = r; }
         }
         __syncthreads();
-        if (tid == 0) {
-            for (int j = 0; j < K; ++j) {
-                const int r = ord[j];
-                if (offs[r + 1] - offs[r] <= p.max_region) { sel[4 + n_open++] = r; }
+        // keep the ranked regions that are not too large, in rank order: warp 0, 32 at a time
+        if (warp == 0) {
+            int base = 0;
+            for (int j0 = 0; j0 < K; j0 += WARP_SIZE) {
+                const int j = j0 + lane;
+                const int r = j < K ? ord[j] : 0;
+                const bool ok = j < K && offs[r + 1] - offs[r] <= p.max_region;
+                const uint32_t bal = __ballot_sync(0xffffffff, ok);
+                if (ok) { sel[4 + base + __popc(bal & ((1u << lane) - 1))] = r; }
+                base += __popc(bal);
             }
+            if (lane == 0) { n_open = base; }
         }
         __syncthreads();
     } else {
@@ -352,17 +382,19 @@ static __device__ void lod_route_dev(
             __syncthreads();
         }
     }
+    // member prefix sums of the opened regions (the union kernel writes its own)
+    __shared__ int tmp[LOD_NW];
+    const int no = n_open;
+    int32_t * pre = sel + 4 + LOD_MAXSEL;
+    if (!(p.flags & LOD_F_UNION)) {
+        const int sz = tid < no ? offs[sel[4 + tid] + 1] - offs[sel[4 + tid]] : 0;
+        int tot;
+        const int pf = lod_block_scan(sz, tmp, &tot);
+        if (tid < no) { pre[tid] = pf; }
+        if (tid == 0) { pre[no] = tot; }
+    }
     if (tid == 0) {
-        // member prefix sums of the opened regions
-        int32_t * pre = sel + 4 + LOD_MAXSEL;
-        int acc = 0;
-        for (int j = 0; j < n_open; ++j) {
-            pre[j] = acc;
-            const int r = sel[4 + j];
-            acc += offs[r + 1] - offs[r];
-        }
-        pre[n_open] = acc;
-        sel[0] = n_open;
+        sel[0] = no;
         sel[1] = 0;
     }
     __syncthreads();
@@ -413,21 +445,33 @@ static __global__ void __launch_bounds__(LOD_NT) lod_union_kernel(
         }
     }
     __syncthreads();
-    if (tid == 0) {
-        int n = 0, acc = 0;
-        for (int w = 0; w < W; ++w) {
-            uint32_t b = bits[w];
-            while (b) {
-                const int r = 32*w + __ffs(b) - 1;
-                b &= b - 1;
-                u_ids[n] = r;
-                u_pre[n] = acc;
-                acc += offs[r + 1] - offs[r];
-                n++;
-            }
+    // compact the bitmap in region order: every thread takes a contiguous chunk of words
+    __shared__ int tmp[LOD_NW];
+    const int per = (W + LOD_NT - 1) / LOD_NT;
+    const int w0 = min(W, tid*per), w1 = min(W, w0 + per);
+    int cnt = 0;
+    for (int w = w0; w < w1; ++w) { cnt += __popc(bits[w]); }
+    int n_all;
+    int o = lod_block_scan(cnt, tmp, &n_all);
+    for (int w = w0; w < w1; ++w) {
+        uint32_t b = bits[w];
+        while (b) {
+            u_ids[o++] = 32*w + __ffs(b) - 1;
+            b &= b - 1;
         }
-        u_pre[n] = acc;
-        n_u = n;
+    }
+    __syncthreads();
+    // member prefix sums, two regions per thread (n_all <= LOD_MAXSEL = 2*LOD_NT)
+    const int ja = 2*tid, jb = 2*tid + 1;
+    const int sa = ja < n_all ? offs[u_ids[ja] + 1] - offs[u_ids[ja]] : 0;
+    const int sb = jb < n_all ? offs[u_ids[jb] + 1] - offs[u_ids[jb]] : 0;
+    int tot;
+    const int pa = lod_block_scan(sa + sb, tmp, &tot);
+    if (ja < n_all) { u_pre[ja] = pa; }
+    if (jb < n_all) { u_pre[jb] = pa + sa; }
+    if (tid == 0) {
+        u_pre[n_all] = tot;
+        n_u = n_all;
     }
     __syncthreads();
     unsigned long long ctp;
@@ -617,7 +661,8 @@ static __global__ void __launch_bounds__(LOD_X_NT) lod_exact_kernel(
 // exact keys of a kv group (group_union decode): grid (n_q, n_kv_head, n_split), every key of the group's
 // flattened list [sink, local window | union members] is read once and scored for all query heads of the group
 #define LOD_GMAX 8 // max query heads per kv head
-#define LOD_GILP 2 // keys per warp in flight
+#define LOD_GCH 64 // min keys per split
+#define LOD_GILP 4 // keys per warp in flight
 template <int D, ggml_type TK, ggml_type TV>
 static __global__ void __launch_bounds__(LOD_X_NT) lod_gexact_kernel(
         const char * __restrict__ q, const char * __restrict__ k, const char * __restrict__ v,
@@ -632,6 +677,22 @@ static __global__ void __launch_bounds__(LOD_X_NT) lod_gexact_kernel(
     const int32_t * sel   = (const int32_t *) (orow0 + p.off_sel);
     const int32_t * offs  = meta + (int64_t) kvh*p.meta_ne0;
     const int32_t * mem   = offs + p.R_max + 1;
+
+    // fixed-size chunks of the group's keys: the splits past the end only mark their partials empty
+    const int     n_open = pi.dense ? 0 : sel[0];
+    const int64_t n_loc  = pi.dense ? pi.pos + 1 : 1 + pi.pos - pi.coverage;
+    const int64_t total  = n_loc + (n_open > 0 ? sel[4 + LOD_MAXSEL + n_open] : 0);
+    const int64_t ch     = max((int64_t) LOD_GCH, (total + p.n_split - 1) / p.n_split);
+    const int64_t b      = split*ch;
+    const int64_t e      = min(total, b + ch);
+    if (b >= total) {
+        if (tid < G) {
+            float * part = orow0 + (int64_t) tid*p.n_q*p.row + p.off_part + (int64_t) split*(D + 2);
+            part[0] = -INFINITY;
+            part[1] = 0.0f;
+        }
+        return;
+    }
 
     __shared__ float q_s[LOD_GMAX][D];
     __shared__ int   s_ids[LOD_MAXSEL];
@@ -651,7 +712,6 @@ static __global__ void __launch_bounds__(LOD_X_NT) lod_gexact_kernel(
         const int g = i / D, d = i % D;
         q_s[g][d] = ((const float *) (q + (int64_t) t*p.nbq2 + (int64_t) (kvh*G + g)*p.nbq1))[d];
     }
-    const int n_open = pi.dense ? 0 : sel[0];
     for (int j = tid; j < n_open; j += LOD_X_NT) {
         const int r = sel[4 + j];
         s_ids[j] = offs[r];
@@ -663,10 +723,6 @@ static __global__ void __launch_bounds__(LOD_X_NT) lod_gexact_kernel(
     }
     __syncthreads();
 
-    const int64_t n_loc = pi.dense ? pi.pos + 1 : 1 + pi.pos - pi.coverage;
-    const int64_t total = n_loc + (n_open > 0 ? s_pre[n_open] : 0);
-    const int64_t b = total * split / p.n_split;
-    const int64_t e = total * (split + 1) / p.n_split;
 
     const char * kbase = k + (int64_t) kvh*p.nbk1;
     const char * vbase = v + (int64_t) kvh*p.nbv1;
@@ -844,6 +900,273 @@ static __device__ __forceinline__ void lod_ldsm_x4(uint32_t (&r)[4], const half 
 #endif
 }
 #endif // LOD_MMA
+
+// lod_gexact_kernel on tensor cores: every warp takes 16 keys at a time, the rows are the query heads of the group
+// (rows >= G are zero); the raw K and V rows of the 16 keys are copied to the warp's own shared memory,
+// the mma fragments are converted from there
+#define LOD_GM_KT 16
+template <ggml_type T, int D>
+static constexpr __host__ __device__ int lod_row_bytes() {
+    return T == GGML_TYPE_Q8_0 ? D/32*34 : T == GGML_TYPE_Q5_1 ? D/32*24 : T == GGML_TYPE_F16 ? 2*D : 4*D;
+}
+template <int D, ggml_type TK, ggml_type TV>
+static constexpr size_t lod_gmma_smem() {
+    constexpr size_t stage = (size_t) LOD_X_NW*LOD_GM_KT*(lod_row_bytes<TK, D>() + lod_row_bytes<TV, D>());
+    constexpr size_t qs    = (size_t) 16*(D + 8)*sizeof(half);
+    constexpr size_t wacc  = (size_t) LOD_X_NW*LOD_GMAX*D*sizeof(float);
+    return stage > qs ? (stage > wacc ? stage : wacc) : (qs > wacc ? qs : wacc);
+}
+
+template <int D, ggml_type TK, ggml_type TV>
+static __global__ void __launch_bounds__(LOD_X_NT) lod_gexact_mma_kernel(
+        const char * __restrict__ q, const char * __restrict__ k, const char * __restrict__ v,
+        const char * __restrict__ k_old, const char * __restrict__ v_old,
+        const int32_t * __restrict__ meta, const int32_t * __restrict__ dyn, float * __restrict__ dst, const lod_attn_params p) {
+#if defined(LOD_MMA) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+    constexpr int KT = LOD_GM_KT, LQ = D + 8;
+    constexpr int RK = lod_row_bytes<TK, D>(), RV = lod_row_bytes<TV, D>();
+    constexpr int WK = RK/8, WV = RV/8, NW8 = KT*(WK + WV), NIT = (NW8 + WARP_SIZE - 1)/WARP_SIZE;
+    const int t = blockIdx.x, kvh = blockIdx.y, split = blockIdx.z, tid = threadIdx.x, lane = tid % WARP_SIZE, warp = tid / WARP_SIZE;
+    const int gr = lane / 4, c = lane % 4;
+    const int G = p.H / p.n_kv_head;
+    const lod_pos_info pi = lod_pos(dyn, p, t);
+
+    float         * orow0 = dst + ((int64_t) (kvh*G)*p.n_q + t)*p.row;
+    const int32_t * sel   = (const int32_t *) (orow0 + p.off_sel);
+    const int32_t * offs  = meta + (int64_t) kvh*p.meta_ne0;
+    const int32_t * mem   = offs + p.R_max + 1;
+
+    const int     n_open = pi.dense ? 0 : sel[0];
+    const int64_t n_loc  = pi.dense ? pi.pos + 1 : 1 + pi.pos - pi.coverage;
+    const int64_t total  = n_loc + (n_open > 0 ? sel[4 + LOD_MAXSEL + n_open] : 0);
+    const int64_t ch     = max((int64_t) LOD_GCH, (total + p.n_split - 1) / p.n_split);
+    const int64_t b      = split*ch;
+    const int64_t e      = min(total, b + ch);
+    if (b >= total) {
+        if (tid < G) {
+            float * part = orow0 + (int64_t) tid*p.n_q*p.row + p.off_part + (int64_t) split*(D + 2);
+            part[0] = -INFINITY;
+            part[1] = 0.0f;
+        }
+        return;
+    }
+
+    extern __shared__ __align__(16) char lod_gmma_buf[];
+    char  * Kr    = lod_gmma_buf + warp*KT*(RK + RV);
+    char  * Vr    = Kr + KT*RK;
+    half  * Qs    = (half *) lod_gmma_buf;  // before the main loop
+    float * w_acc = (float *) lod_gmma_buf; // after the main loop: [LOD_X_NW][LOD_GMAX][D]
+    __shared__ int   s_ids[LOD_MAXSEL];
+    __shared__ int   s_pre[LOD_MAXSEL + 1];
+    __shared__ int   s_cs[LOD_MAXSEL], s_cn[LOD_MAXSEL];
+    __shared__ float w_m[LOD_X_NW][LOD_GMAX], w_s[LOD_X_NW][LOD_GMAX];
+    __shared__ const char * s_kp[LOD_X_NW][KT];
+    __shared__ const char * s_vp[LOD_X_NW][KT];
+
+    unsigned long long ctp, arp;
+    memcpy(&ctp, dyn + 10, sizeof(ctp));
+    memcpy(&arp, dyn + 12, sizeof(arp));
+    const int32_t * ctab = ctp ? (const int32_t *) ctp + (int64_t) kvh*3*p.R_max : nullptr;
+    const int64_t slot_b = dyn[15];
+    const char * arena = arp ? (const char *) arp + (int64_t) kvh*dyn[14]*slot_b : nullptr;
+
+    for (int i = tid; i < 16*D; i += LOD_X_NT) {
+        const int g = i / D, d = i % D;
+        const float x = g < G ? ((const float *) (q + (int64_t) t*p.nbq2 + (int64_t) (kvh*G + g)*p.nbq1))[d] * p.scale : 0.0f;
+        Qs[g*LQ + d] = __float2half(x);
+    }
+    for (int j = tid; j < n_open; j += LOD_X_NT) {
+        const int r = sel[4 + j];
+        s_ids[j] = offs[r];
+        s_cs[j]  = ctab ? ctab[r] : 0;
+        s_cn[j]  = ctab ? ctab[p.R_max + r] : 0;
+    }
+    for (int j = tid; j <= n_open; j += LOD_X_NT) {
+        s_pre[j] = sel[4 + LOD_MAXSEL + j];
+    }
+    __syncthreads();
+    uint32_t qa[D/16][4];
+#pragma unroll
+    for (int kk = 0; kk < D/16; ++kk) {
+        lod_ldsm_x4<false>(qa[kk], Qs + (lane % 16)*LQ + kk*16 + (lane / 16)*8);
+    }
+    __syncthreads(); // the staging overwrites Qs
+
+    const char * kbase = k + (int64_t) kvh*p.nbk1;
+    const char * vbase = v + (int64_t) kvh*p.nbv1;
+    unsigned long long ak, av;
+    memcpy(&ak, dyn + 4, sizeof(ak));
+    memcpy(&av, dyn + 6, sizeof(av));
+    const int64_t W = dyn[8];
+    const char * kmem = ak ? (const char *) ak + (int64_t) kvh*p.nbk1 : (W > 0 ? k_old + (int64_t) kvh*p.nbk1 : kbase);
+    const char * vmem = av ? (const char *) av + (int64_t) kvh*p.nbv1 : (W > 0 ? v_old + (int64_t) kvh*p.nbv1 : vbase);
+    const int64_t ring_lo = (int64_t) dyn[0] + p.n_q - W;
+
+    float o[D/8][2];
+#pragma unroll
+    for (int j = 0; j < D/8; ++j) { o[j][0] = o[j][1] = 0.0f; }
+    float m = -INFINITY, l = 0.0f; // row gr
+
+    int cur = 0;
+    for (int64_t base = b + (int64_t) warp*KT; base < e; base += (int64_t) LOD_X_NW*KT) {
+        // row addresses of the 16 keys: lane j < 16 takes key base + j
+        if (lane < KT) {
+            const int64_t i = base + lane;
+            const char * krow = nullptr;
+            const char * vrow = nullptr;
+            if (i < e) {
+                int64_t pj;
+                int sl = -1;
+                bool arch = false;
+                if (i < n_loc) {
+                    pj = pi.dense ? i : (i == 0 ? 0 : pi.coverage + i);
+                } else {
+                    const int64_t li = i - n_loc;
+                    while (cur + 1 < n_open && li >= s_pre[cur + 1]) { cur++; }
+                    const int jr = (int) (li - s_pre[cur]);
+                    pj = mem[s_ids[cur] + jr];
+                    arch = true;
+                    if (jr < s_cn[cur]) { sl = s_cs[cur] + jr; }
+                }
+                if (sl >= 0) {
+                    krow = arena + (int64_t) sl*slot_b;
+                    vrow = krow + p.nbk1;
+                } else if (W > 0) {
+                    const bool in_ring = pj >= ring_lo;
+                    krow = in_ring ? kbase + (pj % W)*p.nbk2 : kmem + pj*p.nbk2;
+                    vrow = in_ring ? vbase + (pj % W)*p.nbv2 : vmem + pj*p.nbv2;
+                } else {
+                    krow = (arch ? kmem : kbase) + pj*p.nbk2;
+                    vrow = (arch ? vmem : vbase) + pj*p.nbv2;
+                }
+            }
+            s_kp[warp][lane] = krow;
+            s_vp[warp][lane] = vrow;
+        }
+        __syncwarp();
+        // copy the raw rows, 8 bytes per lane and step; the keys past the end get zero rows
+        {
+            uint2 val[NIT];
+#pragma unroll
+            for (int it = 0; it < NIT; ++it) {
+                const int f = it*WARP_SIZE + lane;
+                val[it] = make_uint2(0u, 0u);
+                if (f < NW8) {
+                    const bool isv = f >= KT*WK;
+                    const int  ff  = isv ? f - KT*WK : f;
+                    const int  row = isv ? ff / WV : ff / WK;
+                    const int  w   = isv ? ff % WV : ff % WK;
+                    const char * src = isv ? s_vp[warp][row] : s_kp[warp][row];
+                    if (src) { val[it] = ((const uint2 *) src)[w]; }
+                }
+            }
+#pragma unroll
+            for (int it = 0; it < NIT; ++it) {
+                const int f = it*WARP_SIZE + lane;
+                if (f < NW8) { ((uint2 *) Kr)[f] = val[it]; } // Vr follows Kr
+            }
+        }
+        __syncwarp();
+
+        // S = Q K^T: rows = heads, 16 keys in two n-tiles; B regs: (dim 2c, key gr), (dim 2c+8, key gr)
+        float sc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+#pragma unroll
+        for (int kk = 0; kk < D/16; ++kk) {
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                const char * row = Kr + (nt*8 + gr)*RK;
+                const int d0 = kk*16 + 2*c;
+                const half2 b0 = __floats2half2_rn(lod_load<TK>(row, d0),     lod_load<TK>(row, d0 + 1));
+                const half2 b1 = __floats2half2_rn(lod_load<TK>(row, d0 + 8), lod_load<TK>(row, d0 + 9));
+                lod_mma(sc[nt], qa[kk], *(const uint32_t *) &b0, *(const uint32_t *) &b1);
+            }
+        }
+
+        // online softmax of row gr (elements 0, 1; rows gr+8 are padding)
+        float x = -INFINITY;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+#pragma unroll
+            for (int e2 = 0; e2 < 2; ++e2) {
+                const bool ok = base + j*8 + 2*c + e2 < e;
+                sc[j][e2] = ok ? sc[j][e2] : -INFINITY;
+                x = fmaxf(x, sc[j][e2]);
+            }
+        }
+        x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, 1));
+        x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, 2));
+        const float nm = fmaxf(m, x);
+        const float f  = nm == -INFINITY ? 1.0f : expf(m - nm);
+        m = nm;
+        l *= f;
+#pragma unroll
+        for (int j = 0; j < D/8; ++j) { o[j][0] *= f; o[j][1] *= f; }
+
+        uint32_t pf[4];
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const float p0 = sc[j][0] == -INFINITY ? 0.0f : expf(sc[j][0] - m);
+            const float p1 = sc[j][1] == -INFINITY ? 0.0f : expf(sc[j][1] - m);
+            l += p0 + p1;
+            const half2 h01 = __floats2half2_rn(p0, p1);
+            pf[2*j + 0] = *(const uint32_t *) &h01;
+            pf[2*j + 1] = 0u;
+        }
+
+        // O += P V; B regs: (key 2c, dim gr), (key 2c+8, dim gr)
+        const char * v0 = Vr + (2*c)*RV;
+#pragma unroll
+        for (int nd = 0; nd < D/8; ++nd) {
+            const int d = nd*8 + gr;
+            const half2 b0 = __floats2half2_rn(lod_load<TV>(v0, d),        lod_load<TV>(v0 + RV, d));
+            const half2 b1 = __floats2half2_rn(lod_load<TV>(v0 + 8*RV, d), lod_load<TV>(v0 + 9*RV, d));
+            float cc[4] = {o[nd][0], o[nd][1], 0.0f, 0.0f};
+            lod_mma(cc, pf, *(const uint32_t *) &b0, *(const uint32_t *) &b1);
+            o[nd][0] = cc[0];
+            o[nd][1] = cc[1];
+        }
+        __syncwarp();
+    }
+
+    l += __shfl_xor_sync(0xffffffff, l, 1);
+    l += __shfl_xor_sync(0xffffffff, l, 2);
+    __syncthreads(); // w_acc overwrites the staging
+    if (gr < G) {
+        float * wa = w_acc + (warp*LOD_GMAX + gr)*D;
+#pragma unroll
+        for (int j = 0; j < D/8; ++j) {
+            wa[j*8 + 2*c]     = o[j][0];
+            wa[j*8 + 2*c + 1] = o[j][1];
+        }
+        if (c == 0) { w_m[warp][gr] = m; w_s[warp][gr] = l; }
+    }
+    __syncthreads();
+
+    for (int i = tid; i < G*(D + 1); i += LOD_X_NT) {
+        const int g = i / (D + 1), d = i % (D + 1);
+        float me = -INFINITY;
+#pragma unroll
+        for (int w = 0; w < LOD_X_NW; ++w) { me = fmaxf(me, w_m[w][g]); }
+        float * part = orow0 + (int64_t) g*p.n_q*p.row + p.off_part + (int64_t) split*(D + 2);
+        float a = 0.0f, se = 0.0f;
+#pragma unroll
+        for (int w = 0; w < LOD_X_NW; ++w) {
+            const float fw = w_s[w][g] > 0.0f ? expf(w_m[w][g] - me) : 0.0f;
+            se += w_s[w][g] * fw;
+            if (d < D) { a += w_acc[(w*LOD_GMAX + g)*D + d] * fw; }
+        }
+        if (d < D) {
+            part[2 + d] = a;
+        } else {
+            part[0] = se > 0.0f ? me : -INFINITY;
+            part[1] = se;
+        }
+    }
+#else
+    GGML_UNUSED_VARS(q, k, v, k_old, v_old, meta, dyn, dst, p);
+    NO_DEVICE_CODE;
+#endif
+}
 
 // sink + local window for LOD_T_Q consecutive queries of one head: grid (ceil(n_q/LOD_T_Q), H)
 // the queries share the key range [sink, coverage+1 .. last pos] (or 0 .. last pos when the first query is dense),
@@ -1180,16 +1503,24 @@ static __global__ void __launch_bounds__(LOD_NT) lod_combine_kernel(
     extern __shared__ char opened[]; // [R_max]
     __shared__ float red[LOD_NW];
 
-    const int n_part = p.n_split + p.tiled;
-    float me = -INFINITY;
-    for (int sp = 0; sp < n_part; ++sp) {
-        me = fmaxf(me, orow[p.off_part + (int64_t) sp*(p.D + 2)]);
+    // the splits' partial softmax: one thread per split (n_part <= LOD_NT)
+    // the non-empty splits are compacted to sp_id / f_sp
+    __shared__ float f_sp[LOD_NT];
+    __shared__ int   sp_id[LOD_NT];
+    __shared__ float a_s[LOD_NT];
+    __shared__ int   tmp_i[LOD_NW];
+    const int n_all = p.n_split + p.tiled;
+    const float pm = tid < n_all ? orow[p.off_part + (int64_t) tid*(p.D + 2)] : -INFINITY;
+    const float s1 = tid < n_all ? orow[p.off_part + (int64_t) tid*(p.D + 2) + 1] : 0.0f;
+    const float me = lod_block_max<LOD_NW>(pm, red);
+    const float f  = s1 > 0.0f ? expf(pm - me) : 0.0f;
+    int n_part;
+    const int ix = lod_block_scan(s1 > 0.0f ? 1 : 0, tmp_i, &n_part);
+    if (s1 > 0.0f) {
+        f_sp[ix]  = f;
+        sp_id[ix] = tid;
     }
-    float se = 0.0f;
-    for (int sp = 0; sp < n_part; ++sp) {
-        const float * part = orow + p.off_part + (int64_t) sp*(p.D + 2);
-        se += part[1] > 0.0f ? part[1] * expf(part[0] - me) : 0.0f;
-    }
+    const float se = lod_block_sum<LOD_NW>(s1 * f, red);
 
     float M = me, sum_c = 0.0f;
     if (!pi.dense) {
@@ -1224,13 +1555,34 @@ static __global__ void __launch_bounds__(LOD_NT) lod_combine_kernel(
     }
 
     const float fe = expf(me - M);
-    for (int d = tid; d < p.D; d += LOD_NT) {
+    // numerator: thread groups of D threads take every n_grp-th split
+    const int n_grp = max(1, LOD_NT / p.D);
+    for (int d0 = 0; d0 < p.D; d0 += LOD_NT) {
+        const int grp = tid / p.D, d = d0 + tid % p.D;
         float a = 0.0f;
-        for (int sp = 0; sp < n_part; ++sp) {
-            const float * part = orow + p.off_part + (int64_t) sp*(p.D + 2);
-            a += part[1] > 0.0f ? part[2 + d] * expf(part[0] - me) : 0.0f;
+        if (grp < n_grp && d < p.D) {
+            const float * pd = orow + p.off_part + 2 + d;
+            int sp = grp;
+            // 8 independent loads in flight
+            for (; sp + 7*n_grp < n_part; sp += 8*n_grp) {
+                float x[8];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) { x[i] = pd[(int64_t) sp_id[sp + i*n_grp]*(p.D + 2)]; }
+#pragma unroll
+                for (int i = 0; i < 8; ++i) { a += x[i] * f_sp[sp + i*n_grp]; }
+            }
+            for (; sp < n_part; sp += n_grp) {
+                a += pd[(int64_t) sp_id[sp]*(p.D + 2)] * f_sp[sp];
+            }
         }
-        orow[p.R_max + d] = a * fe;
+        a_s[tid] = a;
+        __syncthreads();
+        if (tid < min(p.D, LOD_NT) && d0 + tid < p.D) {
+            float x = 0.0f;
+            for (int g = 0; g < n_grp; ++g) { x += a_s[g*min(p.D, LOD_NT) + tid]; }
+            orow[p.R_max + d0 + tid] = x * fe;
+        }
+        __syncthreads();
     }
     if (tid == 0) {
         orow[p.R_max + p.D] = se * fe + sum_c;
@@ -1286,6 +1638,13 @@ static void lod_attn_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
         lod_members_kernel<D, TK, TV><<<dim3((p.n_q + LOD_NW - 1)/LOD_NW, p.H, 1), LOD_NT, 0, stream>>>(
             (const char *) q->data, (const char *) k->data, (const char *) v->data, k_old, v_old, meta, dyn, out, p);
         CUDA_CHECK(cudaGetLastError());
+    } else if ((p.flags & LOD_F_UNION) && p.H / p.n_kv_head <= LOD_GMAX && p.gmma) {
+        if constexpr (D <= 128 && TK != GGML_TYPE_F32 && TV != GGML_TYPE_F32 && lod_row_bytes<TK, D>() % 8 == 0 && lod_row_bytes<TV, D>() % 8 == 0) {
+            static_assert(lod_gmma_smem<D, TK, TV>() + 10*1024 <= 48*1024, "gexact mma: too much shared memory");
+            lod_gexact_mma_kernel<D, TK, TV><<<dim3(p.n_q, p.n_kv_head, p.n_split), LOD_X_NT, lod_gmma_smem<D, TK, TV>(), stream>>>(
+                (const char *) q->data, (const char *) k->data, (const char *) v->data, k_old, v_old, meta, dyn, out, p);
+            CUDA_CHECK(cudaGetLastError());
+        }
     } else if ((p.flags & LOD_F_UNION) && p.H / p.n_kv_head <= LOD_GMAX) {
         lod_gexact_kernel<D, TK, TV><<<dim3(p.n_q, p.n_kv_head, p.n_split), LOD_X_NT, 0, stream>>>(
             (const char *) q->data, (const char *) k->data, (const char *) v->data, k_old, v_old, meta, dyn, out, p);
@@ -1322,6 +1681,12 @@ static void lod_attn_dispatch_k(ggml_backend_cuda_context & ctx, ggml_tensor * d
     }
 }
 
+// LOD_NO_GMMA=1: decode uses the scalar group exact kernel (for A/B tests)
+static bool lod_no_gmma() {
+    static const bool v = getenv("LOD_NO_GMMA") != nullptr;
+    return v;
+}
+
 void ggml_cuda_internal_lod_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * c = dst->src[3], * meta = dst->src[5];
     const int32_t * op = dst->op_params + GGML_INTERNAL_OP_PARAMS;
@@ -1352,8 +1717,10 @@ void ggml_cuda_internal_lod_attn(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     p.tiled = (p.flags & LOD_F_TILE) && p.n_q >= LOD_T_MIN_Q &&
         GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE;
+    p.gmma = p.D <= 128 && k->type != GGML_TYPE_F32 && v->type != GGML_TYPE_F32 && ggml_row_size(k->type, p.D) % 8 == 0 && ggml_row_size(v->type, p.D) % 8 == 0 && GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE && !lod_no_gmma();
 #ifndef LOD_MMA
     p.tiled = 0;
+    p.gmma  = 0;
 #endif
     if (p.tiled) {
         p.n_split = 1; // the members kernel uses one partial slot
@@ -1363,7 +1730,7 @@ void ggml_cuda_internal_lod_attn(ggml_backend_cuda_context & ctx, ggml_tensor * 
     GGML_ASSERT(p.H % p.n_kv_head == 0);
     GGML_ASSERT(p.route_count <= LOD_MAXOPEN && "LoD gpu: route_count > 128 is not supported");
     GGML_ASSERT((!(p.flags & LOD_F_UNION) || (p.H / p.n_kv_head) * p.route_count <= LOD_MAXSEL) && "LoD gpu: group_union needs n_head/n_head_kv * route_count <= 512");
-    GGML_ASSERT(p.n_split >= 1);
+    GGML_ASSERT(p.n_split >= 1 && p.n_split + 1 <= LOD_NT);
 
     switch (q->ne[0]) {
         case  64: lod_attn_dispatch_k< 64>(ctx, dst, p); break;
