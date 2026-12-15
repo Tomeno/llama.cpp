@@ -1865,7 +1865,7 @@ ggml_tensor * llama_lod::build_attn_gpu(ggml_context * ctx, ggml_tensor * q, ggm
     const bool scores = n_q == 1 && params.group_union && dk == dv && dk <= 128 && (n_split + 1) * (dv + 2) >= R_max;
     // prompt: the op routes from the tables and adds the closed summaries itself (no score tensors)
     const int  rc_p = n_q >= 16 && params.prefill_route > 0 ? params.prefill_route : params.route_count_of(il);
-    const bool psum = n_q >= 16 && params.tile && (params.group_union || n_g == 1) && params.summary != 1 && !params.table_q8 &&
+    const bool psum = n_q >= 16 && params.tile && (params.group_union || n_g == 1) && params.summary != 1 &&
                       dk == dv && dk % 16 == 0 && dk <= 256 && rc_p <= 32 && std::getenv("LOD_NO_PSUM") == nullptr;
     ggml_tensor * c  = G.kc;
     ggml_tensor * cv = G.kvar;

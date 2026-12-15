@@ -500,7 +500,8 @@ static __global__ void __launch_bounds__(LOD_NT) lod_union_kernel(
     __syncthreads();
     unsigned long long ctp;
     memcpy(&ctp, dyn + 10, sizeof(ctp));
-    if (ctp) {
+    // the VRAM cache follows decode: prompt queries are not counted
+    if (ctp && p.n_q == 1) {
         int32_t * hits = (int32_t *) ctp + (int64_t) kvh*3*p.R_max + 2*p.R_max;
         for (int j = tid; j < n_u; j += LOD_NT) {
             atomicAdd(&hits[u_ids[j]], 1);
@@ -2031,15 +2032,23 @@ static __device__ __forceinline__ void lod_p_load_q(uint32_t (&qa)[D <= 128 ? D/
 }
 
 // rows r0 .. r0 + RT of the mean key and key variance tables (and the mean values: Ms [D][RT + 8]) to shared memory,
-// asynchronous, one commit group (R_max is a multiple of 32)
-template <int D, int RT>
+// one commit group (R_max is a multiple of 32); F16 tables are copied asynchronously, Q8_0 tables are converted here
+template <int D, int RT, ggml_type TT>
 static __device__ __forceinline__ void lod_p_load_tables(half * Kt, half * Vt, half * Ms, const char * kt, const char * vt,
         const half * mv, const int64_t R_max, const int r0, const int NT) {
-    constexpr int LQ = D + 8, U = D/8, LV = RT + 8; // uint4 per row
-    for (int i = threadIdx.x; i < RT*U; i += NT) {
-        const int j = i / U, u = i % U;
-        cp_async_cg_16<0>(ggml_cuda_cvta_generic_to_shared(Kt + j*LQ + 8*u), kt + ((int64_t) r0 + j)*D*sizeof(half) + 16*u);
-        if (vt) { cp_async_cg_16<0>(ggml_cuda_cvta_generic_to_shared(Vt + j*LQ + 8*u), vt + ((int64_t) r0 + j)*D*sizeof(half) + 16*u); }
+    constexpr int LQ = D + 8, U = D/8, LV = RT + 8, RB = lod_row_bytes<TT, D>();
+    if constexpr (TT == GGML_TYPE_F16) {
+        for (int i = threadIdx.x; i < RT*U; i += NT) {
+            const int j = i / U, u = i % U;
+            cp_async_cg_16<0>(ggml_cuda_cvta_generic_to_shared(Kt + j*LQ + 8*u), kt + ((int64_t) r0 + j)*RB + 16*u);
+            if (vt) { cp_async_cg_16<0>(ggml_cuda_cvta_generic_to_shared(Vt + j*LQ + 8*u), vt + ((int64_t) r0 + j)*RB + 16*u); }
+        }
+    } else {
+        for (int i = threadIdx.x; i < RT*(D/32); i += NT) {
+            const int j = i / (D/32), blk = i % (D/32);
+            lod_load32<TT>(kt + ((int64_t) r0 + j)*RB, blk, (half2 *) (Kt + j*LQ + 32*blk));
+            if (vt) { lod_load32<TT>(vt + ((int64_t) r0 + j)*RB, blk, (half2 *) (Vt + j*LQ + 32*blk)); }
+        }
     }
     if (Ms) {
         for (int i = threadIdx.x; i < D*RT/8; i += NT) {
@@ -2113,7 +2122,7 @@ static __device__ __forceinline__ bool lod_p_better(const float ka, const int ia
     return ua > ub || (ua == ub && ia < ib);
 }
 
-template <int D, int QM>
+template <int D, int QM, ggml_type TT>
 static __global__ void __launch_bounds__(QM == 16 ? LOD_GMAX*WARP_SIZE : LOD_M32_NT) lod_psel_kernel(
         const char * __restrict__ q, const char * __restrict__ kc, const char * __restrict__ kvar,
         const int32_t * __restrict__ meta, const int32_t * __restrict__ dyn, float * __restrict__ dst, const lod_attn_params p, const int64_t nb2) {
@@ -2170,14 +2179,17 @@ static __global__ void __launch_bounds__(QM == 16 ? LOD_GMAX*WARP_SIZE : LOD_M32
     float wka = -INFINITY, wkb = -INFINITY; // K-th best of rows ra, rb: key, index, slot
     int   wia = INT_MAX, wib = INT_MAX, wsa = 0, wsb = 0;
 
-    if (R > 0) {
-        lod_p_load_tables<D, RT>(Tb, Tb + RT*LQ, nullptr, kt, vt, nullptr, p.R_max, 0, NT);
+    constexpr bool AS = TT == GGML_TYPE_F16; // double-buffered asynchronous table copies
+    if (R > 0 && AS) {
+        lod_p_load_tables<D, RT, TT>(Tb, Tb + RT*LQ, nullptr, kt, vt, nullptr, p.R_max, 0, NT);
     }
-    for (int r0 = 0, b = 0; r0 < R; r0 += RT, b ^= 1) {
+    for (int r0 = 0, b = 0; r0 < R; r0 += RT, b ^= AS ? 1 : 0) {
         half * Kt = Tb + b*2*RT*LQ;
         half * Vt = Kt + RT*LQ;
-        if (r0 + RT < R) {
-            lod_p_load_tables<D, RT>(Tb + (b ^ 1)*2*RT*LQ, Tb + (b ^ 1)*2*RT*LQ + RT*LQ, nullptr, kt, vt, nullptr, p.R_max, r0 + RT, NT);
+        if (!AS) {
+            lod_p_load_tables<D, RT, TT>(Kt, Vt, nullptr, kt, vt, nullptr, p.R_max, r0, NT);
+        } else if (r0 + RT < R) {
+            lod_p_load_tables<D, RT, TT>(Tb + (b ^ 1)*2*RT*LQ, Tb + (b ^ 1)*2*RT*LQ + RT*LQ, nullptr, kt, vt, nullptr, p.R_max, r0 + RT, NT);
         } else {
             cp_async_commit_group();
         }
@@ -2187,7 +2199,11 @@ static __global__ void __launch_bounds__(QM == 16 ? LOD_GMAX*WARP_SIZE : LOD_M32
             s_n[b][tid]    = n;
             s_logn[b][tid] = n > 0 ? logf((float) n) : 0.0f;
         }
-        cp_async_wait_group<1>();
+        if (AS) {
+            cp_async_wait_group<1>();
+        } else {
+            cp_async_wait_group<0>();
+        }
         __syncthreads();
         float s1[RT/8][4], s2[RT/8][4];
         lod_p_scores<D, RT>(s1, s2, qa, Qw, Kt, Vt, var);
@@ -2308,7 +2324,7 @@ static __global__ void __launch_bounds__(QM == 16 ? LOD_GMAX*WARP_SIZE : LOD_M32
 #endif
 }
 
-template <int D, int QM>
+template <int D, int QM, ggml_type TT>
 static __global__ void __launch_bounds__(QM == 16 ? LOD_GMAX*WARP_SIZE : LOD_M32_NT) lod_psum_kernel(
         const char * __restrict__ q, const char * __restrict__ kc, const char * __restrict__ kvar,
         const int32_t * __restrict__ meta, const int32_t * __restrict__ dyn, float * __restrict__ dst, const lod_attn_params p, const int64_t nb2) {
@@ -2325,7 +2341,7 @@ static __global__ void __launch_bounds__(QM == 16 ? LOD_GMAX*WARP_SIZE : LOD_M32
     const bool var = kvar != nullptr;
 
     extern __shared__ __align__(16) char lod_psum_buf[];
-    constexpr int NB = lod_psum_nbuf<D>();
+    constexpr int NB = TT == GGML_TYPE_F16 ? lod_psum_nbuf<D>() : 1;
     half * Tb = (half *) lod_psum_buf; // NB buffers of [Kt RT rows | Vt RT rows]
     half * Qs = Tb + NB*2*RT*LQ; // D > 128
     half * Mb = Qs + (D <= 128 ? 0 : NW*16*LQ); // NB buffers of mean values [D][LV]
@@ -2356,17 +2372,17 @@ static __global__ void __launch_bounds__(QM == 16 ? LOD_GMAX*WARP_SIZE : LOD_M32
     float ma = -INFINITY, mb = -INFINITY, la = 0.0f, lb = 0.0f;
 
     if (R > 0 && NB == 2) {
-        lod_p_load_tables<D, RT>(Tb, Tb + RT*LQ, Mb, kt, vt, mv, p.R_max, 0, NT);
+        lod_p_load_tables<D, RT, TT>(Tb, Tb + RT*LQ, Mb, kt, vt, mv, p.R_max, 0, NT);
     }
     for (int r0 = 0, b = 0; r0 < R; r0 += RT, b ^= NB - 1) {
         half * Kt = Tb + b*2*RT*LQ;
         half * Vt = Kt + RT*LQ;
         half * Ms = Mb + b*D*LV;
         if (NB == 1) {
-            lod_p_load_tables<D, RT>(Kt, Vt, Ms, kt, vt, mv, p.R_max, r0, NT);
+            lod_p_load_tables<D, RT, TT>(Kt, Vt, Ms, kt, vt, mv, p.R_max, r0, NT);
         } else if (r0 + RT < R) {
             half * Kn = Tb + (b ^ 1)*2*RT*LQ;
-            lod_p_load_tables<D, RT>(Kn, Kn + RT*LQ, Mb + (b ^ 1)*D*LV, kt, vt, mv, p.R_max, r0 + RT, NT);
+            lod_p_load_tables<D, RT, TT>(Kn, Kn + RT*LQ, Mb + (b ^ 1)*D*LV, kt, vt, mv, p.R_max, r0 + RT, NT);
         } else {
             cp_async_commit_group();
         }
@@ -2675,7 +2691,7 @@ bool ggml_cuda_internal_lod_attn_supported(const ggml_tensor * op) {
     const int64_t D = q->ne[0];
     const int  fl = op->op_params[GGML_INTERNAL_OP_PARAMS + 4];
     const bool ct = (fl & LOD_F_SCORES) ? (c->type == GGML_TYPE_F16 || c->type == GGML_TYPE_Q8_0) && D <= 128 :
-                    (fl & LOD_F_PSUM)   ? c->type == GGML_TYPE_F16 : c->type == GGML_TYPE_F32;
+                    (fl & LOD_F_PSUM)   ? c->type == GGML_TYPE_F16 || c->type == GGML_TYPE_Q8_0 : c->type == GGML_TYPE_F32;
     return q->type == GGML_TYPE_F32 && ct && meta->type == GGML_TYPE_I32 && dyn->type == GGML_TYPE_I32 &&
         op->type == GGML_TYPE_F32 && lod_type_ok(k->type) && lod_type_ok(v->type) &&
         k->ne[0] == D && v->ne[0] == D && (D == 64 || D == 128 || D == 256) &&
@@ -2754,7 +2770,7 @@ static void lod_attn_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
     }
     const size_t ss = lod_psel_smem<D>(G, QM, p.route_count), su = lod_psum_smem<D>(G, QM, p.R_max);
     GGML_ASSERT((!psum || (p.tiled && D % 16 == 0 && D <= 256 && p.route_count <= LOD_P_MAXK && ((p.flags & LOD_F_UNION) || G == 1) &&
-                c->type == GGML_TYPE_F16 && (!cv || cv->type == GGML_TYPE_F16) && G*(QM/16) <= LOD_P_MAXW && ss <= 99*1024 && su <= 99*1024)) &&
+                (c->type == GGML_TYPE_F16 || c->type == GGML_TYPE_Q8_0) && (!cv || cv->type == c->type) && G*(QM/16) <= LOD_P_MAXW && ss <= 99*1024 && su <= 99*1024)) &&
                 "LoD gpu: unsupported fused prompt path");
     const dim3 grid_p((p.n_q + QM - 1)/QM, p.n_kv_head, 1);
     const int  nthr_p = G*(QM/16)*WARP_SIZE;
@@ -2767,9 +2783,11 @@ static void lod_attn_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
                 kern<<<grid_p, nthr_p, ss, stream>>>((const char *) q->data, (const char *) c->data, kvp, meta, dyn, out, pt, c->nb[2]);
             };
             if (QM == 32) {
-                if constexpr (D <= 128) { launch(lod_psel_kernel<D, 32>); }
+                if constexpr (D <= 128) {
+                    if (c->type == GGML_TYPE_Q8_0) { launch(lod_psel_kernel<D, 32, GGML_TYPE_Q8_0>); } else { launch(lod_psel_kernel<D, 32, GGML_TYPE_F16>); }
+                }
             } else {
-                launch(lod_psel_kernel<D, 16>);
+                if (c->type == GGML_TYPE_Q8_0) { launch(lod_psel_kernel<D, 16, GGML_TYPE_Q8_0>); } else { launch(lod_psel_kernel<D, 16, GGML_TYPE_F16>); }
             }
         }
     } else {
@@ -2827,9 +2845,11 @@ static void lod_attn_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
                     kern<<<grid_p, nthr_p, su, stream>>>((const char *) q->data, (const char *) c->data, kvp, meta, dyn, out, pt, c->nb[2]);
                 };
                 if (QM == 32) {
-                    if constexpr (D <= 128) { launch(lod_psum_kernel<D, 32>); }
+                    if constexpr (D <= 128) {
+                        if (c->type == GGML_TYPE_Q8_0) { launch(lod_psum_kernel<D, 32, GGML_TYPE_Q8_0>); } else { launch(lod_psum_kernel<D, 32, GGML_TYPE_F16>); }
+                    }
                 } else {
-                    launch(lod_psum_kernel<D, 16>);
+                    if (c->type == GGML_TYPE_Q8_0) { launch(lod_psum_kernel<D, 16, GGML_TYPE_Q8_0>); } else { launch(lod_psum_kernel<D, 16, GGML_TYPE_F16>); }
                 }
                 CUDA_CHECK(cudaGetLastError());
             }
