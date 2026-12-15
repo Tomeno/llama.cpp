@@ -482,6 +482,35 @@ depth). llama-bench is not usable here: it keeps a host copy of the whole contex
 | 256K | 10.7-11.9 (12.4 GB) | does not fit | does not fit | |
 
 Nanbeige 256K (~254K tokens, 2 passkey + 2 multikey): 4/4 with the KV cache in RAM (23.4 GiB pinned, ~33 GB for
-the process); prompt 183-192 t/s. At 64K the RAM cache costs 24 ms per token (56.5 vs 32.6 ms): decode reads the
-opened members zero-copy as scattered 136-byte rows, ~150 MB per token at 64K (estimate), ~6 GB/s on a PCIe 4.0 x16
-link.
+the process); prompt 183-192 t/s. At 64K the RAM cache costs 24 ms per token (56.5 vs 32.6 ms). A profile shows
+~6.7K exact keys per KV head at 64K with `group_union` (~640 MB per token over 44 layers), read zero-copy at ~23 GB/s,
+close to the PCIe 4.0 x16 limit; the scattered rows are not the problem, the bytes are. The next section removes most
+of this cost.
+
+## Decode speed work (2026-12-15, Nanbeige4.3-3B)
+
+Changes, all for decode:
+- `kv=host`: the KV rotation matrices are allocated on the GPU (they were on the CPU next to the host KV buffers, 176 graph splits per token).
+- `cache=MiB`: a VRAM arena with the members of the most often opened regions. The refresh is incremental; a GPU op copies new rows from the pinned host cache.
+- The group exact kernel runs on tensor cores. It was compute-bound (warp shuffles per head and key): compute only 122 us, loads only 61 us per call at 32K. Splits take fixed-size key chunks, because the KV heads differ up to ~3.6x in exact keys.
+- The op scores the regions (`q . mean_k`, `q^2 . var_k`) and adds the closed summaries' values itself, on tensor cores, in place of three mul_mats.
+- `table_q8=1`: mean key and key variance tables in Q8_0. Median KL +4% (0.00318 vs 0.00306), so it is opt-in.
+- Smaller fixes: parallel union compaction and combine merge, one upload of the per-layer state per token, cheaper host region updates.
+
+Decode t/s, timed by `llama-lod-gen` (`LOD_GEN_BENCH=300`, one passkey prompt per depth, all answers correct), Q8_0 KV, recommended spec + `prefill=dense`, bin-v15:
+
+| depth | setting | before (12-13) | now |
+|---|---|---|---|
+| 32K | KV in VRAM | 34.8 | 40.3 (41.2 with `table_q8=1`) |
+| 64K | KV in VRAM, `table_q8=1` | 30.7 | 38.3 |
+| 64K | KV in RAM, `cache=5000,table_q8=1` | 17.7 | 36.2 |
+| 128K | KV in RAM, `cache=5000,table_q8=1` | 13.5 | 32.3 |
+| 256K | KV in RAM, `cache=2500,table_q8=1` | 11.5 | 24.6 |
+
+Dense references: 11.2 t/s at 64K (KV in VRAM), 6.3 at 128K (q4_0 KV), and at 256K dense does not fit. Prompt processing is unchanged (256K: 200 t/s).
+
+Per call at 32K (KV in VRAM): group exact 117 -> 59 us, union 18 -> 7 us, combine 22 -> 13 us, region scores 2 x 21.5 -> 27 us (Q8_0 tables), summary values 21.5 -> 20 + 4 us. At 128K with KV in RAM the model's own matmuls are now half of the decode time (16 of 31 ms).
+
+Accuracy checks (`llama-lod-kld`, wikitext, Nanbeige 5-8K): tensor-core group exact vs scalar, median KL 0.00372 vs 0.00364; in-op summaries and scores vs mul_mat, 0.00306 vs 0.00298; LoD prompt processing (`-ub 256`) is bit-identical to the previous build. Qwen3.5-0.8B decode: mean KL 0.00126 vs 0.00132. With F16 KV, decode with and without the VRAM cache gives identical tokens over 1500 tokens.
+
+Not kept: more blocks or splits for the exact kernel (slower), minimum-blocks launch bounds (no gain or spills), `__match_any_sync` histograms in the route kernel (22 -> 34 us), Q8_0 tables through ggml `mul_mat` (55 us per call vs 21 us F16).
