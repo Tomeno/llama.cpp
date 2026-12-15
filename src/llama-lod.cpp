@@ -295,6 +295,7 @@ struct llama_lod::impl {
     ggml_backend_t sbk    = nullptr;
     ggml_gallocr_t salloc = nullptr;
     ggml_tensor * ring_idx = nullptr;  // kv=host: I32 ring slots of the ubatch's tokens
+    std::vector<ggml_tensor *> dyn_all; // per state buffer: I32 [18 * n_layer], the layers' dyn are views (one upload per ubatch)
     // GPU: host time of the updates (us): fetch, region update, upload, and their count
     int64_t t_fetch = 0, t_assign = 0, n_update = 0;
     int64_t t_rebalance = 0, rebalanced_cov = 0;
@@ -356,10 +357,15 @@ llama_lod::llama_lod(const llama_lod_params & params, int n_layer, int n_head, i
                 if (c.first == layer_buft[il]) { ctx = c.second; }
             }
             if (!ctx) {
-                ggml_init_params ip = { 12 * ggml_tensor_overhead() * (size_t) n_layer, nullptr, true };
+                ggml_init_params ip = { (12 * (size_t) n_layer + 1) * ggml_tensor_overhead(), nullptr, true };
                 ctx = ggml_init(ip);
                 ctxs.push_back({ layer_buft[il], ctx });
                 pimpl->gpu_ctxs.push_back(ctx);
+                pimpl->dyn_all.push_back(ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 18 * (int64_t) n_layer));
+            }
+            ggml_tensor * dyn_all = nullptr;
+            for (size_t c = 0; c < ctxs.size(); ++c) {
+                if (ctxs[c].second == ctx) { dyn_all = pimpl->dyn_all[c]; }
             }
             auto & G = pimpl->gpu_layers[il];
             G.active = true;
@@ -368,7 +374,7 @@ llama_lod::llama_lod(const llama_lod_params & params, int n_layer, int n_head, i
             G.vct  = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, pimpl->R_max, dv, n_head_kv);
             G.kvar = params.summary == 2 ? ggml_new_tensor_3d(ctx, ttype, dk, pimpl->R_max, n_head_kv) : nullptr;
             G.meta = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, pimpl->R_max + 1 + n_ctx, n_head_kv);
-            G.dyn  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 18);
+            G.dyn  = ggml_view_1d(ctx, dyn_all, 18, (size_t) il * 18 * sizeof(int32_t));
             if (pimpl->slots > 0) {
                 G.ctab  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 3 * pimpl->R_max, n_head_kv);
                 G.arena = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, n_head_kv * pimpl->slots * pimpl->slot_b);
@@ -1289,6 +1295,10 @@ void llama_lod::update_gpu() {
         }
     }
 
+    std::vector<std::vector<int32_t>> dyn_host(pimpl->dyn_all.size());
+    for (size_t c = 0; c < dyn_host.size(); ++c) {
+        dyn_host[c].assign(ggml_nelements(pimpl->dyn_all[c]), 0);
+    }
     for (int il = 0; il < n_layer; ++il) {
         auto & G = pimpl->gpu_layers[il];
         if (!G.active) {
@@ -1320,7 +1330,14 @@ void llama_lod::update_gpu() {
         }
         std::memcpy(dyn + 4, &pk, sizeof(pk));
         std::memcpy(dyn + 6, &pv, sizeof(pv));
-        ggml_backend_tensor_set(G.dyn, dyn, 0, sizeof(dyn));
+        for (size_t c = 0; c < dyn_host.size(); ++c) {
+            if (G.dyn->view_src == pimpl->dyn_all[c]) {
+                std::memcpy(dyn_host[c].data() + (size_t) il * 18, dyn, sizeof(dyn));
+            }
+        }
+    }
+    for (size_t c = 0; c < dyn_host.size(); ++c) {
+        ggml_backend_tensor_set(pimpl->dyn_all[c], dyn_host[c].data(), 0, ggml_nbytes(pimpl->dyn_all[c]));
     }
 }
 
