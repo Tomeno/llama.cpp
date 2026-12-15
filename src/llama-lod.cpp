@@ -365,7 +365,7 @@ llama_lod::llama_lod(const llama_lod_params & params, int n_layer, int n_head, i
             G.vct  = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, pimpl->R_max, dv, n_head_kv);
             G.kvar = params.summary == 2 ? ggml_new_tensor_3d(ctx, GGML_TYPE_F16, dk, pimpl->R_max, n_head_kv) : nullptr;
             G.meta = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, pimpl->R_max + 1 + n_ctx, n_head_kv);
-            G.dyn  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 16);
+            G.dyn  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 18);
             if (pimpl->slots > 0) {
                 G.ctab  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 3 * pimpl->R_max, n_head_kv);
                 G.arena = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, n_head_kv * pimpl->slots * pimpl->slot_b);
@@ -1273,8 +1273,10 @@ void llama_lod::update_gpu() {
             continue;
         }
         G.host.n_pos = pos0 + n;
-        int32_t dyn[16] = { (int32_t) pos0, (int32_t) G.host.coverage, G.host.heads[0].n_regions(),
-                            G.host.coverage > 0 ? 1 : 0, 0, 0, 0, 0, (int32_t) pimpl->W, 0, 0, 0, 0, 0, 0, 0 };
+        int32_t dyn[18] = { (int32_t) pos0, (int32_t) G.host.coverage, G.host.heads[0].n_regions(),
+                            G.host.coverage > 0 ? 1 : 0, 0, 0, 0, 0, (int32_t) pimpl->W, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        const uint64_t vct = (uint64_t) (uintptr_t) G.vct->data;
+        std::memcpy(dyn + 16, &vct, sizeof(vct));
         if (G.ctab) {
             const uint64_t ct = (uint64_t) (uintptr_t) G.ctab->data, ar = (uint64_t) (uintptr_t) G.arena->data;
             std::memcpy(dyn + 10, &ct, sizeof(ct));
@@ -1786,6 +1788,8 @@ ggml_tensor * llama_lod::build_attn_gpu(ggml_context * ctx, ggml_tensor * q, ggm
             vord = v;
         }
     }
+    // decode: the op adds the closed summaries' values itself (one read of the mean values per kv group)
+    const bool sumv = n_q == 1 && dv % 32 == 0;
     ggml_tensor * args[] = { q, ka, va, c, cv, G.meta, G.dyn, kord, vord };
     ggml_tensor * out = ggml_custom_4d(ctx, GGML_TYPE_F32, row, n_q, H, 1, args, 9, nullptr, 1,
                                        (void *) "ggml_internal_lod_attn");
@@ -1795,7 +1799,8 @@ ggml_tensor * llama_lod::build_attn_gpu(ggml_context * ctx, ggml_tensor * q, ggm
     op[2] = params.max_region_size;
     op[3] = params.exact_decode_limit;
     op[4] = (params.route_norm_query ? 1 : 0) | (params.summary == 2 ? 2 : 0) | (params.summary_route ? 4 : 0) |
-            (params.open_all ? 8 : 0) | (params.tile ? 16 : 0) | (params.route_err ? 32 : 0) | (params.group_union ? 64 : 0) | ((int32_t) n_split << 8);
+            (params.open_all ? 8 : 0) | (params.tile ? 16 : 0) | (params.route_err ? 32 : 0) | (params.group_union ? 64 : 0) |
+            (sumv ? 128 : 0) | ((int32_t) n_split << 8);
     const float route_gamma = params.route_gamma_eff();
     std::memcpy(op + 5, &params.summary_gamma, sizeof(float));
     std::memcpy(op + 6, &params.summary_soft, sizeof(float));
@@ -1803,11 +1808,14 @@ ggml_tensor * llama_lod::build_attn_gpu(ggml_context * ctx, ggml_tensor * q, ggm
     ggml_set_name(out, "lod_attn");
 
     // closed summaries: mean_v^T . weights, then (exact + summaries) / denominator
-    ggml_tensor * w     = ggml_view_3d(ctx, out, R_max, n_q * n_g, n_head_kv, out->nb[1], out->nb[1] * n_q * n_g, 0);
-    ggml_tensor * numer = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, G.vct, w), dv, n_q, H); // [dv, n_q, H]
     ggml_tensor * acc   = ggml_view_3d(ctx, out, dv, n_q, H, out->nb[1], out->nb[2], R_max * sizeof(float));
     ggml_tensor * den   = ggml_view_3d(ctx, out, 1,  n_q, H, out->nb[1], out->nb[2], (R_max + dv) * sizeof(float));
-    ggml_tensor * res   = ggml_div(ctx, ggml_add(ctx, numer, acc), den); // [dv, n_q, H]
+    if (!sumv) {
+        ggml_tensor * w     = ggml_view_3d(ctx, out, R_max, n_q * n_g, n_head_kv, out->nb[1], out->nb[1] * n_q * n_g, 0);
+        ggml_tensor * numer = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, G.vct, w), dv, n_q, H); // [dv, n_q, H]
+        acc = ggml_add(ctx, numer, acc);
+    }
+    ggml_tensor * res   = ggml_div(ctx, acc, den); // [dv, n_q, H]
     res = ggml_cont(ctx, ggml_permute(ctx, res, 0, 2, 1, 3));           // [dv, H, n_q]
     return ggml_reshape_2d(ctx, res, dv * H, n_q);
 }

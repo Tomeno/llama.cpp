@@ -16,7 +16,8 @@
 //           (the whole cache lives there, kv=host)
 //           then (kv=host with a VRAM cache, else 0) a 64-bit pointer to the cache table I32 [3*R_max, n_kv_head]
 //           (per region: arena slot of its first cached member, cached member count, open count), a 64-bit
-//           pointer to the arena (per kv head: slots of K row + V row), the slots per kv head, and the slot bytes
+//           pointer to the arena (per kv head: slots of K row + V row), the slots per kv head, and the slot bytes,
+//           then (flag 128) a 64-bit pointer to the mean values F16 [R_max, D, n_kv_head] (transposed)
 //   7, 8    the K/V cache stores of this ubatch (ordering only); with a ring (W > 0) and no host pointers:
 //           the full K/V cache views (in VRAM, same row layout), read for positions outside the ring
 // dst F32 [row, n_q, H], row = lod_attn_row(R_max, D, n_split) (see below), per (token, head):
@@ -24,11 +25,11 @@
 //   [R_max, R_max+D)  exact part of the attention numerator, scaled by exp(-M)
 //   R_max + D         the full denominator (exact + closed summaries), scaled by exp(-M)
 //   then scratch: the routed regions, and the partial softmax of every split of the exact keys
-// The graph adds mean_v^T . weights and divides by the denominator.
+// The graph adds mean_v^T . weights and divides by the denominator (flag 128: the op adds it to the numerator).
 //
 // op params after GGML_INTERNAL_OP_PARAMS: scale, route_count, max_region_size, exact_decode_limit, flags,
 // summary_gamma, summary_soft, route_gamma; flags: 1 route_norm_query, 2 diag summary, 4 summary_route, 8 open_all,
-// 16 tile (prompt ubatches: sink + local window in query tiles), bits 8+: n_split
+// 16 tile (prompt ubatches: sink + local window in query tiles), 32 route_err, 64 group_union, 128 summary values, bits 8+: n_split
 //
 // Kernels: route (coarse scores, top-K), exact (the sink, local window and opened members, split over n_split
 // blocks per query, 4 keys per warp in flight), combine (merge the splits, closed summaries).
@@ -57,6 +58,7 @@ enum {
     LOD_F_TILE       = 16,
     LOD_F_RERR       = 32, // route by the expected summary error: coarse logit + log(correction + 0.5)
     LOD_F_UNION      = 64, // every query head of a kv group opens the union of the group's routed regions
+    LOD_F_SUMV       = 128, // the op adds the closed summaries' values to the numerator
 };
 
 #define LOD_T_NW 4                 // warps per block of the tile kernel, 16 query rows each
@@ -1589,6 +1591,99 @@ static __global__ void __launch_bounds__(LOD_NT) lod_combine_kernel(
     }
 }
 
+// closed summaries' values numer[g][d] = sum_r w[g][r] * mean_v[r][d] on tensor cores (heads as rows), for the
+// heads of one kv group: grid (n_q, n_kv_head, n_chunk), one warp per 32 dims, chunks of rc regions;
+// the chunk results go to the partial slots (free after the combine kernel), lod_sumv_add_kernel adds them up
+template <int D>
+static __global__ void __launch_bounds__(D) lod_sumv_kernel(const int32_t * __restrict__ dyn, float * __restrict__ dst, const lod_attn_params p, const int rc) {
+#if defined(LOD_MMA) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+    const int t = blockIdx.x, kvh = blockIdx.y, ck = blockIdx.z, lane = threadIdx.x % WARP_SIZE, warp = threadIdx.x / WARP_SIZE;
+    const int gr = lane / 4, c = lane % 4;
+    const int G = p.H / p.n_kv_head;
+    const lod_pos_info pi = lod_pos(dyn, p, t);
+    const int R  = pi.dense ? 0 : pi.R;
+    const int r0 = ck*rc, r1 = min(R, r0 + rc);
+
+    unsigned long long vp;
+    memcpy(&vp, dyn + 16, sizeof(vp));
+    const half  * vt = (const half *) vp + (int64_t) kvh*D*p.R_max;
+    const float * wr = dst + ((int64_t) (kvh*G + min(gr, G - 1))*p.n_q + t)*p.row;
+
+    // steps of 32 regions (R_max is a multiple of 32, so a step is inside the table; regions >= r1 are masked);
+    // the sum over regions allows any order of k: lane c takes regions 8c..8c+7 of the step, one 16-byte load per row,
+    // as k = (2c, 2c+1, 2c+8, 2c+9) of two mma steps
+    float acc[4][4] = {};
+#pragma unroll 2
+    for (int r = r0; r < r1; r += 32) {
+        const int rl = r + 8*c;
+        float w8[8];
+        if (gr < G) {
+            const float4 x0 = *(const float4 *) (wr + rl);
+            const float4 x1 = *(const float4 *) (wr + rl + 4);
+            w8[0] = x0.x; w8[1] = x0.y; w8[2] = x0.z; w8[3] = x0.w;
+            w8[4] = x1.x; w8[5] = x1.y; w8[6] = x1.z; w8[7] = x1.w;
+        } else {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) { w8[i] = 0.0f; }
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { w8[i] = rl + i < r1 ? w8[i] : 0.0f; }
+        uint32_t a[2][4];
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            const half2 lo = __floats2half2_rn(w8[4*ks + 0], w8[4*ks + 1]);
+            const half2 hi = __floats2half2_rn(w8[4*ks + 2], w8[4*ks + 3]);
+            a[ks][0] = *(const uint32_t *) &lo;
+            a[ks][1] = 0u;
+            a[ks][2] = *(const uint32_t *) &hi;
+            a[ks][3] = 0u;
+        }
+        uint4 bv[4];
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            bv[nt] = *(const uint4 *) (vt + (int64_t) (warp*32 + nt*8 + gr)*p.R_max + rl);
+        }
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            half2 h[4];
+            memcpy(h, &bv[nt], sizeof(h));
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                // the weights are 0 past r1; clear the values too, they may be stale
+                const float2 f = __half22float2(h[i]);
+                h[i] = __floats2half2_rn(rl + 2*i < r1 ? f.x : 0.0f, rl + 2*i + 1 < r1 ? f.y : 0.0f);
+            }
+            lod_mma(acc[nt], a[0], *(const uint32_t *) &h[0], *(const uint32_t *) &h[1]);
+            lod_mma(acc[nt], a[1], *(const uint32_t *) &h[2], *(const uint32_t *) &h[3]);
+        }
+    }
+    if (gr < G) {
+        float * part = dst + ((int64_t) (kvh*G + gr)*p.n_q + t)*p.row + p.off_part + (int64_t) ck*(D + 2) + 2;
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            part[warp*32 + nt*8 + 2*c]     = acc[nt][0];
+            part[warp*32 + nt*8 + 2*c + 1] = acc[nt][1];
+        }
+    }
+#else
+    GGML_UNUSED_VARS(dyn, dst, p, rc);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// numerator += the chunks of lod_sumv_kernel, in chunk order: grid (n_q, H)
+static __global__ void lod_sumv_add_kernel(float * __restrict__ dst, const lod_attn_params p, const int n_chunk) {
+    float * orow = dst + ((int64_t) blockIdx.y*p.n_q + blockIdx.x)*p.row;
+    for (int d = threadIdx.x; d < p.D; d += blockDim.x) {
+        float a = 0.0f;
+#pragma unroll 8
+        for (int ck = 0; ck < n_chunk; ++ck) {
+            a += orow[p.off_part + (int64_t) ck*(p.D + 2) + 2 + d];
+        }
+        orow[p.R_max + d] += a;
+    }
+}
+
 static bool lod_type_ok(ggml_type t) {
     return t == GGML_TYPE_F32 || t == GGML_TYPE_F16 || t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q5_1;
 }
@@ -1657,6 +1752,19 @@ static void lod_attn_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
 
     lod_combine_kernel<<<dim3(p.n_q, p.H, 1), LOD_NT, (size_t) p.R_max, stream>>>(dyn, out, p);
     CUDA_CHECK(cudaGetLastError());
+
+    if (p.flags & LOD_F_SUMV) {
+        if constexpr (D % 32 == 0) {
+            // enough chunks to fill the GPU, at most one per partial slot
+            const int n_slot  = p.n_split + 1;
+            const int rc      = (max(128, (p.R_max + n_slot - 1) / n_slot) + 31) / 32 * 32;
+            const int n_chunk = (p.R_max + rc - 1) / rc;
+            lod_sumv_kernel<D><<<dim3(p.n_q, p.n_kv_head, n_chunk), D, 0, stream>>>(dyn, out, p, rc);
+            CUDA_CHECK(cudaGetLastError());
+            lod_sumv_add_kernel<<<dim3(p.n_q, p.H, 1), D, 0, stream>>>(out, p, n_chunk);
+            CUDA_CHECK(cudaGetLastError());
+        }
+    }
 }
 
 template <int D, ggml_type TK>
@@ -1725,6 +1833,8 @@ void ggml_cuda_internal_lod_attn(ggml_backend_cuda_context & ctx, ggml_tensor * 
     if (p.tiled) {
         p.n_split = 1; // the members kernel uses one partial slot
     }
+    GGML_ASSERT((!(p.flags & LOD_F_SUMV) || (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE)) &&
+        "LoD gpu: decode summaries need Ampere or newer");
 
     GGML_ASSERT(p.row >= p.off_part + (int64_t) (p.n_split + p.tiled)*(p.D + 2) && dst->ne[1] == p.n_q && dst->ne[2] == p.H);
     GGML_ASSERT(p.H % p.n_kv_head == 0);
