@@ -69,6 +69,7 @@ bool llama_lod_params::parse(const std::string & spec, std::string & err) {
             else if (key == "summary_route")      { summary_route      = std::stoi(val) != 0; }
             else if (key == "route_err")          { route_err          = std::stoi(val) != 0; }
             else if (key == "group_union")        { group_union        = std::stoi(val) != 0; }
+            else if (key == "table_q8")           { table_q8           = std::stoi(val) != 0; }
             else if (key == "cache")              { cache              = std::stoi(val); }
             else if (key == "cache_every")        { cache_every        = std::max(1, std::stoi(val)); }
             else if (key == "route_gamma")        { route_gamma        = std::stof(val); }
@@ -148,7 +149,7 @@ std::string llama_lod_params::to_string() const {
        << ",exact_decode_limit=" << exact_decode_limit << ",route_norm_query=" << route_norm_query
        << ",open_all=" << open_all << ",tile=" << tile << ",prefill=" << (prefill_dense ? "dense" : "lod") << ",summary=" << (summary == 0 ? "mean" : summary == 1 ? "iso" : "diag")
        << ",summary_gamma=" << summary_gamma << ",summary_soft=" << summary_soft << ",summary_route=" << summary_route
-       << ",route_gamma=" << route_gamma_eff() << ",route_err=" << route_err << ",group_union=" << group_union
+       << ",route_gamma=" << route_gamma_eff() << ",route_err=" << route_err << ",group_union=" << group_union << ",table_q8=" << table_q8
        << ",rebalance=" << rebalance << ",rebalance_min=" << rebalance_min << ",rebalance_grow=" << rebalance_grow
        << ",impl=" << (impl < 0 ? "auto" : impl == 0 ? "cpu" : "gpu") << ",archive=" << (archive ? "host" : "gpu") << ",kv=" << (kv ? "host" : "gpu") << ",cache=" << cache;
     if (!rc_layers.empty()) {
@@ -361,9 +362,10 @@ llama_lod::llama_lod(const llama_lod_params & params, int n_layer, int n_head, i
             }
             auto & G = pimpl->gpu_layers[il];
             G.active = true;
-            G.kc   = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, dk, pimpl->R_max, n_head_kv);
+            const ggml_type ttype = params.table_q8 && dk % ggml_blck_size(GGML_TYPE_Q8_0) == 0 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+            G.kc   = ggml_new_tensor_3d(ctx, ttype, dk, pimpl->R_max, n_head_kv);
             G.vct  = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, pimpl->R_max, dv, n_head_kv);
-            G.kvar = params.summary == 2 ? ggml_new_tensor_3d(ctx, GGML_TYPE_F16, dk, pimpl->R_max, n_head_kv) : nullptr;
+            G.kvar = params.summary == 2 ? ggml_new_tensor_3d(ctx, ttype, dk, pimpl->R_max, n_head_kv) : nullptr;
             G.meta = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, pimpl->R_max + 1 + n_ctx, n_head_kv);
             G.dyn  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 18);
             if (pimpl->slots > 0) {
@@ -767,12 +769,23 @@ static void lod_upload_head(const lod_gpu_layer & G, int h, const lod_head & hs,
             if (tables) {
             std::vector<float>       f32((size_t) R * std::max(dk, dv));
             std::vector<ggml_fp16_t> f16(f32.size());
+            std::vector<uint8_t>     tq;
+            // R rows of dk values to a table of type G.kc->type (F16 or Q8_0)
+            auto set_table = [&](ggml_tensor * t, const float * x) {
+                const size_t nb = (size_t) R * t->nb[1];
+                tq.resize(nb);
+                if (t->type == GGML_TYPE_F16) {
+                    ggml_fp32_to_fp16_row(x, (ggml_fp16_t *) tq.data(), (int64_t) R * dk);
+                } else {
+                    ggml_get_type_traits_cpu(t->type)->from_float(x, tq.data(), (int64_t) R * dk);
+                }
+                ggml_backend_tensor_set(t, tq.data(), (size_t) h * t->nb[2], nb);
+            };
             for (int r = 0; r < R; ++r) {
                 const float inv = 1.0f / hs.count[r];
                 for (int d = 0; d < dk; ++d) { f32[(size_t) r * dk + d] = hs.ksum[(size_t) r * dk + d] * inv; }
             }
-            ggml_fp32_to_fp16_row(f32.data(), f16.data(), (int64_t) R * dk);
-            ggml_backend_tensor_set(G.kc, f16.data(), (size_t) h * G.kc->nb[2], (size_t) R * dk * sizeof(ggml_fp16_t));
+            set_table(G.kc, f32.data());
             f32.assign((size_t) R_max * dv, 0.0f);
             f16.resize(f32.size());
             for (int r = 0; r < R; ++r) {
@@ -782,11 +795,11 @@ static void lod_upload_head(const lod_gpu_layer & G, int h, const lod_head & hs,
             ggml_fp32_to_fp16_row(f32.data(), f16.data(), (int64_t) R_max * dv);
             ggml_backend_tensor_set(G.vct, f16.data(), (size_t) h * G.vct->nb[2], (size_t) R_max * dv * sizeof(ggml_fp16_t));
             if (G.kvar) {
-                f16.resize((size_t) R * dk);
-                for (size_t i = 0; i < f16.size(); ++i) {
-                    f16[i] = ggml_fp32_to_fp16(std::min(hs.kvar[i], 65504.0f));
+                f32.resize((size_t) R * dk);
+                for (size_t i = 0; i < f32.size(); ++i) {
+                    f32[i] = std::min(hs.kvar[i], 65504.0f);
                 }
-                ggml_backend_tensor_set(G.kvar, f16.data(), (size_t) h * G.kvar->nb[2], (size_t) R * dk * sizeof(ggml_fp16_t));
+                set_table(G.kvar, f32.data());
             }
             }
             // CSR: offsets [R_max + 1] (padded with the total), then the members
@@ -1754,19 +1767,22 @@ ggml_tensor * llama_lod::build_attn_gpu(ggml_context * ctx, ggml_tensor * q, ggm
     // q . mean key and q^2 . key variance of every region: [R_max, n_q, H]
     // the query heads of a kv group are columns of one product, so each kv head's table is read once
     const int64_t n_g = H / n_head_kv;
-    ggml_tensor * qg = ggml_reshape_4d(ctx, ggml_is_contiguous(q) ? q : ggml_cont(ctx, q), dk, n_g, n_head_kv, n_q);
-    qg = ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_permute(ctx, qg, 0, 2, 3, 1)), dk, n_q * n_g, n_head_kv); // [dk, n_q*n_g, n_kv]
-    ggml_tensor * c  = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, G.kc, qg), R_max, n_q, H);
-    ggml_tensor * cv = nullptr;
-    if (G.kvar) {
-        cv = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, G.kvar, ggml_sqr(ctx, qg)), R_max, n_q, H);
-    }
-
     // splits of the exact keys per query: enough blocks to fill the GPU in decode
     // group_union: one block per kv head and split; a split takes a fixed key count, so the kv heads with many keys get more of them
     const int64_t n_blk   = params.group_union ? n_head_kv : H;
     const int64_t n_want  = params.group_union ? 1024 : 384;
     const int64_t n_split = std::max<int64_t>(1, std::min<int64_t>(params.group_union ? 128 : 32, (n_want + n_q * n_blk - 1) / (n_q * n_blk)));
+
+    // decode with group_union: the op scores the regions itself from the tables (cv goes to the partial slots)
+    const bool scores = n_q == 1 && params.group_union && dk == dv && dk <= 128 && (n_split + 1) * (dv + 2) >= R_max;
+    ggml_tensor * c  = G.kc;
+    ggml_tensor * cv = G.kvar;
+    if (!scores) {
+        ggml_tensor * qg = ggml_reshape_4d(ctx, ggml_is_contiguous(q) ? q : ggml_cont(ctx, q), dk, n_g, n_head_kv, n_q);
+        qg = ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_permute(ctx, qg, 0, 2, 3, 1)), dk, n_q * n_g, n_head_kv); // [dk, n_q*n_g, n_kv]
+        c  = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, G.kc, qg), R_max, n_q, H);
+        cv = G.kvar ? ggml_reshape_3d(ctx, ggml_mul_mat(ctx, G.kvar, ggml_sqr(ctx, qg)), R_max, n_q, H) : nullptr;
+    }
     // row: weights [R_max], numerator [dv], denominator + pad [4], routed regions [8 + 2*512], splits x [dv + 2]
     // the extra partial slot holds the tiled sink + local window
     int64_t row = R_max + dv + 4 + (8 + 2 * 512) + (n_split + 1) * (dv + 2);
@@ -1800,7 +1816,7 @@ ggml_tensor * llama_lod::build_attn_gpu(ggml_context * ctx, ggml_tensor * q, ggm
     op[3] = params.exact_decode_limit;
     op[4] = (params.route_norm_query ? 1 : 0) | (params.summary == 2 ? 2 : 0) | (params.summary_route ? 4 : 0) |
             (params.open_all ? 8 : 0) | (params.tile ? 16 : 0) | (params.route_err ? 32 : 0) | (params.group_union ? 64 : 0) |
-            (sumv ? 128 : 0) | ((int32_t) n_split << 8);
+            (sumv ? 128 : 0) | (scores ? 256 : 0) | ((int32_t) n_split << 12);
     const float route_gamma = params.route_gamma_eff();
     std::memcpy(op + 5, &params.summary_gamma, sizeof(float));
     std::memcpy(op + 6, &params.summary_soft, sizeof(float));
