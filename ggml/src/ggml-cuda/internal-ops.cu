@@ -665,6 +665,7 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_saxpy",        ggml_cuda_internal_saxpy_supported,        ggml_cuda_internal_saxpy        },
     { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows         },
     { "ggml_internal_lod_attn",     ggml_cuda_internal_lod_attn_supported,     ggml_cuda_internal_lod_attn     },
+    { "ggml_internal_lod_scatter",  ggml_cuda_internal_lod_scatter_supported,  ggml_cuda_internal_lod_scatter  },
 #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
     { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
     { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },

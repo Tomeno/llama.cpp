@@ -1372,3 +1372,38 @@ void ggml_cuda_internal_lod_attn(ggml_backend_cuda_context & ctx, ggml_tensor * 
         default: GGML_ABORT("LoD: unsupported head size");
     }
 }
+
+// region table update: srcs kc F16 [D, R_max, n_kv_head], vct F16 [R_max, D, n_kv_head], kvar F16 like kc or NULL,
+// rows F16 [3*D, N] (mean key, mean value, key variance), idx I32 [N] (kv_head*R_max + region); writes the srcs
+static __global__ void lod_scatter_kernel(half * __restrict__ kc, half * __restrict__ vct, half * __restrict__ kvar,
+        const half * __restrict__ rows, const int32_t * __restrict__ idx, const int D, const int R_max) {
+    const int n = blockIdx.x;
+    const int hr = idx[n], h = hr / R_max, r = hr % R_max;
+    const half * x = rows + (int64_t) n*3*D;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        kc[(int64_t) hr*D + d] = x[d];
+        vct[((int64_t) h*D + d)*R_max + r] = x[D + d];
+        if (kvar) {
+            kvar[(int64_t) hr*D + d] = x[2*D + d];
+        }
+    }
+}
+
+bool ggml_cuda_internal_lod_scatter_supported(const ggml_tensor * op) {
+    const ggml_tensor * kc = op->src[0], * vct = op->src[1], * kvar = op->src[2], * rows = op->src[3], * idx = op->src[4];
+    return kc && vct && rows && idx && kc->type == GGML_TYPE_F16 && vct->type == GGML_TYPE_F16 &&
+        (!kvar || kvar->type == GGML_TYPE_F16) && rows->type == GGML_TYPE_F16 && idx->type == GGML_TYPE_I32 &&
+        ggml_is_contiguous(kc) && ggml_is_contiguous(vct) && ggml_is_contiguous(rows) && ggml_is_contiguous(idx);
+}
+
+void ggml_cuda_internal_lod_scatter(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * kc = dst->src[0], * vct = dst->src[1], * kvar = dst->src[2], * rows = dst->src[3], * idx = dst->src[4];
+    const int D = (int) kc->ne[0], R_max = (int) kc->ne[1];
+    GGML_ASSERT(rows->ne[0] == 3*D && vct->ne[0] == R_max && vct->ne[1] == D);
+    const int64_t N = idx->ne[0];
+    if (N > 0) {
+        lod_scatter_kernel<<<(unsigned) N, 128, 0, ctx.stream()>>>((half *) kc->data, (half *) vct->data,
+            kvar ? (half *) kvar->data : nullptr, (const half *) rows->data, (const int32_t *) idx->data, D, R_max);
+        CUDA_CHECK(cudaGetLastError());
+    }
+}

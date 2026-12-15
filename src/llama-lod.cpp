@@ -303,6 +303,16 @@ struct llama_lod::impl {
 
     int64_t ubatch_pos0 = 0;
     int64_t ubatch_n    = 0;
+
+    // prefill=dense: the region update of a prompt ubatch runs on this thread while the GPU computes
+    std::thread updater;
+    bool        async_update = false;
+    void wait() {
+        if (updater.joinable()) {
+            updater.join();
+        }
+        async_update = false;
+    }
 };
 
 llama_lod::llama_lod(const llama_lod_params & params, int n_layer, int n_head, int n_head_kv, int head_dim_k, int head_dim_v,
@@ -413,6 +423,7 @@ llama_lod::llama_lod(const llama_lod_params & params, int n_layer, int n_head, i
 }
 
 llama_lod::~llama_lod() {
+    pimpl->wait();
     if (pimpl->salloc) { ggml_gallocr_free(pimpl->salloc); }
     if (pimpl->sbk)    { ggml_backend_free(pimpl->sbk); }
     for (auto & G : pimpl->gpu_layers) {
@@ -485,8 +496,12 @@ static float fast_dot(const float * a, const float * b, int n) { return dot(a, b
 // rms-normalized vectors, as in the reference engine: dot(k / rms(k), mean / rms(mean)) / dk.
 template <typename KF, typename VF>
 static void append_state(const llama_lod_params & P, int dk, int dv, lod_head & h, int64_t p0, int64_t p1,
-                         int64_t context_length, KF key, VF val, const int32_t * hint = nullptr, int64_t hint_stride = 1) {
+                         int64_t context_length, KF key, VF val, const int32_t * hint = nullptr, int64_t hint_stride = 1,
+                         std::vector<int32_t> * dirty = nullptr) {
     auto new_region = [&](int64_t p) {
+        if (dirty) {
+            dirty->push_back(h.n_regions());
+        }
         const float * k = key(p);
         h.ksum.insert(h.ksum.end(), k, k + dk);
         for (int d = 0; d < dk; ++d) {
@@ -616,6 +631,13 @@ static void append_state(const llama_lod_params & P, int dk, int dv, lod_head & 
         for (int d = 0; d < dv; ++d) { vs[d] += v[d]; }
         h.count[r] += 1.0f;
         h.members[r].push_back((int32_t) (p0 + i));
+        if (dirty) {
+            dirty->push_back(r);
+        }
+    }
+    if (dirty) {
+        std::sort(dirty->begin(), dirty->end());
+        dirty->erase(std::unique(dirty->begin(), dirty->end()), dirty->end());
     }
 }
 
@@ -632,6 +654,7 @@ static void refresh_kvar(lod_head & hs, int dk) {
 }
 
 void llama_lod::begin_ubatch(const llama_ubatch & ubatch) {
+    pimpl->wait();
     // multi-section (M-RoPE) positions: the first n_tokens entries are the sequential positions
     GGML_ASSERT(ubatch.n_seqs_unq <= 1 && "LoD: one sequence per context");
     const int64_t pos0 = ubatch.pos[0];
@@ -671,7 +694,22 @@ void llama_lod::begin_ubatch(const llama_ubatch & ubatch) {
             }
             pimpl->n_written = pos0 + ubatch.n_tokens;
         }
-        update_gpu();
+        if (pimpl->ring_idx) {
+            const int64_t n = ubatch.n_tokens;
+            GGML_ASSERT(n <= pimpl->ring_idx->ne[0]);
+            std::vector<int32_t> idx(n);
+            for (int64_t i = 0; i < n; ++i) {
+                idx[i] = (int32_t) ((pos0 + i) % pimpl->W);
+            }
+            ggml_backend_tensor_set(pimpl->ring_idx, idx.data(), 0, n * sizeof(int32_t));
+        }
+        if (params.prefill_dense && ubatch.n_tokens >= 16) {
+            // this ubatch uses dense attention: nothing reads the regions until the next ubatch starts
+            pimpl->async_update = true;
+            pimpl->updater = std::thread([this]() { update_gpu(); });
+        } else {
+            update_gpu();
+        }
         if (pimpl->slots > 0) {
             if (ubatch.n_tokens > 1) {
                 pimpl->cache_pos = pos0 + ubatch.n_tokens;
@@ -723,9 +761,10 @@ static void lod_rows_to_float(const uint8_t * raw, int64_t cnt, int nkv, int d, 
 }
 
 // upload the region state of KV head h: mean keys, transposed mean values, key variance, CSR members
-static void lod_upload_head(const lod_gpu_layer & G, int h, const lod_head & hs, int64_t R_max, int dk, int dv, int64_t n_ctx) {
+static void lod_upload_head(const lod_gpu_layer & G, int h, const lod_head & hs, int64_t R_max, int dk, int dv, int64_t n_ctx, bool tables = true) {
             const int R = hs.n_regions();
             GGML_ASSERT(R <= R_max);
+            if (tables) {
             std::vector<float>       f32((size_t) R * std::max(dk, dv));
             std::vector<ggml_fp16_t> f16(f32.size());
             for (int r = 0; r < R; ++r) {
@@ -748,6 +787,7 @@ static void lod_upload_head(const lod_gpu_layer & G, int h, const lod_head & hs,
                     f16[i] = ggml_fp32_to_fp16(std::min(hs.kvar[i], 65504.0f));
                 }
                 ggml_backend_tensor_set(G.kvar, f16.data(), (size_t) h * G.kvar->nb[2], (size_t) R * dk * sizeof(ggml_fp16_t));
+            }
             }
             // CSR: offsets [R_max + 1] (padded with the total), then the members
             std::vector<int32_t> meta(R_max + 1, 0);
@@ -996,13 +1036,22 @@ void llama_lod::update_gpu() {
         const int64_t cnt   = target + 1 - first;
         std::vector<std::vector<float>>   kf(n_layer), vf(n_layer);
         std::vector<std::vector<uint8_t>> kraw(n_layer), vraw(n_layer);
+        std::vector<const uint8_t *>      kp(n_layer), vp(n_layer);
         for (int il : todo) {
             auto & G = pimpl->gpu_layers[il];
             GGML_ASSERT(G.host.coverage + 1 == first);
-            kraw[il].resize(cnt * G.k_nb2);
-            vraw[il].resize(cnt * G.v_nb2);
-            ggml_backend_tensor_get(G.k_src, kraw[il].data(), G.k_offs + first * G.k_nb2, cnt * G.k_nb2);
-            ggml_backend_tensor_get(G.v_src, vraw[il].data(), G.v_offs + first * G.v_nb2, cnt * G.v_nb2);
+            if (ggml_backend_buffer_is_host(G.k_src->buffer) && ggml_backend_buffer_is_host(G.v_src->buffer)) {
+                // kv=host: read the rows in place
+                kp[il] = (const uint8_t *) G.k_src->data + G.k_offs + first * G.k_nb2;
+                vp[il] = (const uint8_t *) G.v_src->data + G.v_offs + first * G.v_nb2;
+            } else {
+                kraw[il].resize(cnt * G.k_nb2);
+                vraw[il].resize(cnt * G.v_nb2);
+                ggml_backend_tensor_get(G.k_src, kraw[il].data(), G.k_offs + first * G.k_nb2, cnt * G.k_nb2);
+                ggml_backend_tensor_get(G.v_src, vraw[il].data(), G.v_offs + first * G.v_nb2, cnt * G.v_nb2);
+                kp[il] = kraw[il].data();
+                vp[il] = vraw[il].data();
+            }
             for (int kv = 0; kv < 2; ++kv) {
                 ggml_backend_buffer_t & arch = kv == 0 ? G.ak : G.av;
                 if (G.host_buft && !arch) {
@@ -1015,16 +1064,16 @@ void llama_lod::update_gpu() {
             const int il = todo[j / 2];
             const bool isv = j % 2 == 1;
             auto & G = pimpl->gpu_layers[il];
-            const std::vector<uint8_t> & raw = isv ? vraw[il] : kraw[il];
+            const uint8_t * raw = isv ? vp[il] : kp[il];
             const size_t nb1 = isv ? G.v_nb1 : G.k_nb1, nb2 = isv ? G.v_nb2 : G.k_nb2;
             const ggml_type type = isv ? G.v_type : G.k_type;
             const int d = isv ? dv : dk;
             if (G.host_buft) {
-                std::memcpy((uint8_t *) ggml_backend_buffer_get_base(isv ? G.av : G.ak) + first * nb2, raw.data(), cnt * nb2);
+                std::memcpy((uint8_t *) ggml_backend_buffer_get_base(isv ? G.av : G.ak) + first * nb2, raw, cnt * nb2);
             }
             std::vector<float> & out = isv ? vf[il] : kf[il];
             out.resize((size_t) cnt * nkv * d);
-            lod_rows_to_float(raw.data(), cnt, nkv, d, nb1, nb2, type, out.data());
+            lod_rows_to_float(raw, cnt, nkv, d, nb1, nb2, type, out.data());
         });
 
         // best existing region of every new key, on the GPU: argmax_r rms_norm(mean_r) . rms_norm(k)
@@ -1043,10 +1092,19 @@ void llama_lod::update_gpu() {
             ggml_context * sctx = ggml_init(ip);
             ggml_cgraph * gf = ggml_new_graph_custom(sctx, n_nodes, false);
             std::vector<ggml_tensor *> ins(n_layer, nullptr), outs(n_layer, nullptr);
+            // kv=host: the new keys are still in the VRAM ring
+            const bool from_ring = pimpl->W > 0 && pos0 - first <= pimpl->W && !pimpl->async_update; // async: the next ubatch writes the ring
+            ggml_tensor * ring_rows = nullptr;
+            if (from_ring) {
+                ring_rows = ggml_new_tensor_1d(sctx, GGML_TYPE_I32, cnt);
+                ggml_set_input(ring_rows);
+            }
             for (int il : todo) {
                 auto & G = pimpl->gpu_layers[il];
                 ggml_tensor * kn;
-                if (ggml_backend_buffer_is_host(G.k_src->buffer)) {
+                if (from_ring) {
+                    kn = ggml_reshape_3d(sctx, ggml_get_rows(sctx, G.ring_k, ring_rows), dk, nkv, cnt);
+                } else if (ggml_backend_buffer_is_host(G.k_src->buffer)) {
                     kn = ggml_new_tensor_3d(sctx, GGML_TYPE_F32, dk, nkv, cnt);
                     ggml_set_input(kn);
                     ins[il] = kn;
@@ -1065,6 +1123,13 @@ void llama_lod::update_gpu() {
                 outs[il] = am;
             }
             if (ggml_gallocr_alloc_graph(pimpl->salloc, gf)) {
+                if (ring_rows) {
+                    std::vector<int32_t> rr(cnt);
+                    for (int64_t i = 0; i < cnt; ++i) {
+                        rr[i] = (int32_t) ((first + i) % pimpl->W);
+                    }
+                    ggml_backend_tensor_set(ring_rows, rr.data(), 0, rr.size() * sizeof(int32_t));
+                }
                 for (int il : todo) {
                     if (ins[il]) {
                         ggml_backend_tensor_set(ins[il], kf[il].data(), 0, ggml_nbytes(ins[il]));
@@ -1093,6 +1158,11 @@ void llama_lod::update_gpu() {
                 jobs.push_back({ il, h });
             }
         }
+        // the changed regions' rows (mean key, mean value, key variance) go to the GPU tables with one scatter
+        // op per layer; without a GPU backend for small graphs every head uploads its whole tables
+        const bool scatter = pimpl->sbk != nullptr && dk == dv;
+        std::vector<std::vector<int32_t>> dirty(jobs.size());
+        std::vector<std::vector<ggml_fp16_t>> packed(jobs.size());
         parallel_for(jobs.size(), [&](size_t j) {
             const int il = jobs[j].first, h = jobs[j].second;
             auto & G = pimpl->gpu_layers[il];
@@ -1102,13 +1172,84 @@ void llama_lod::update_gpu() {
             append_state(params, dk, dv, hs, first, target + 1, pos0 + 1,
                 [&](int64_t p) { return kb + ((size_t) (p - first) * nkv + h) * dk; },
                 [&](int64_t p) { return vb + ((size_t) (p - first) * nkv + h) * dv; },
-                use_hint ? hint[il].data() + (size_t) h * cnt : nullptr, 1);
-            if (params.summary != 0) {
-                refresh_kvar(hs, dk);
+                use_hint ? hint[il].data() + (size_t) h * cnt : nullptr, 1, &dirty[j]);
+            if (!scatter) {
+                if (params.summary != 0) {
+                    refresh_kvar(hs, dk);
+                }
+                lod_upload_head(G, h, hs, R_max, dk, dv, pimpl->n_ctx);
+                return;
             }
-
-            lod_upload_head(G, h, hs, R_max, dk, dv, pimpl->n_ctx);
+            hs.kvar.resize((size_t) hs.n_regions() * dk);
+            auto & out = packed[j];
+            out.resize(dirty[j].size() * 3 * dk);
+            for (size_t i = 0; i < dirty[j].size(); ++i) {
+                const int r = dirty[j][i];
+                const float inv = 1.0f / hs.count[r];
+                ggml_fp16_t * o = out.data() + i * 3 * dk;
+                for (int d = 0; d < dk; ++d) {
+                    const float mu = hs.ksum[(size_t) r * dk + d] * inv;
+                    const float var = std::max(0.0f, hs.ksq[(size_t) r * dk + d] * inv - mu * mu);
+                    hs.kvar[(size_t) r * dk + d] = var;
+                    o[d]          = ggml_fp32_to_fp16(mu);
+                    o[dk + d]     = ggml_fp32_to_fp16(hs.vsum[(size_t) r * dv + d] * inv);
+                    o[2 * dk + d] = ggml_fp32_to_fp16(std::min(var, 65504.0f));
+                }
+            }
+            lod_upload_head(G, h, hs, R_max, dk, dv, pimpl->n_ctx, false);
         });
+        if (scatter) {
+            const size_t n_nodes = 8 * todo.size() + 16;
+            ggml_init_params ip = { ggml_tensor_overhead() * n_nodes + ggml_graph_overhead_custom(n_nodes, false), nullptr, true };
+            ggml_context * sctx = ggml_init(ip);
+            ggml_cgraph * gf = ggml_new_graph_custom(sctx, n_nodes, false);
+            std::vector<ggml_tensor *> rows(n_layer, nullptr), idx(n_layer, nullptr);
+            std::vector<int64_t> n_rows(n_layer, 0);
+            for (size_t j = 0; j < jobs.size(); ++j) {
+                n_rows[jobs[j].first] += (int64_t) dirty[j].size();
+            }
+            for (int il : todo) {
+                auto & G = pimpl->gpu_layers[il];
+                const int64_t n = std::max<int64_t>(1, n_rows[il]);
+                rows[il] = ggml_new_tensor_2d(sctx, GGML_TYPE_F16, 3 * dk, n);
+                idx[il]  = ggml_new_tensor_1d(sctx, GGML_TYPE_I32, n_rows[il]);
+                ggml_set_input(rows[il]);
+                ggml_set_input(idx[il]);
+                ggml_tensor * args[] = { G.kc, G.vct, G.kvar, rows[il], idx[il] };
+                ggml_tensor * op = ggml_custom_4d(sctx, GGML_TYPE_F32, 1, 1, 1, 1, args, 5, nullptr, 1, (void *) "ggml_internal_lod_scatter");
+                ggml_build_forward_expand(gf, op);
+            }
+            bool ok = ggml_gallocr_alloc_graph(pimpl->salloc, gf);
+            if (ok) {
+                std::vector<int32_t>     ids;
+                std::vector<ggml_fp16_t> buf;
+                for (int il : todo) {
+                    ids.clear();
+                    buf.clear();
+                    for (size_t j = 0; j < jobs.size(); ++j) {
+                        if (jobs[j].first != il) {
+                            continue;
+                        }
+                        for (int32_t r : dirty[j]) {
+                            ids.push_back((int32_t) (jobs[j].second * R_max + r));
+                        }
+                        buf.insert(buf.end(), packed[j].begin(), packed[j].end());
+                    }
+                    if (!ids.empty()) {
+                        ggml_backend_tensor_set(rows[il], buf.data(), 0, buf.size() * sizeof(ggml_fp16_t));
+                        ggml_backend_tensor_set(idx[il], ids.data(), 0, ids.size() * sizeof(int32_t));
+                    }
+                }
+                ok = ggml_backend_graph_compute(pimpl->sbk, gf) == GGML_STATUS_SUCCESS;
+            }
+            ggml_free(sctx);
+            if (!ok) {
+                parallel_for(jobs.size(), [&](size_t j) {
+                    auto & G = pimpl->gpu_layers[jobs[j].first];
+                    lod_upload_head(G, jobs[j].second, G.host.heads[jobs[j].second], R_max, dk, dv, pimpl->n_ctx);
+                });
+            }
+        }
         for (int il : todo) {
             pimpl->gpu_layers[il].host.coverage = target;
         }
@@ -1156,14 +1297,6 @@ void llama_lod::update_gpu() {
         std::memcpy(dyn + 4, &pk, sizeof(pk));
         std::memcpy(dyn + 6, &pv, sizeof(pv));
         ggml_backend_tensor_set(G.dyn, dyn, 0, sizeof(dyn));
-    }
-    if (pimpl->ring_idx) {
-        GGML_ASSERT(n <= pimpl->ring_idx->ne[0]);
-        std::vector<int32_t> idx(n);
-        for (int64_t i = 0; i < n; ++i) {
-            idx[i] = (int32_t) ((pos0 + i) % pimpl->W);
-        }
-        ggml_backend_tensor_set(pimpl->ring_idx, idx.data(), 0, n * sizeof(int32_t));
     }
 }
 
@@ -1547,6 +1680,7 @@ bool llama_lod::skip_store(int il, int64_t n_tokens) const {
 }
 
 void llama_lod::flush() {
+    pimpl->wait();
     if (!use_gpu || !params.kv) {
         return;
     }
