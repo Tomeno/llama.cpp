@@ -14,6 +14,9 @@
 //           W == 0: k/v are the full cache; opened members are read from the host rows if there are any
 //           W >  0: k/v are a ring of the last W positions (row p % W); older positions come from the host rows
 //           (the whole cache lives there, kv=host)
+//           then (kv=host with a VRAM cache, else 0) a 64-bit pointer to the cache table I32 [3*R_max, n_kv_head]
+//           (per region: arena slot of its first cached member, cached member count, open count), a 64-bit
+//           pointer to the arena (per kv head: slots of K row + V row), the slots per kv head, and the slot bytes
 //   7, 8    the K/V cache stores of this ubatch (ordering only); with a ring (W > 0) and no host pointers:
 //           the full K/V cache views (in VRAM, same row layout), read for positions outside the ring
 // dst F32 [row, n_q, H], row = lod_attn_row(R_max, D, n_split) (see below), per (token, head):
@@ -427,6 +430,14 @@ static __global__ void __launch_bounds__(LOD_NT) lod_union_kernel(
         n_u = n;
     }
     __syncthreads();
+    unsigned long long ctp;
+    memcpy(&ctp, dyn + 10, sizeof(ctp));
+    if (ctp) {
+        int32_t * hits = (int32_t *) ctp + (int64_t) kvh*3*p.R_max + 2*p.R_max;
+        for (int j = tid; j < n_u; j += LOD_NT) {
+            atomicAdd(&hits[u_ids[j]], 1);
+        }
+    }
     for (int g = 0; g < G; ++g) {
         int32_t * sel = (int32_t *) (dst + ((int64_t) (kvh*G + g)*p.n_q + t)*p.row + p.off_sel);
         for (int j = tid; j < n_u; j += LOD_NT) {
@@ -625,8 +636,16 @@ static __global__ void __launch_bounds__(LOD_X_NT) lod_gexact_kernel(
     __shared__ float q_s[LOD_GMAX][D];
     __shared__ int   s_ids[LOD_MAXSEL];
     __shared__ int   s_pre[LOD_MAXSEL + 1];
+    __shared__ int   s_cs[LOD_MAXSEL], s_cn[LOD_MAXSEL]; // VRAM cache: first slot and cached members of each region
     __shared__ float w_m[LOD_X_NW][LOD_GMAX], w_s[LOD_X_NW][LOD_GMAX];
     __shared__ float w_acc[LOD_X_NW][D];
+
+    unsigned long long ctp, arp;
+    memcpy(&ctp, dyn + 10, sizeof(ctp));
+    memcpy(&arp, dyn + 12, sizeof(arp));
+    const int32_t * ctab = ctp ? (const int32_t *) ctp + (int64_t) kvh*3*p.R_max : nullptr;
+    const int64_t slot_b = dyn[15];
+    const char * arena = arp ? (const char *) arp + (int64_t) kvh*dyn[14]*slot_b : nullptr;
 
     for (int i = tid; i < G*D; i += LOD_X_NT) {
         const int g = i / D, d = i % D;
@@ -634,7 +653,10 @@ static __global__ void __launch_bounds__(LOD_X_NT) lod_gexact_kernel(
     }
     const int n_open = pi.dense ? 0 : sel[0];
     for (int j = tid; j < n_open; j += LOD_X_NT) {
-        s_ids[j] = offs[sel[4 + j]];
+        const int r = sel[4 + j];
+        s_ids[j] = offs[r];
+        s_cs[j]  = ctab ? ctab[r] : 0;
+        s_cn[j]  = ctab ? ctab[p.R_max + r] : 0;
     }
     for (int j = tid; j <= n_open; j += LOD_X_NT) {
         s_pre[j] = sel[4 + LOD_MAXSEL + j];
@@ -668,10 +690,12 @@ static __global__ void __launch_bounds__(LOD_X_NT) lod_gexact_kernel(
     for (int64_t base = b + (int64_t) warp*LOD_GILP; base < e; base += (int64_t) LOD_X_NW*LOD_GILP) {
         int64_t ps[LOD_GILP];
         bool    arch[LOD_GILP];
+        int     slot[LOD_GILP];
 #pragma unroll
         for (int j = 0; j < LOD_GILP; ++j) {
             const int64_t i = base + j;
             arch[j] = false;
+            slot[j] = -1;
             if (i >= e) {
                 ps[j] = -1;
             } else if (i < n_loc) {
@@ -679,8 +703,12 @@ static __global__ void __launch_bounds__(LOD_X_NT) lod_gexact_kernel(
             } else {
                 const int64_t li = i - n_loc;
                 while (cur + 1 < n_open && li >= s_pre[cur + 1]) { cur++; }
-                ps[j] = mem[s_ids[cur] + (li - s_pre[cur])];
+                const int jr = (int) (li - s_pre[cur]);
+                ps[j] = mem[s_ids[cur] + jr];
                 arch[j] = true;
+                if (jr < s_cn[cur]) {
+                    slot[j] = s_cs[cur] + jr;
+                }
             }
         }
         float kr[LOD_GILP][DL], vr[LOD_GILP][DL];
@@ -689,7 +717,10 @@ static __global__ void __launch_bounds__(LOD_X_NT) lod_gexact_kernel(
             const int64_t pj = ps[j] < 0 ? (W > 0 ? ring_lo + W - 1 : 0) : ps[j];
             const char * krow;
             const char * vrow;
-            if (W > 0) {
+            if (slot[j] >= 0) {
+                krow = arena + (int64_t) slot[j]*slot_b;
+                vrow = krow + p.nbk1;
+            } else if (W > 0) {
                 const bool in_ring = pj >= ring_lo;
                 krow = in_ring ? kbase + (pj % W)*p.nbk2 : kmem + pj*p.nbk2;
                 vrow = in_ring ? vbase + (pj % W)*p.nbv2 : vmem + pj*p.nbv2;

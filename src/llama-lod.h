@@ -81,6 +81,10 @@ struct llama_lod_params {
     // constructor); the GPU keeps a ring of the most recent positions (written from k_cur/v_cur) and
     // reads older positions zero-copy
     int32_t     kv             = 0;
+    // gpu, kv=host with group_union: MiB of VRAM that cache the members of the most often opened regions
+    // (refreshed from the host cache every cache_every decoded tokens; 0: off)
+    int32_t     cache          = 0;
+    int32_t     cache_every    = 256;
     // layers using LoD (the others keep dense attention), e.g. "layers=0-9:20-21"; empty: all
     std::vector<std::pair<int, int>> layers;
     // per-layer route_count overrides, e.g. "rc_layers=0-21/32:22-43/8" (gpu implementation)
@@ -139,6 +143,10 @@ struct llama_lod {
     // called by llama_context before the graph of each ubatch is built (GPU: after the backends are synchronized);
     // the GPU implementation updates and uploads the region state here
     void begin_ubatch(const llama_ubatch & ubatch);
+
+private:
+    void refresh_cache();
+public:
 
     // builds the attention of layer il; q: [dk, n_head, n_tokens], k/v: the layer's KV cache
     // views; k_cpy/v_cpy: the nodes that store the ubatch into the cache (for ordering).

@@ -127,6 +127,7 @@ corrected mass. Further keys:
 | `rc_layers=a-b/N:c-d/M` | per-layer `route_count` (gpu) |
 | `archive=gpu\|host` | host: decode reads opened members from a pinned host copy of the archive, zero-copy over PCIe (a prototype of the CPU/GPU split; the KV cache in VRAM is still complete) |
 | `kv=gpu\|host` | host: the KV cache of the LoD layers lives in pinned host memory; a VRAM ring holds the last 4096 positions; decode reads older positions zero-copy, prompt ubatches get the cache copied by the scheduler |
+| `cache=MiB`, `cache_every=N` | gpu, `kv=host` + `group_union=1`: a VRAM cache of the members of the most often opened regions (decayed open counts per layer and KV head); refreshed from the host cache after 16, 32, ... decoded tokens, then every `cache_every` (256); decode reads cached members from VRAM, the rest zero-copy |
 | `prefill=lod\|dense` | dense: ubatches of 16+ tokens use dense attention (exact prompt, LoD decode); the regions are still built |
 | `tile=0` | prompt ubatches use the per-query exact kernel (gpu) |
 | `route_gamma=g` | gamma of the summary correction used for routing (default: `summary_gamma`); e.g. `summary_gamma=1.0,route_gamma=0.5` |
