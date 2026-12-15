@@ -514,3 +514,30 @@ Per call at 32K (KV in VRAM): group exact 117 -> 59 us, union 18 -> 7 us, combin
 Accuracy checks (`llama-lod-kld`, wikitext, Nanbeige 5-8K): tensor-core group exact vs scalar, median KL 0.00372 vs 0.00364; in-op summaries and scores vs mul_mat, 0.00306 vs 0.00298; LoD prompt processing (`-ub 256`) is bit-identical to the previous build. Qwen3.5-0.8B decode: mean KL 0.00126 vs 0.00132. With F16 KV, decode with and without the VRAM cache gives identical tokens over 1500 tokens.
 
 Not kept: more blocks or splits for the exact kernel (slower), minimum-blocks launch bounds (no gain or spills), `__match_any_sync` histograms in the route kernel (22 -> 34 us), Q8_0 tables through ggml `mul_mat` (55 us per call vs 21 us F16).
+
+## Prompt speed work (2026-12-15, Nanbeige4.3-3B, Qwen3.5-0.8B)
+
+Dense prompt processing is compute-bound flash attention (0.8B at 96K: ~36 TFLOPS, KV type and ubatch size change nothing), so the gain has to come from LoD prompt processing (`prefill=lod`), which was 6x slower than dense at 32K on the 0.8B (1803 vs 10781 t/s) and 2.2x slower on Nanbeige (310 vs 693).
+
+Changes (fused prompt path, ubatches >= 16 tokens, Ampere+):
+- Opened members on tensor cores (`lod_mtile_kernel`): 16 or 32 consecutive queries x the query heads of a KV head walk the union of their opened regions; a key counts for a query only if its own region set has it. K/V rows are gathered with 8-byte `cp.async` one chunk ahead (head size <= 128).
+- No score tensors: `lod_psel_kernel` scores the regions from the tables on tensor cores and keeps each row's top K in shared memory (thresholds in registers); `lod_psum_kernel` scores them again and adds the closed summaries flash-style. This removes the `[R_max, n_q, H]` F32 score tensors (~1.2 GB each per layer at 32K), the F16/F32 conversions, the route kernel and the summary `mul_mat`.
+- `tile_union=1`: every query of a tile attends exactly the tile's whole union (same cost). `prefill_route=N`: route count of prompt ubatches.
+- The VRAM cache (`cache=MiB`) counts opens in decode only: prompt counts kept the prompt's regions cached during decode (256K decode 19.2 -> 25.2 t/s).
+
+KL (`llama-lod-kld`, wikitext, Qwen3.5-0.8B 16K, `-ub 2048`): old path 0.00195, fused path 0.00191, fused + `tile_union=1` 0.00122, `tile_union=1,prefill_route=8` 0.00192, `prefill_route=8` without the union 0.00332. Decode (`-ub 1`) and `group_union=0` prompts are bit-identical to bin-v15.
+
+Members kernel load vs compute (0.8B, 96K, last ubatch, 6 layers): full 119 ms, loads only 81 ms, compute only ~12 ms. Head size 256 forces Q into shared memory and one 4-warp block per SM, so the fused kernels gain less there.
+
+Whole-prompt time, Nanbeige, one passkey prompt per depth (`llama-lod-gen`, all answers correct, Q8_0 KV, `table_q8=1`):
+
+| depth | setting | `prefill=dense` (bin-v15) | LoD prompt, `tile_union=1,prefill_route=8` (bin-v16/v18) | decode t/s v15 / v18 |
+|---|---|---|---|---|
+| 32K | KV in VRAM | 30.5 s | 32.2 s | 40.2 / 40.5 (F16 tables) |
+| 64K | KV in RAM, `cache=5000` | 103.7 s | 82.5 s | 36.2 / 34.6 (F16 tables) |
+| 128K | KV in RAM, `cache=5000` | 371.2 s | 219.8 s | 32.3 / 32.0 |
+| 256K | KV in RAM, `cache=2500` | 1269.8 s | 610.5 s | 24.6 / 25.2 |
+
+Last 2048-token ubatch at 32K depth (Nanbeige, KV in VRAM): dense flash attention 2270 ms; LoD attention 2750 ms before, now ~1840 ms (members 715, select 344, summaries 361, sink/local tile 154, combine + union 76). A 32-query tile walks 10-18K keys at 32K (routing favours large regions), so the members kernel is the largest part.
+
+Not kept: raw-row staging without async copies (slower: 202 vs 119 ms on the 0.8B), `__launch_bounds__(512)` for 32-query tiles (register spills, 5x slower).
