@@ -273,7 +273,8 @@ struct lod_gpu_layer {
     ggml_tensor * ctab  = nullptr; // I32 [3*R_max, n_kv_head]: first slot, cached members, open count of each region
     ggml_tensor * arena = nullptr; // I8 [n_kv_head * slots * slot_bytes]: K row + V row per slot
     std::vector<std::vector<float>>                score;  // per kv head: decayed open count of each region
-    std::vector<std::vector<std::pair<int, int>>> cached; // per kv head: (region, cached members) in slot order
+    struct cslot { int r, n, s; }; // region, cached members, first slot
+    std::vector<std::vector<cslot>> cached; // per kv head
 };
 
 struct llama_lod::impl {
@@ -1006,6 +1007,14 @@ void llama_lod::rebalance_gpu() {
             lod_upload_head(G, (int) h, hs, R_max, dk, dv, pimpl->n_ctx);
         });
     }
+    // the member lists changed: the VRAM cache starts over
+    for (auto & G : pimpl->gpu_layers) {
+        if (G.ctab) {
+            for (auto & v : G.cached) { v.clear(); }
+            std::vector<int32_t> zero(ggml_nelements(G.ctab), 0);
+            ggml_backend_tensor_set(G.ctab, zero.data(), 0, ggml_nbytes(G.ctab));
+        }
+    }
     pimpl->rebalanced_cov = cov_done;
     pimpl->t_rebalance += ggml_time_us() - t0;
     if (params.stats) {
@@ -1269,10 +1278,10 @@ void llama_lod::update_gpu() {
 
         int64_t t2 = ggml_time_us();
         pimpl->t_assign += t2 - t1;
-        if (params.stats && pimpl->n_update % 16 == 0) {
-            LLAMA_LOG_INFO("%s: LoD gpu: pos %lld, R %d, %lld updates, host time fetch %.1f ms, regions + upload %.1f ms\n",
+        if (params.stats && (pimpl->n_update % 16 == 0 || t2 - t0 > 20000)) {
+            LLAMA_LOG_INFO("%s: LoD gpu: pos %lld, R %d, %lld updates, host time fetch %.1f ms, regions + upload %.1f ms (this one %.1f + %.1f ms)\n",
                            __func__, (long long) pos0, pimpl->gpu_layers[todo[0]].host.heads[0].n_regions(), (long long) pimpl->n_update,
-                           pimpl->t_fetch / 1e3, pimpl->t_assign / 1e3);
+                           pimpl->t_fetch / 1e3, pimpl->t_assign / 1e3, (t1 - t0) / 1e3, (t2 - t1) / 1e3);
         }
         const int64_t cov = pimpl->gpu_layers[todo[0]].host.coverage;
         if (params.rebalance > 0 && cov >= params.rebalance_min && cov >= (int64_t) ((1.0f + params.rebalance_grow) * pimpl->rebalanced_cov)) {
@@ -1612,21 +1621,23 @@ ggml_tensor * llama_lod::build_attn(ggml_context * ctx, ggml_tensor * q, ggml_te
 }
 
 // VRAM cache: rank the regions of every (layer, kv head) by their decayed open count, fill the slots in that
-// order and copy the members of the regions whose cached part changed from the host cache
+// rank the regions by decayed open counts; the cached regions that stay keep their slots, the new ones go to free
+// slot ranges (first fit) and their rows are copied from the host cache on the GPU
 void llama_lod::refresh_cache() {
+    const int64_t t0 = ggml_time_us();
     const int nkv = n_head_kv;
-    const int64_t R_max = pimpl->R_max, B = pimpl->slots, SB = pimpl->slot_b;
+    const int64_t R_max = pimpl->R_max, B = pimpl->slots;
     std::vector<int> todo;
     for (int il = 0; il < n_layer; ++il) {
         if (pimpl->gpu_layers[il].ctab && pimpl->gpu_layers[il].k_src) {
             todo.push_back(il);
         }
     }
+    std::vector<std::vector<int32_t>> fills(todo.size()); // (kv head, slot, position) triplets
     lod_parallel_for(todo.size(), [&](size_t j) {
         auto & G = pimpl->gpu_layers[todo[j]];
         std::vector<int32_t> tab((size_t) 3 * R_max * nkv);
         ggml_backend_tensor_get(G.ctab, tab.data(), 0, tab.size() * sizeof(int32_t));
-        std::vector<uint8_t> buf;
         for (int h = 0; h < nkv; ++h) {
             const lod_head & hs = G.host.heads[h];
             const int R = hs.n_regions();
@@ -1644,50 +1655,107 @@ void llama_lod::refresh_cache() {
                 }
             }
             std::sort(order.begin(), order.end(), [&](int a, int b) { return score[a] > score[b] || (score[a] == score[b] && a < b); });
-            std::vector<std::pair<int, int>> want;
-            int64_t used = 0, grown = 0;
+            std::vector<char> want(R, 0);
+            int64_t used = 0;
             for (int r : order) {
                 const int n = (int) hs.members[r].size();
-                if (used + n > B) {
+                if (used + n <= B) {
+                    want[r] = 1;
+                    used += n;
+                }
+            }
+            // keep the wanted cached regions that did not grow much
+            auto & old = G.cached[h];
+            std::vector<lod_gpu_layer::cslot> keep;
+            std::vector<char> kept(R, 0);
+            for (const auto & c : old) {
+                if (c.r < R && want[c.r] && 2 * c.n >= (int) hs.members[c.r].size()) {
+                    keep.push_back(c);
+                    kept[c.r] = 1;
+                }
+            }
+            std::sort(keep.begin(), keep.end(), [](const auto & a, const auto & b) { return a.s < b.s; });
+            std::vector<std::pair<int64_t, int64_t>> gaps; // free slot ranges [a, b)
+            int64_t at = 0;
+            for (const auto & c : keep) {
+                if (c.s > at) { gaps.push_back({ at, c.s }); }
+                at = c.s + c.n;
+            }
+            if (B > at) { gaps.push_back({ at, B }); }
+            auto & fl = fills[j];
+            for (int r : order) {
+                if (!want[r] || kept[r]) {
                     continue;
                 }
-                want.push_back({ r, n });
-                used += n;
-            }
-            // keep the cached rows while the set of regions is the same and few members were added
-            auto & old = G.cached[h];
-            bool same = old.size() == want.size();
-            for (size_t i = 0; same && i < want.size(); ++i) {
-                same = old[i].first == want[i].first;
-                grown += want[i].second - old[i].second;
-            }
-            if (!same || grown > B / 8) {
-                buf.resize((size_t) used * SB);
-                const size_t kb = G.k_nb1, vb = G.v_nb1;
-                size_t o = 0;
-                for (const auto & w : want) {
-                    for (int i = 0; i < w.second; ++i) {
-                        const int64_t pos = hs.members[w.first][i];
-                        std::memcpy(buf.data() + o,      (const char *) G.k_src->data + G.k_offs + pos * G.k_nb2 + h * kb, kb);
-                        std::memcpy(buf.data() + o + kb, (const char *) G.v_src->data + G.v_offs + pos * G.v_nb2 + h * vb, vb);
-                        o += SB;
+                const int n = (int) hs.members[r].size();
+                for (auto & g : gaps) {
+                    if (g.second - g.first >= n) {
+                        keep.push_back({ r, n, (int) g.first });
+                        for (int i = 0; i < n; ++i) {
+                            fl.push_back(h);
+                            fl.push_back((int32_t) (g.first + i));
+                            fl.push_back(hs.members[r][i]);
+                        }
+                        g.first += n;
+                        break;
                     }
                 }
-                if (used > 0) {
-                    ggml_backend_tensor_set(G.arena, buf.data(), (size_t) h * B * SB, (size_t) used * SB);
-                }
-                old = want;
             }
+            old = keep;
             std::fill(slot, slot + 3 * R_max, 0);
-            int s0 = 0;
             for (const auto & c : old) {
-                slot[c.first] = s0;
-                cn[c.first]   = c.second;
-                s0 += c.second;
+                slot[c.r] = c.s;
+                cn[c.r]   = c.n;
             }
         }
         ggml_backend_tensor_set(G.ctab, tab.data(), 0, tab.size() * sizeof(int32_t));
     });
+
+    int64_t n_rows = 0;
+    for (const auto & f : fills) { n_rows += (int64_t) f.size() / 3; }
+    if (n_rows > 0) {
+        const size_t n_nodes = 2 * todo.size() + 16;
+        ggml_init_params ip = { ggml_tensor_overhead() * n_nodes + ggml_graph_overhead_custom(n_nodes, false), nullptr, true };
+        ggml_context * sctx = ggml_init(ip);
+        ggml_cgraph * gf = ggml_new_graph_custom(sctx, n_nodes, false);
+        std::vector<ggml_tensor *> lists(todo.size(), nullptr);
+        for (size_t j = 0; j < todo.size(); ++j) {
+            if (fills[j].empty()) {
+                continue;
+            }
+            auto & G = pimpl->gpu_layers[todo[j]];
+            lists[j] = ggml_new_tensor_2d(sctx, GGML_TYPE_I32, 3, (int64_t) fills[j].size() / 3);
+            ggml_set_input(lists[j]);
+            ggml_tensor * args[] = { G.arena, lists[j] };
+            ggml_tensor * op = ggml_custom_4d(sctx, GGML_TYPE_F32, 1, 1, 1, 1, args, 2, nullptr, 1, (void *) "ggml_internal_lod_fill");
+            int32_t * pp = op->op_params + GGML_INTERNAL_OP_PARAMS;
+            const uint64_t kh = (uint64_t) (uintptr_t) ((const char *) G.k_src->data + G.k_offs);
+            const uint64_t vh = (uint64_t) (uintptr_t) ((const char *) G.v_src->data + G.v_offs);
+            std::memcpy(pp + 0, &kh, sizeof(kh));
+            std::memcpy(pp + 2, &vh, sizeof(vh));
+            pp[4] = (int32_t) G.k_nb1;
+            pp[5] = (int32_t) G.v_nb1;
+            pp[6] = (int32_t) G.k_nb2;
+            pp[7] = (int32_t) G.v_nb2;
+            pp[8] = (int32_t) B;
+            ggml_build_forward_expand(gf, op);
+        }
+        bool ok = ggml_gallocr_alloc_graph(pimpl->salloc, gf);
+        if (ok) {
+            for (size_t j = 0; j < todo.size(); ++j) {
+                if (lists[j]) {
+                    ggml_backend_tensor_set(lists[j], fills[j].data(), 0, fills[j].size() * sizeof(int32_t));
+                }
+            }
+            ok = ggml_backend_graph_compute(pimpl->sbk, gf) == GGML_STATUS_SUCCESS;
+        }
+        ggml_free(sctx);
+        GGML_ASSERT(ok && "LoD gpu: VRAM cache fill failed");
+    }
+    if (params.stats) {
+        LLAMA_LOG_INFO("%s: LoD gpu: cache refresh %.1f ms, %.1f MiB copied\n", __func__, (ggml_time_us() - t0) / 1000.0,
+                       n_rows * (double) pimpl->slot_b / 1048576.0);
+    }
 }
 
 bool llama_lod::skip_store(int il, int64_t n_tokens) const {
