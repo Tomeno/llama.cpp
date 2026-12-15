@@ -91,6 +91,7 @@ struct lod_attn_params {
     int     tiled;    // 1: the tile kernel did the sink + local window into partial slot n_split
     int     gmma;     // 1: group exact keys on tensor cores
     int     R_max;
+    int     rw;       // length of the weights part of a dst row: R_max, or 0 with LOD_F_PSUM
     int     D;
     int     n_q;
     int     H;
@@ -2560,12 +2561,12 @@ static __global__ void __launch_bounds__(LOD_NT) lod_combine_kernel(
         if (tid < min(p.D, LOD_NT) && d0 + tid < p.D) {
             float x = 0.0f;
             for (int g = 0; g < n_grp; ++g) { x += a_s[g*min(p.D, LOD_NT) + tid]; }
-            orow[p.R_max + d0 + tid] = x * fe;
+            orow[p.rw + d0 + tid] = x * fe;
         }
         __syncthreads();
     }
     if (tid == 0) {
-        orow[p.R_max + p.D] = se * fe + sum_c;
+        orow[p.rw + p.D] = se * fe + sum_c;
     }
 }
 
@@ -2658,7 +2659,7 @@ static __global__ void lod_sumv_add_kernel(float * __restrict__ dst, const lod_a
         for (int ck = 0; ck < n_chunk; ++ck) {
             a += orow[p.off_part + (int64_t) ck*(p.D + 2) + 2 + d];
         }
-        orow[p.R_max + d] += a;
+        orow[p.rw + d] += a;
     }
 }
 
@@ -2916,7 +2917,8 @@ void ggml_cuda_internal_lod_attn(ggml_backend_cuda_context & ctx, ggml_tensor * 
     p.n_kv_head = (int) k->ne[1];
     p.meta_ne0  = meta->ne[0];
     p.row       = dst->ne[0];
-    p.off_sel   = p.R_max + p.D + 4;
+    p.rw        = (p.flags & LOD_F_PSUM) ? 0 : p.R_max;
+    p.off_sel   = p.rw + p.D + 4;
     p.off_part  = p.off_sel + LOD_SEL;
     p.nbq1 = q->nb[1]; p.nbq2 = q->nb[2];
     p.nbk1 = k->nb[1]; p.nbk2 = k->nb[2];

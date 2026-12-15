@@ -1875,9 +1875,10 @@ ggml_tensor * llama_lod::build_attn_gpu(ggml_context * ctx, ggml_tensor * q, ggm
         c  = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, G.kc, qg), R_max, n_q, H);
         cv = G.kvar ? ggml_reshape_3d(ctx, ggml_mul_mat(ctx, G.kvar, ggml_sqr(ctx, qg)), R_max, n_q, H) : nullptr;
     }
-    // row: weights [R_max], numerator [dv], denominator + pad [4], routed regions [8 + 2*512], splits x [dv + 2]
+    // row: weights [R_max] (none on the fused prompt path), numerator [dv], denominator + pad [4], routed regions [8 + 2*512], splits x [dv + 2]
     // the extra partial slot holds the tiled sink + local window
-    int64_t row = R_max + dv + 4 + (8 + 2 * 512) + (n_split + 1 + (psum ? 1 : 0)) * (dv + 2);
+    const int64_t rw = psum ? 0 : R_max; // the fused prompt path keeps no region weights in the row
+    int64_t row = rw + dv + 4 + (8 + 2 * 512) + (n_split + 1 + (psum ? 1 : 0)) * (dv + 2);
     row = (row + 3) / 4 * 4;
 
     ggml_tensor * ka = k, * va = v, * kord = k_cpy, * vord = v_cpy;
@@ -1916,8 +1917,8 @@ ggml_tensor * llama_lod::build_attn_gpu(ggml_context * ctx, ggml_tensor * q, ggm
     ggml_set_name(out, "lod_attn");
 
     // closed summaries: mean_v^T . weights, then (exact + summaries) / denominator
-    ggml_tensor * acc   = ggml_view_3d(ctx, out, dv, n_q, H, out->nb[1], out->nb[2], R_max * sizeof(float));
-    ggml_tensor * den   = ggml_view_3d(ctx, out, 1,  n_q, H, out->nb[1], out->nb[2], (R_max + dv) * sizeof(float));
+    ggml_tensor * acc   = ggml_view_3d(ctx, out, dv, n_q, H, out->nb[1], out->nb[2], rw * sizeof(float));
+    ggml_tensor * den   = ggml_view_3d(ctx, out, 1,  n_q, H, out->nb[1], out->nb[2], (rw + dv) * sizeof(float));
     if (!sumv && !psum) {
         ggml_tensor * w     = ggml_view_3d(ctx, out, R_max, n_q * n_g, n_head_kv, out->nb[1], out->nb[1] * n_q * n_g, 0);
         ggml_tensor * numer = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, G.vct, w), dv, n_q, H); // [dv, n_q, H]
