@@ -101,6 +101,7 @@ def prepare(P, a, dump: Path, il: int, dev):
         mass = torch.zeros(lg.shape[0], g, h.R, device=dev).scatter_add_(2, idx, (la - ma).exp())
         it.lmass = (mass.log() + ma).masked_fill(~it.nz[None, None], -torch.inf)
         del lg, la, mass, idx
+        it.K, it.V = it.K.cpu().pin_memory(), it.V.cpu().pin_memory()  # only fix_routing reads them
         items.append(it)
     return items
 
@@ -157,10 +158,12 @@ def fix_routing(rt, it, a):
         op = (op & (it.cnt <= 1024)[None, None]).any(1)                # [B, R]
         it.closed = ~op & it.nz[None]
         ex = it.causal & (it.local_m[None] | (it.arch_m[None] & op.gather(1, it.own.clamp_min(0)[None].expand(B, -1))))
-        lg = (it.s * torch.einsum("bgd,td->bgt", it.q, it.K)).masked_fill(~ex[:, None], -torch.inf)
+        Kd, Vd = it.K.to(sc.device, non_blocking=True), it.V.to(sc.device, non_blocking=True)
+        lg = (it.s * torch.einsum("bgd,td->bgt", it.q, Kd)).masked_fill(~ex[:, None], -torch.inf)
         me = lg.amax(-1, keepdim=True)
         w = (lg - me).exp()
-        it.me, it.se, it.ae = me.squeeze(-1), w.sum(-1), torch.einsum("bgt,td->bgd", w, it.V)
+        it.me, it.se, it.ae = me.squeeze(-1), w.sum(-1), torch.einsum("bgt,td->bgd", w, Vd)
+        del Kd, Vd, lg, w
         it.n_open = float(op.sum(1).float().mean())
 
 
