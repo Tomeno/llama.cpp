@@ -1335,11 +1335,18 @@ void llama_lod::update_gpu() {
                     ggml_tensor * kv = ggml_view_3d(sctx, const_cast<ggml_tensor *>(G.k_src), dk, nkv, cnt, G.k_nb1, G.k_nb2, G.k_offs + first * G.k_nb2);
                     kn = ggml_cast(sctx, kv, GGML_TYPE_F32);
                 }
-                ggml_tensor * knp = ggml_permute(sctx, ggml_rms_norm(sctx, kn, 1e-12f), 0, 2, 1, 3); // [dk, cnt, nkv]
-                ggml_tensor * kc  = ggml_view_3d(sctx, G.kc, dk, R_cur, nkv, G.kc->nb[1], G.kc->nb[2], 0);
-                ggml_tensor * kcn = ggml_rms_norm(sctx, ggml_cast(sctx, kc, GGML_TYPE_F32), 1e-12f);
-                ggml_tensor * sc  = ggml_mul_mat(sctx, kcn, knp);                                    // [R, cnt, nkv]
-                ggml_tensor * am  = ggml_argmax(sctx, ggml_reshape_2d(sctx, sc, R_cur, cnt * nkv)); // [cnt * nkv]
+                ggml_tensor * am;
+                if (!std::getenv("LOD_NO_ASSIGN_OP")) {
+                    ggml_tensor * args[] = { G.kc, kn };
+                    am = ggml_custom_4d(sctx, GGML_TYPE_I32, cnt * nkv, 1, 1, 1, args, 2, nullptr, 1, (void *) "ggml_internal_lod_assign");
+                    am->op_params[GGML_INTERNAL_OP_PARAMS + 0] = R_cur;
+                } else {
+                    ggml_tensor * knp = ggml_permute(sctx, ggml_rms_norm(sctx, kn, 1e-12f), 0, 2, 1, 3); // [dk, cnt, nkv]
+                    ggml_tensor * kc  = ggml_view_3d(sctx, G.kc, dk, R_cur, nkv, G.kc->nb[1], G.kc->nb[2], 0);
+                    ggml_tensor * kcn = ggml_rms_norm(sctx, ggml_cast(sctx, kc, GGML_TYPE_F32), 1e-12f);
+                    ggml_tensor * sc  = ggml_mul_mat(sctx, kcn, knp);                                    // [R, cnt, nkv]
+                    am = ggml_argmax(sctx, ggml_reshape_2d(sctx, sc, R_cur, cnt * nkv)); // [cnt * nkv]
+                }
                 ggml_set_output(am);
                 ggml_build_forward_expand(gf, am);
                 outs[il] = am;

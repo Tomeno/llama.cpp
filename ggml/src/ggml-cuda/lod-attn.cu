@@ -2,6 +2,10 @@
 #include "cp-async.cuh"
 #include "internal-ops.cuh"
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include <mma.h>
+#endif
+
 // Level-of-Detail attention: the per-(token, head) part of the GPU path of src/llama-lod.cpp.
 //
 // srcs:
@@ -3951,6 +3955,160 @@ void ggml_cuda_internal_lod_scatter(ggml_backend_cuda_context & ctx, ggml_tensor
             kvar ? (char *) kvar->data : nullptr, vrow ? (char *) vrow->data : nullptr, (const half *) rows->data, (const int32_t *) idx->data, D, R_max, kc->type == GGML_TYPE_Q8_0);
         CUDA_CHECK(cudaGetLastError());
     }
+}
+
+// best region of every new key: argmax_r rms_norm(kc_r) . k (the key norm does not change the argmax)
+// srcs: kc [D, R_max, n_kv] F16 or Q8_0, keys F32 [D, n_kv, n]; dst I32 [n * n_kv], index h*n + t; op param: regions R
+#define LOD_AS_W  8  // warps per block, 16 keys each
+#define LOD_AS_RC 64 // regions per step
+template <int D>
+static constexpr size_t lod_assign_smem() {
+    // keys [16*W][D+8] half at the start, then reused: regions [RC][D+8] half, scores [W][16][RC+4] float, 1/rms [RC] float
+    constexpr size_t a = (size_t) 16*LOD_AS_W*(D + 8)*2;
+    constexpr size_t b = (size_t) LOD_AS_RC*(D + 8)*2 + (size_t) (LOD_AS_W*16*(LOD_AS_RC + 4) + LOD_AS_RC)*4;
+    return a > b ? a : b;
+}
+
+template <int D>
+static __global__ void __launch_bounds__(LOD_AS_W*WARP_SIZE) lod_assign_kernel(const char * __restrict__ kc, const float * __restrict__ keys,
+        int32_t * __restrict__ dst, const int R, const int n, const int n_kv, const int64_t nb1, const int64_t nb2, const bool q8) {
+#if defined(LOD_MMA) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+    using namespace nvcuda;
+    constexpr int LD = D + 8, LC = LOD_AS_RC + 4, NT = LOD_AS_W*WARP_SIZE;
+    const int t0 = blockIdx.x*16*LOD_AS_W, h = blockIdx.y, tid = threadIdx.x, lane = tid % WARP_SIZE, warp = tid / WARP_SIZE;
+    extern __shared__ __align__(16) char lod_as_buf[];
+
+    // keys, rms-normalized so that F16 does not overflow, kept in registers
+    half * As = (half *) lod_as_buf;
+    for (int r = warp; r < 16*LOD_AS_W; r += LOD_AS_W) {
+        const int t = t0 + r;
+        const float * x = keys + ((int64_t) t*n_kv + h)*D;
+        float sq = 0.0f;
+        for (int d = lane; d < D; d += WARP_SIZE) { sq += t < n ? x[d]*x[d] : 0.0f; }
+        sq = warp_reduce_sum(sq);
+        const float sc = rsqrtf(fmaxf(sq / D, 1e-12f));
+        for (int d = lane; d < D; d += WARP_SIZE) { As[r*LD + d] = __float2half(t < n ? x[d]*sc : 0.0f); }
+    }
+    __syncthreads();
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a[D/16];
+#pragma unroll
+    for (int k = 0; k < D/16; ++k) {
+        wmma::load_matrix_sync(a[k], As + warp*16*LD + k*16, LD);
+    }
+    __syncthreads();
+
+    half  * Bs  = (half *) lod_as_buf;
+    float * Cs  = (float *) (Bs + LOD_AS_RC*LD);
+    float * inv = Cs + LOD_AS_W*16*LC;
+    float * Cw  = Cs + warp*16*LC;
+    float best = -INFINITY;
+    int   bidx = INT_MAX;
+    const char * kt = kc + (int64_t) h*nb2;
+    constexpr int NB = D/QK8_0; // Q8_0 blocks per row
+    for (int r0 = 0; r0 < R; r0 += LOD_AS_RC) {
+        // region rows to F16 and their sums of squares; q8: one thread per (row, block), F16: 8 values per thread
+        constexpr int PER = D/8;
+        for (int i = tid; i < LOD_AS_RC*PER; i += NT) {
+            const int rr = i / PER, part = i % PER, r = r0 + rr;
+            float sq = 0.0f;
+            half2 o[4];
+            if (r < R) {
+                if (q8) {
+                    const block_q8_0 * bq = (const block_q8_0 *) (kt + (int64_t) r*nb1) + (part*8)/QK8_0;
+                    const float dd = __half2float(bq->d);
+                    const int j0 = (part*8) % QK8_0;
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        const float x0 = dd*bq->qs[j0 + 2*e], x1 = dd*bq->qs[j0 + 2*e + 1];
+                        sq += x0*x0 + x1*x1;
+                        o[e] = __floats2half2_rn(x0, x1);
+                    }
+                } else {
+                    const int4 v = *(const int4 *) ((const half *) (kt + (int64_t) r*nb1) + part*8);
+                    const half2 * hv = (const half2 *) &v;
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        const float2 f = __half22float2(hv[e]);
+                        sq += f.x*f.x + f.y*f.y;
+                        o[e] = hv[e];
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int e = 0; e < 4; ++e) { o[e] = __floats2half2_rn(0.0f, 0.0f); }
+            }
+            *(int4 *) (Bs + rr*LD + part*8) = *(const int4 *) o;
+            // the PER threads of a row are consecutive lanes (PER divides 32)
+#pragma unroll
+            for (int off = PER/2; off > 0; off >>= 1) { sq += __shfl_xor_sync(0xffffffff, sq, off); }
+            if (part == 0) { inv[rr] = rsqrtf(fmaxf(sq / D, 1e-12f)); }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < LOD_AS_RC/16; ++j) {
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+            wmma::fill_fragment(acc, 0.0f);
+#pragma unroll
+            for (int k = 0; k < D/16; ++k) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> b;
+                wmma::load_matrix_sync(b, Bs + j*16*LD + k*16, LD);
+                wmma::mma_sync(acc, a[k], b, acc);
+            }
+            wmma::store_matrix_sync(Cw + j*16, acc, LC, wmma::mem_row_major);
+        }
+        __syncwarp();
+        // lane: key lane % 16, one half of the step's regions
+        const int tr = lane % 16, c0 = (lane / 16)*(LOD_AS_RC/2);
+#pragma unroll 8
+        for (int c = c0; c < c0 + LOD_AS_RC/2; ++c) {
+            const float v = Cw[tr*LC + c] * inv[c];
+            if (r0 + c < R && v > best) { best = v; bidx = r0 + c; }
+        }
+        __syncthreads();
+    }
+    GGML_UNUSED(NB);
+    const float ov = __shfl_xor_sync(0xffffffff, best, 16);
+    const int   oi = __shfl_xor_sync(0xffffffff, bidx, 16);
+    if (ov > best || (ov == best && oi < bidx)) { best = ov; bidx = oi; }
+    const int t = t0 + warp*16 + lane;
+    if (lane < 16 && t < n) {
+        dst[(int64_t) h*n + t] = bidx == INT_MAX ? 0 : bidx;
+    }
+#else
+    GGML_UNUSED_VARS(kc, keys, dst, R, n, n_kv, nb1, nb2, q8);
+    NO_DEVICE_CODE;
+#endif
+}
+
+bool ggml_cuda_internal_lod_assign_supported(const ggml_tensor * op) {
+    const ggml_tensor * kc = op->src[0], * keys = op->src[1];
+#ifdef LOD_MMA
+    return kc && keys && (kc->type == GGML_TYPE_F16 || kc->type == GGML_TYPE_Q8_0) && keys->type == GGML_TYPE_F32 && op->type == GGML_TYPE_I32 &&
+        ggml_is_contiguous(keys) && keys->ne[0] == kc->ne[0] && keys->ne[1] == kc->ne[2] && kc->ne[0] % 16 == 0 && kc->ne[0] <= 256 &&
+        ggml_nelements(op) == keys->ne[1]*keys->ne[2] && (kc->ne[0] == 64 || kc->ne[0] == 128 || kc->ne[0] == 256);
+#else
+    GGML_UNUSED_VARS(kc, keys);
+    return false;
+#endif
+}
+
+void ggml_cuda_internal_lod_assign(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * kc = dst->src[0], * keys = dst->src[1];
+    const int D = (int) kc->ne[0], n_kv = (int) kc->ne[2], n = (int) keys->ne[2];
+    const int R = dst->op_params[GGML_INTERNAL_OP_PARAMS + 0];
+    GGML_ASSERT(R > 0 && R <= kc->ne[1]);
+    auto launch = [&](auto kern, const size_t smem) {
+        CUDA_CHECK(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem));
+        kern<<<dim3((n + 16*LOD_AS_W - 1)/(16*LOD_AS_W), n_kv, 1), LOD_AS_W*WARP_SIZE, smem, ctx.stream()>>>((const char *) kc->data,
+            (const float *) keys->data, (int32_t *) dst->data, R, n, n_kv, kc->nb[1], kc->nb[2], kc->type == GGML_TYPE_Q8_0);
+    };
+    switch (D) {
+        case  64: launch(lod_assign_kernel< 64>, lod_assign_smem< 64>()); break;
+        case 128: launch(lod_assign_kernel<128>, lod_assign_smem<128>()); break;
+        case 256: launch(lod_assign_kernel<256>, lod_assign_smem<256>()); break;
+        default: GGML_ABORT("LoD assign: unsupported head size");
+    }
+    CUDA_CHECK(cudaGetLastError());
 }
 
 // VRAM cache fill: copy K and V rows from the pinned host cache (zero-copy) into arena slots

@@ -675,6 +675,7 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows         },
     { "ggml_internal_lod_attn",     ggml_cuda_internal_lod_attn_supported,     ggml_cuda_internal_lod_attn     },
     { "ggml_internal_lod_scatter",  ggml_cuda_internal_lod_scatter_supported,  ggml_cuda_internal_lod_scatter  },
+    { "ggml_internal_lod_assign",   ggml_cuda_internal_lod_assign_supported,   ggml_cuda_internal_lod_assign   },
     { "ggml_internal_lod_fill",     ggml_cuda_internal_lod_fill_supported,     ggml_cuda_internal_lod_fill     },
 #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
     { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
