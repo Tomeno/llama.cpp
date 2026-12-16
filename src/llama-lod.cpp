@@ -2044,9 +2044,9 @@ ggml_tensor * llama_lod::build_attn_gpu(ggml_context * ctx, ggml_tensor * q, ggm
     const bool pages = G.pk && n_q == 1 && params.group_union && n_g <= 8 && !psum;
     GGML_ASSERT((!pages || n_g * params.pages <= 1024) && "LoD: n_head/n_head_kv * pages must be <= 1024");
     const int64_t rw = psum ? 0 : R_max; // the fused prompt path keeps no region weights in the row
-    int64_t row = rw + dv + 4 + (8 + 2 * 512) + (n_split + 1 + (psum || pages ? 1 : 0)) * (dv + 2);
+    int64_t row = rw + dv + 4 + (8 + 2 * 512) + (n_split + 1 + (pages ? 16 : psum ? 1 : 0)) * (dv + 2);
     if (pages) {
-        row += 5 * 8192 + 4 * 1024 + 8; // LOD_PG_EXTRA of lod-attn.cu
+        row += 5 * 8192 + 4 * 1024 + 16 + 8192 / 32; // LOD_PG_EXTRA of lod-attn.cu
     }
     row = (row + 3) / 4 * 4;
 

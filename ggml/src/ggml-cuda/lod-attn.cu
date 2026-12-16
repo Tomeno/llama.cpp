@@ -73,7 +73,9 @@ enum {
 #define LOD_PAGE     16
 #define LOD_PG_CMAX  8192
 #define LOD_MAXSEG   1024
-#define LOD_PG_EXTRA (5*LOD_PG_CMAX + 4*LOD_MAXSEG + 8)
+#define LOD_PG_EXTRA (5*LOD_PG_CMAX + 4*LOD_MAXSEG + 16 + LOD_PG_CMAX/32)
+#define LOD_PG_ZS    64 // blocks per kv head of the page score kernel
+#define LOD_PG_NZ    16 // chunks (and partial slots) of the closed candidates' summaries
 // dyn: page key and key variance tables, page and region mean values (row-major), P_max, pages per query, Q8_0 tables
 #define LOD_DYN_PK   18
 #define LOD_DYN_PVAR 20
@@ -245,6 +247,16 @@ static __device__ __forceinline__ int lod_block_scan(int x, int * tmp, int * tot
     }
     *total = all;
     return base + inc - x;
+}
+
+// last segment j with pre[j] <= li (pre ascending, n >= 1)
+static __device__ __forceinline__ int lod_seg_find(const int * pre, const int n, const int64_t li) {
+    int lo = 0, hi = n - 1;
+    while (lo < hi) {
+        const int mid = (lo + hi + 1) / 2;
+        if (pre[mid] <= li) { lo = mid; } else { hi = mid - 1; }
+    }
+    return lo;
 }
 
 struct lod_pos_info {
@@ -797,7 +809,7 @@ static __global__ void __launch_bounds__(LOD_X_NT) lod_gexact_kernel(
         for (int j = 0; j < DL; ++j) { acc[g][j] = 0.0f; }
     }
 
-    int cur = 0;
+    int cur = n_open > 0 ? lod_seg_find(s_pre, n_open, b + (int64_t) warp*LOD_GILP - n_loc) : 0;
     for (int64_t base = b + (int64_t) warp*LOD_GILP; base < e; base += (int64_t) LOD_X_NW*LOD_GILP) {
         int64_t ps[LOD_GILP];
         bool    arch[LOD_GILP];
@@ -1074,7 +1086,7 @@ static __global__ void __launch_bounds__(LOD_X_NT) lod_gexact_mma_kernel(
     for (int j = 0; j < D/8; ++j) { o[j][0] = o[j][1] = 0.0f; }
     float m = -INFINITY, l = 0.0f; // row gr
 
-    int cur = 0;
+    int cur = n_open > 0 ? lod_seg_find(s_pre, n_open, b + (int64_t) warp*KT - n_loc) : 0;
     for (int64_t base = b + (int64_t) warp*KT; base < e; base += (int64_t) LOD_X_NW*KT) {
         // row addresses of the 16 keys: lane j < 16 takes key base + j
         if (lane < KT) {
@@ -2600,64 +2612,59 @@ static __device__ void lod_topk_mark(const float * x, const int n, const int K, 
     __syncthreads();
 }
 
-// decode, three tiers, for the heads of one kv group: grid (n_q, n_kv_head), after the route kernel.
-// The union of the group's routed regions is split into candidates: the pages of a paged region, or the whole region.
-// Every head opens its pages_per_query best candidates (page logit: mean key score + log n + variance correction; a
-// whole region uses its coarse logit); the union of the opened candidates is the exact key list of the group (segments).
-// The closed candidates of every head are summarized into partial slot n_split; the union regions get -inf coarse logits
-// so the combine kernel and the closed region summaries skip them.
-template <int D>
-static __global__ void __launch_bounds__(LOD_NT) lod_page_kernel(
-        const char * __restrict__ q, const int32_t * __restrict__ meta, const int32_t * __restrict__ dyn,
-        float * __restrict__ dst, const lod_attn_params p) {
-    const int t = blockIdx.x, kvh = blockIdx.y, tid = threadIdx.x, lane = tid % WARP_SIZE, warp = tid / WARP_SIZE;
+// decode, three tiers, for the heads of one kv group, after the route kernel. Scratch of the first row of the group:
+struct lod_pg_scratch {
+    float    * lg;                     // candidate logits of head 0 (head g: + g*n_q*row)
+    int32_t  * st, * len, * pid, * reg; // candidate key start, key count, page id (or -1: whole region), region
+    int32_t  * seg_st, * seg_pre, * seg_cs, * seg_cn, * n_seg; // opened segments (before them: union regions, candidate base)
+    int32_t  * nc, * nu, * paged;      // candidate count, union region count, 1: candidates are pages
+    uint32_t * obits;                  // [LOD_PG_CMAX/32] opened candidates
+};
+
+static __device__ __forceinline__ lod_pg_scratch lod_pg(float * orow0, const lod_attn_params & p) {
+    lod_pg_scratch x;
+    x.lg      = orow0 + p.off_pg;
+    x.st      = (int32_t *) (x.lg + LOD_PG_CMAX);
+    x.len     = x.st  + LOD_PG_CMAX;
+    x.pid     = x.len + LOD_PG_CMAX;
+    x.reg     = x.pid + LOD_PG_CMAX;
+    x.seg_st  = x.reg + LOD_PG_CMAX;
+    x.seg_pre = x.seg_st  + LOD_MAXSEG;
+    x.seg_cs  = x.seg_pre + LOD_MAXSEG + 1;
+    x.seg_cn  = x.seg_cs  + LOD_MAXSEG;
+    x.n_seg   = x.seg_cn  + LOD_MAXSEG;
+    x.nc      = x.n_seg + 1;
+    x.nu      = x.nc + 1;
+    x.paged   = x.nu + 1;
+    x.obits   = (uint32_t *) (x.paged + 1);
+    return x;
+}
+
+// 1/5: the union of the group's routed regions and the candidate base of each (its pages, or 1 for the whole region,
+// all whole if too many): grid (n_q, n_kv_head)
+static __global__ void __launch_bounds__(LOD_NT) lod_page_cand_kernel(
+        const int32_t * __restrict__ meta, const int32_t * __restrict__ dyn, float * __restrict__ dst, const lod_attn_params p) {
+    const int t = blockIdx.x, kvh = blockIdx.y, tid = threadIdx.x;
     const int G = p.H / p.n_kv_head;
     const lod_pos_info pi = lod_pos(dyn, p, t);
-
-    float   * orow0 = dst + ((int64_t) (kvh*G)*p.n_q + t)*p.row;
-    float   * ex0   = orow0 + p.off_pg;
-    int32_t * c_st  = (int32_t *) (ex0 + LOD_PG_CMAX);
-    int32_t * c_len = c_st  + LOD_PG_CMAX;
-    int32_t * c_pid = c_len + LOD_PG_CMAX;
-    int32_t * c_reg = c_pid + LOD_PG_CMAX;
-    int32_t * g_st  = c_reg + LOD_PG_CMAX;
-    int32_t * g_pre = g_st  + LOD_MAXSEG;
-    int32_t * g_cs  = g_pre + LOD_MAXSEG + 1;
-    int32_t * g_cn  = g_cs  + LOD_MAXSEG;
-    int32_t * g_n   = g_cn  + LOD_MAXSEG;
+    float * orow0 = dst + ((int64_t) (kvh*G)*p.n_q + t)*p.row;
+    const lod_pg_scratch x = lod_pg(orow0, p);
     if (pi.dense) {
-        if (tid == 0) { *g_n = 0; }
-        if (tid < G) {
-            float * part = orow0 + (int64_t) tid*p.n_q*p.row + p.off_part + (int64_t) p.n_split*(D + 2);
-            part[0] = -INFINITY;
-            part[1] = 0.0f;
-        }
+        if (tid == 0) { *x.n_seg = 0; *x.nc = 0; }
         return;
     }
     const int R     = pi.R;
     const int P_max = dyn[LOD_DYN_PMAX];
-    const int B     = dyn[LOD_DYN_PB];
-    const bool q8   = dyn[LOD_DYN_PQ8] != 0;
     const int32_t * offs  = meta + (int64_t) kvh*p.meta_ne0;
     const int32_t * poffs = offs + p.meta_ne0 - (p.R_max + 1 + P_max);
-    const int32_t * pids  = poffs + p.R_max + 1;
 
-    extern __shared__ uint32_t pg_bits[]; // R_max bits of the union, then LOD_PG_CMAX bits of the opened candidates
-    uint32_t * obits = pg_bits + (p.R_max + 31)/32;
-    __shared__ int   u_ids[LOD_MAXSEG];
-    __shared__ int   u_base[LOD_MAXSEG + 1];
-    __shared__ float q_s[LOD_GMAX][D];
-    __shared__ float red[LOD_NW];
-    __shared__ int   tmp[LOD_NW];
-    __shared__ int   s_nu, s_paged;
+    extern __shared__ uint32_t pg_bits[]; // R_max bits
+    __shared__ int u_ids[LOD_MAXSEG];
+    __shared__ int tmp[LOD_NW];
 
+    for (int w = tid; w < LOD_PG_CMAX/32; w += LOD_NT) { x.obits[w] = 0; }
     const int W = (R + 31) / 32;
     for (int w = tid; w < W; w += LOD_NT) { pg_bits[w] = 0; }
-    for (int w = tid; w < LOD_PG_CMAX/32; w += LOD_NT) { obits[w] = 0; }
-    for (int i = tid; i < G*D; i += LOD_NT) {
-        const int g = i / D, d = i % D;
-        q_s[g][d] = ((const float *) (q + (int64_t) t*p.nbq2 + (int64_t) (kvh*G + g)*p.nbq1))[d];
-    }
     __syncthreads();
     for (int g = 0; g < G; ++g) {
         const int32_t * sel = (const int32_t *) (orow0 + (int64_t) g*p.n_q*p.row + p.off_sel);
@@ -2667,13 +2674,13 @@ static __global__ void __launch_bounds__(LOD_NT) lod_page_kernel(
         }
     }
     __syncthreads();
+    int n_u;
     {
         const int per = (W + LOD_NT - 1) / LOD_NT;
         const int w0 = min(W, tid*per), w1 = min(W, w0 + per);
         int cnt = 0;
         for (int w = w0; w < w1; ++w) { cnt += __popc(pg_bits[w]); }
-        int n_all;
-        int o = lod_block_scan(cnt, tmp, &n_all);
+        int o = lod_block_scan(cnt, tmp, &n_u);
         for (int w = w0; w < w1; ++w) {
             uint32_t b = pg_bits[w];
             while (b) {
@@ -2682,14 +2689,12 @@ static __global__ void __launch_bounds__(LOD_NT) lod_page_kernel(
                 b &= b - 1;
             }
         }
-        if (tid == 0) { s_nu = min(n_all, LOD_MAXSEG); }
+        n_u = min(n_u, LOD_MAXSEG);
     }
     __syncthreads();
-    const int n_u = s_nu;
 
     unsigned long long ctp;
     memcpy(&ctp, dyn + 10, sizeof(ctp));
-    const int32_t * ctab = ctp ? (const int32_t *) ctp + (int64_t) kvh*3*p.R_max : nullptr;
     if (ctp && p.n_q == 1) {
         int32_t * hits = (int32_t *) ctp + (int64_t) kvh*3*p.R_max + 2*p.R_max;
         for (int j = tid; j < n_u; j += LOD_NT) {
@@ -2697,213 +2702,367 @@ static __global__ void __launch_bounds__(LOD_NT) lod_page_kernel(
         }
     }
 
-    // candidates per union region (4 regions per thread): its pages, or 1
-    int nc;
+    // 4 union regions per thread (n_u <= LOD_MAXSEG = 4*LOD_NT)
+    int np[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int j = 4*tid + i;
+        np[i] = 0;
+        if (j < n_u) {
+            // the last page of a region is empty when the size is a multiple of LOD_PAGE
+            const int r = u_ids[j];
+            np[i] = min(poffs[r + 1] - poffs[r], (offs[r + 1] - offs[r] + LOD_PAGE - 1) / LOD_PAGE);
+        }
+    }
+    int nc = 0;
+    bool paged = true;
     for (int pass = 0; pass < 2; ++pass) {
-        const bool paged = pass == 0;
+        paged = pass == 0;
         int cnt[4], sum = 0;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const int j = 4*tid + i;
-            cnt[i] = 0;
-            if (j < n_u) {
-                const int r = u_ids[j];
-                const int np = poffs[r + 1] - poffs[r];
-                cnt[i] = paged && np > 0 ? np : 1;
-            }
+            cnt[i] = 4*tid + i < n_u ? (paged && np[i] > 0 ? np[i] : 1) : 0;
             sum += cnt[i];
         }
         int b = lod_block_scan(sum, tmp, &nc);
+        if (nc > LOD_PG_CMAX) {
+            continue;
+        }
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int j = 4*tid + i;
-            if (j < n_u) { u_base[j] = b; }
+            if (j < n_u) {
+                x.seg_st[j]  = u_ids[j];
+                x.seg_pre[j] = b;
+            }
             b += cnt[i];
         }
-        if (tid == 0) { u_base[n_u] = nc; s_paged = paged; }
+        break;
+    }
+    if (tid == 0) {
+        x.seg_pre[n_u] = nc;
+        *x.nc    = nc;
+        *x.nu    = n_u;
+        *x.paged = paged;
+    }
+}
+
+// four consecutive values d0..d0+3 of a table row (F16 or Q8_0)
+static __device__ __forceinline__ void lod_load4(const char * row, const int d0, const bool q8, float * out) {
+    if (q8) {
+        const block_q8_0 * b = (const block_q8_0 *) row + d0/QK8_0;
+        const float d = __half2float(b->d);
+        // blocks are 34 bytes: the quants are only 2-byte aligned
+        const char2 c0 = *(const char2 *) (b->qs + d0 % QK8_0), c1 = *(const char2 *) (b->qs + d0 % QK8_0 + 2);
+        out[0] = d*c0.x; out[1] = d*c0.y; out[2] = d*c1.x; out[3] = d*c1.y;
+    } else {
+        const uint2 u = *(const uint2 *) (row + 2*d0);
+        const float2 a = __half22float2(*(const half2 *) &u.x), b = __half22float2(*(const half2 *) &u.y);
+        out[0] = a.x; out[1] = a.y; out[2] = b.x; out[3] = b.y;
+    }
+}
+
+// 2/5: the candidates and the page logits of every head: grid (n_q, n_kv_head, LOD_PG_ZS), one warp per candidate
+// (its union region found by binary search), 4 dims per lane
+template <int D>
+static __global__ void __launch_bounds__(LOD_X_NT) lod_page_score_kernel(
+        const char * __restrict__ q, const int32_t * __restrict__ meta, const int32_t * __restrict__ dyn,
+        float * __restrict__ dst, const lod_attn_params p) {
+    const int t = blockIdx.x, kvh = blockIdx.y, tid = threadIdx.x, lane = tid % WARP_SIZE, warp = tid / WARP_SIZE;
+    const int G = p.H / p.n_kv_head;
+    const lod_pos_info pi = lod_pos(dyn, p, t);
+    if (pi.dense) {
+        return;
+    }
+    float * orow0 = dst + ((int64_t) (kvh*G)*p.n_q + t)*p.row;
+    const lod_pg_scratch x = lod_pg(orow0, p);
+    const int  n_u   = *x.nu;
+    const int  nc    = *x.nc;
+    const bool paged = *x.paged;
+    constexpr int NL = D / (4*WARP_SIZE) > 0 ? D / (4*WARP_SIZE) : 1; // 4-value groups per lane
+    __shared__ float q_s[LOD_GMAX][D];
+    __shared__ int   ub_s[LOD_MAXSEG + 1];
+    for (int i = tid; i < G*D; i += LOD_X_NT) {
+        const int g = i / D, d = i % D;
+        q_s[g][d] = ((const float *) (q + (int64_t) t*p.nbq2 + (int64_t) (kvh*G + g)*p.nbq1))[d];
+    }
+    for (int j = tid; j <= n_u; j += LOD_X_NT) { ub_s[j] = x.seg_pre[j]; }
+    __syncthreads();
+    const int P_max = dyn[LOD_DYN_PMAX];
+    const bool q8 = dyn[LOD_DYN_PQ8] != 0;
+    const int32_t * offs  = meta + (int64_t) kvh*p.meta_ne0;
+    const int32_t * poffs = offs + p.meta_ne0 - (p.R_max + 1 + P_max);
+    const int32_t * pids  = poffs + p.R_max + 1;
+    unsigned long long pkp, pvp;
+    memcpy(&pkp, dyn + LOD_DYN_PK,   sizeof(pkp));
+    memcpy(&pvp, dyn + LOD_DYN_PVAR, sizeof(pvp));
+    const int64_t rb = q8 ? (int64_t) (D/QK8_0)*sizeof(block_q8_0) : (int64_t) D*sizeof(half);
+    const char * pk = (const char *) pkp + (int64_t) kvh*P_max*rb;
+    const char * pv = pvp ? (const char *) pvp + (int64_t) kvh*P_max*rb : nullptr;
+    for (int c = blockIdx.z*LOD_X_NW + warp; c < nc; c += gridDim.z*LOD_X_NW) {
+        // last j with ub_s[j] <= c
+        int lo = 0, hi = n_u - 1;
+        while (lo < hi) {
+            const int mid = (lo + hi + 1) / 2;
+            if (ub_s[mid] <= c) { lo = mid; } else { hi = mid - 1; }
+        }
+        const int j = lo, i = c - ub_s[j], m = ub_s[j + 1] - ub_s[j];
+        const int r = x.seg_st[j];
+        const int o_r = offs[r], n_r = offs[r + 1] - o_r;
+        if (!paged || m == 1) {
+            if (lane == 0) { x.st[c] = o_r; x.len[c] = n_r; x.pid[c] = -1; x.reg[c] = r; }
+            if (lane < G) {
+                float * og = orow0 + (int64_t) lane*p.n_q*p.row;
+                og[p.off_pg + c] = og[r];
+            }
+            continue;
+        }
+        const int pid = pids[poffs[r] + i];
+        const int n = min(LOD_PAGE, n_r - LOD_PAGE*i);
+        if (lane == 0) { x.st[c] = o_r + LOD_PAGE*i; x.len[c] = n; x.pid[c] = pid; x.reg[c] = r; }
+        float kx[NL][4], vx[NL][4];
+#pragma unroll
+        for (int l = 0; l < NL; ++l) {
+            const int d0 = 4*(l*WARP_SIZE + lane);
+            if (d0 < D) {
+                lod_load4(pk + pid*rb, d0, q8, kx[l]);
+                if (pv) { lod_load4(pv + pid*rb, d0, q8, vx[l]); } else { vx[l][0] = vx[l][1] = vx[l][2] = vx[l][3] = 0.0f; }
+            }
+        }
+#pragma unroll
+        for (int g = 0; g < LOD_GMAX; ++g) {
+            if (g >= G) {
+                break;
+            }
+            float a = 0.0f, e2 = 0.0f;
+#pragma unroll
+            for (int l = 0; l < NL; ++l) {
+                const int d0 = 4*(l*WARP_SIZE + lane);
+                if (d0 < D) {
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        const float qx = q_s[g][d0 + e];
+                        a  += qx*kx[l][e];
+                        e2 += qx*qx*vx[l][e];
+                    }
+                }
+            }
+            a  = warp_reduce_sum(a);
+            e2 = warp_reduce_sum(e2);
+            if (lane == 0) {
+                float corr = 0.0f;
+                if (pv && n > 1) {
+                    float vv = 0.5f * p.scale * p.scale * e2;
+                    if (p.soft > 0.0f) {
+                        vv = vv / (1.0f + vv / p.soft);
+                    }
+                    corr = p.gamma * vv;
+                }
+                orow0[(int64_t) g*p.n_q*p.row + p.off_pg + c] = a * p.scale + logf((float) n) + corr;
+            }
+        }
+    }
+}
+
+// 3/5: every head opens its best pages_per_query candidates: grid (n_q, n_kv_head, G)
+static __global__ void __launch_bounds__(LOD_NT) lod_page_topk_kernel(const int32_t * __restrict__ dyn, float * __restrict__ dst, const lod_attn_params p) {
+    const int t = blockIdx.x, kvh = blockIdx.y, g = blockIdx.z, tid = threadIdx.x;
+    const int G = p.H / p.n_kv_head;
+    const lod_pos_info pi = lod_pos(dyn, p, t);
+    if (pi.dense) {
+        return;
+    }
+    float * orow0 = dst + ((int64_t) (kvh*G)*p.n_q + t)*p.row;
+    const lod_pg_scratch x = lod_pg(orow0, p);
+    const int nc = *x.nc;
+    __shared__ uint32_t bits[LOD_PG_CMAX/32];
+    for (int w = tid; w < LOD_PG_CMAX/32; w += LOD_NT) { bits[w] = 0; }
+    __syncthreads();
+    lod_topk_mark(x.lg + (int64_t) g*p.n_q*p.row, nc, dyn[LOD_DYN_PB], bits);
+    for (int w = tid; w < (nc + 31)/32; w += LOD_NT) {
+        if (bits[w]) { atomicOr(&x.obits[w], bits[w]); }
+    }
+}
+
+// 4/5: the group reads the union of the opened candidates (segments); the union regions get -inf coarse logits:
+// grid (n_q, n_kv_head)
+static __global__ void __launch_bounds__(LOD_NT) lod_page_seg_kernel(
+        const int32_t * __restrict__ meta, const int32_t * __restrict__ dyn, float * __restrict__ dst, const lod_attn_params p) {
+    const int t = blockIdx.x, kvh = blockIdx.y, tid = threadIdx.x;
+    const int G = p.H / p.n_kv_head;
+    const lod_pos_info pi = lod_pos(dyn, p, t);
+    if (pi.dense) {
+        return;
+    }
+    float * orow0 = dst + ((int64_t) (kvh*G)*p.n_q + t)*p.row;
+    const lod_pg_scratch x = lod_pg(orow0, p);
+    const int nc = *x.nc;
+    const int32_t * offs = meta + (int64_t) kvh*p.meta_ne0;
+    unsigned long long ctp;
+    memcpy(&ctp, dyn + 10, sizeof(ctp));
+    const int32_t * ctab = ctp ? (const int32_t *) ctp + (int64_t) kvh*3*p.R_max : nullptr;
+    __shared__ int tmp[LOD_NW];
+
+    const int per = (nc + LOD_NT - 1) / LOD_NT;
+    const int c0 = min(nc, tid*per), c1 = min(nc, c0 + per);
+    int cnt = 0, len = 0;
+    for (int c = c0; c < c1; ++c) {
+        if (x.obits[c / 32] & (1u << (c % 32))) { cnt++; len += x.len[c]; }
+    }
+    int n_seg, n_key;
+    int o = lod_block_scan(cnt, tmp, &n_seg);
+    int k = lod_block_scan(len, tmp, &n_key);
+    for (int c = c0; c < c1; ++c) {
+        if (x.obits[c / 32] & (1u << (c % 32))) {
+            if (o < LOD_MAXSEG) {
+                const int r = x.reg[c], off = x.st[c] - offs[r];
+                x.seg_st[o]  = x.st[c];
+                x.seg_pre[o] = k;
+                x.seg_cs[o]  = ctab ? ctab[r] + off : 0;
+                x.seg_cn[o]  = ctab ? max(0, ctab[p.R_max + r] - off) : 0;
+            }
+            o++;
+            k += x.len[c];
+        }
+    }
+    if (tid == 0) {
+        *x.n_seg = min(n_seg, LOD_MAXSEG);
+        x.seg_pre[min(n_seg, LOD_MAXSEG)] = n_key;
+    }
+    // the union regions are covered by the candidates
+    for (int c = tid; c < nc; c += LOD_NT) {
+        if (c == 0 || x.reg[c] != x.reg[c - 1]) {
+            for (int g = 0; g < G; ++g) {
+                orow0[(int64_t) g*p.n_q*p.row + x.reg[c]] = -INFINITY;
+            }
+        }
+    }
+    if (tid < G) {
+        ((int32_t *) (orow0 + (int64_t) tid*p.n_q*p.row + p.off_sel))[0] = 0;
+    }
+}
+
+// 5/5: the closed candidates' summaries: grid (n_q, n_kv_head, LOD_PG_NZ), every chunk of candidates writes its own
+// partial slot n_split + z of every head
+template <int D>
+static __global__ void __launch_bounds__(D) lod_page_sum_kernel(const int32_t * __restrict__ dyn, float * __restrict__ dst, const lod_attn_params p) {
+    constexpr int NW = D / WARP_SIZE;
+    constexpr int CH = LOD_PG_CMAX / LOD_PG_NZ;
+    const int t = blockIdx.x, kvh = blockIdx.y, z = blockIdx.z, d = threadIdx.x, lane = d % WARP_SIZE, warp = d / WARP_SIZE;
+    const int G = p.H / p.n_kv_head;
+    const lod_pos_info pi = lod_pos(dyn, p, t);
+    float * orow0 = dst + ((int64_t) (kvh*G)*p.n_q + t)*p.row;
+    const lod_pg_scratch x = lod_pg(orow0, p);
+    const int nc = pi.dense ? 0 : *x.nc;
+    const int ch = (nc + LOD_PG_NZ - 1) / LOD_PG_NZ;
+    const int c0 = min(nc, z*ch), n = min(nc, c0 + ch) - c0;
+
+    __shared__ float w_s[LOD_GMAX][CH];
+    __shared__ int   v_s[CH];  // closed: page id, or -1 - region; opened: skipped
+    __shared__ int   cnt_s[NW];
+    __shared__ float red[LOD_GMAX][NW];
+    __shared__ float m_s[LOD_GMAX], s_s[LOD_GMAX];
+
+    // compact the closed candidates (in order) and their logits; max of every head
+    float mx[LOD_GMAX];
+#pragma unroll
+    for (int g = 0; g < LOD_GMAX; ++g) { mx[g] = -INFINITY; }
+    int nk = 0;
+    for (int i0 = 0; i0 < n; i0 += D) {
+        const int i = i0 + d, c = c0 + i;
+        const bool closed = i < n && !(x.obits[c / 32] & (1u << (c % 32)));
+        const uint32_t bal = __ballot_sync(0xffffffff, closed);
         __syncthreads();
-        if (nc <= LOD_PG_CMAX) {
-            break;
-        }
+        if (lane == 0) { cnt_s[warp] = __popc(bal); }
         __syncthreads();
-    }
-    const bool paged = s_paged;
-    for (int j = warp; j < n_u; j += LOD_NW) {
-        const int r = u_ids[j], b = u_base[j], m = u_base[j + 1] - b;
-        const int n_r = offs[r + 1] - offs[r];
-        for (int i = lane; i < m; i += WARP_SIZE) {
-            const int c = b + i;
-            if (paged && m > 1) {
-                c_st[c]  = offs[r] + LOD_PAGE*i;
-                c_len[c] = min(LOD_PAGE, n_r - LOD_PAGE*i);
-                c_pid[c] = pids[poffs[r] + i];
-            } else {
-                c_st[c]  = offs[r];
-                c_len[c] = n_r;
-                c_pid[c] = -1;
-            }
-            c_reg[c] = r;
+        int k = nk + __popc(bal & ((1u << lane) - 1));
+#pragma unroll
+        for (int w = 0; w < NW; ++w) {
+            k  += w < warp ? cnt_s[w] : 0;
+            nk += cnt_s[w];
         }
+        if (!closed) {
+            continue;
+        }
+        const int pid = x.pid[c];
+        v_s[k] = pid >= 0 ? pid : -1 - x.reg[c];
+#pragma unroll
+        for (int g = 0; g < LOD_GMAX; ++g) {
+            if (g < G) {
+                const float l = x.lg[(int64_t) g*p.n_q*p.row + c];
+                w_s[g][k] = l;
+                mx[g] = fmaxf(mx[g], l);
+            }
+        }
+    }
+#pragma unroll
+    for (int g = 0; g < LOD_GMAX; ++g) {
+        mx[g] = warp_reduce_max(mx[g]);
+        if (lane == 0 && g < G) { red[g][warp] = mx[g]; }
     }
     __syncthreads();
-
-    // candidate logits of every head: one warp per candidate
-    {
-        unsigned long long pkp, pvp;
-        memcpy(&pkp, dyn + LOD_DYN_PK,   sizeof(pkp));
-        memcpy(&pvp, dyn + LOD_DYN_PVAR, sizeof(pvp));
-        const int64_t rb = q8 ? (int64_t) (D/QK8_0)*sizeof(block_q8_0) : (int64_t) D*sizeof(half);
-        const char * pk = (const char *) pkp + (int64_t) kvh*P_max*rb;
-        const char * pv = pvp ? (const char *) pvp + (int64_t) kvh*P_max*rb : nullptr;
-        for (int c = warp; c < nc; c += LOD_NW) {
-            const int pid = c_pid[c];
-            if (pid < 0) {
-                if (lane < G) {
-                    float * og = orow0 + (int64_t) lane*p.n_q*p.row;
-                    og[p.off_pg + c] = og[c_reg[c]];
-                }
-                continue;
-            }
-            float a[LOD_GMAX], b[LOD_GMAX];
+    if (d < G) {
+        float m = -INFINITY;
 #pragma unroll
-            for (int g = 0; g < LOD_GMAX; ++g) { a[g] = b[g] = 0.0f; }
-            const char * kr = pk + pid*rb;
-            const char * vr = pv ? pv + pid*rb : nullptr;
-            for (int d = lane; d < D; d += WARP_SIZE) {
-                const float kx = q8 ? lod_load<GGML_TYPE_Q8_0>(kr, d) : lod_load<GGML_TYPE_F16>(kr, d);
-                const float vx = vr ? (q8 ? lod_load<GGML_TYPE_Q8_0>(vr, d) : lod_load<GGML_TYPE_F16>(vr, d)) : 0.0f;
-#pragma unroll
-                for (int g = 0; g < LOD_GMAX; ++g) {
-                    if (g < G) {
-                        const float qx = q_s[g][d];
-                        a[g] += qx*kx;
-                        b[g] += qx*qx*vx;
-                    }
-                }
-            }
-            const int n = c_len[c];
-#pragma unroll
-            for (int g = 0; g < LOD_GMAX; ++g) {
-                if (g < G) {
-                    const float sa = warp_reduce_sum(a[g]);
-                    const float sb = warp_reduce_sum(b[g]);
-                    float corr = 0.0f;
-                    if (vr && n > 1) {
-                        float vv = 0.5f * p.scale * p.scale * sb;
-                        if (p.soft > 0.0f) {
-                            vv = vv / (1.0f + vv / p.soft);
-                        }
-                        corr = p.gamma * vv;
-                    }
-                    if (lane == 0) {
-                        orow0[(int64_t) g*p.n_q*p.row + p.off_pg + c] = sa * p.scale + logf((float) n) + corr;
-                    }
-                }
-            }
-        }
+        for (int w = 0; w < NW; ++w) { m = fmaxf(m, red[d][w]); }
+        m_s[d] = m;
     }
     __syncthreads();
-
-    // every head opens its best B candidates; the group reads their union
-    for (int g = 0; g < G; ++g) {
-        lod_topk_mark(orow0 + (int64_t) g*p.n_q*p.row + p.off_pg, nc, B, obits);
-    }
-    __syncthreads();
-    {
-        const int per = (nc + LOD_NT - 1) / LOD_NT;
-        const int c0 = min(nc, tid*per), c1 = min(nc, c0 + per);
-        int cnt = 0, len = 0;
-        for (int c = c0; c < c1; ++c) {
-            if (obits[c / 32] & (1u << (c % 32))) { cnt++; len += c_len[c]; }
-        }
-        int n_seg, n_key;
-        int o = lod_block_scan(cnt, tmp, &n_seg);
-        int k = lod_block_scan(len, tmp, &n_key);
-        for (int c = c0; c < c1; ++c) {
-            if (obits[c / 32] & (1u << (c % 32))) {
-                if (o < LOD_MAXSEG) {
-                    const int r = c_reg[c], off = c_st[c] - offs[r];
-                    g_st[o]  = c_st[c];
-                    g_pre[o] = k;
-                    g_cs[o]  = ctab ? ctab[r] + off : 0;
-                    g_cn[o]  = ctab ? max(0, ctab[p.R_max + r] - off) : 0;
-                }
-                o++;
-                k += c_len[c];
+    float sw[LOD_GMAX];
+#pragma unroll
+    for (int g = 0; g < LOD_GMAX; ++g) { sw[g] = 0.0f; }
+    for (int k = d; k < nk; k += D) {
+#pragma unroll
+        for (int g = 0; g < LOD_GMAX; ++g) {
+            if (g < G) {
+                const float w = m_s[g] == -INFINITY ? 0.0f : expf(w_s[g][k] - m_s[g]);
+                w_s[g][k] = w;
+                sw[g] += w;
             }
         }
-        if (tid == 0) {
-            *g_n = min(n_seg, LOD_MAXSEG);
-            g_pre[min(n_seg, LOD_MAXSEG)] = n_key;
-        }
+    }
+#pragma unroll
+    for (int g = 0; g < LOD_GMAX; ++g) {
+        sw[g] = warp_reduce_sum(sw[g]);
+        if (lane == 0 && g < G) { red[g][warp] = sw[g]; }
+    }
+    __syncthreads();
+    if (d < G) {
+        float s = 0.0f;
+#pragma unroll
+        for (int w = 0; w < NW; ++w) { s += red[d][w]; }
+        s_s[d] = s;
     }
 
-    // closed candidates of every head: partial slot n_split
+    const int P_max = dyn[LOD_DYN_PMAX];
     unsigned long long pvv, vrr;
     memcpy(&pvv, dyn + LOD_DYN_PV, sizeof(pvv));
     memcpy(&vrr, dyn + LOD_DYN_VR, sizeof(vrr));
     const half * pval = (const half *) pvv + (int64_t) kvh*P_max*D;
     const half * rval = (const half *) vrr + (int64_t) kvh*p.R_max*D;
-    __shared__ float s_m[LOD_GMAX], s_s[LOD_GMAX];
-    for (int g = 0; g < G; ++g) {
-        const float * lg = orow0 + (int64_t) g*p.n_q*p.row + p.off_pg;
-        float mx = -INFINITY;
-        for (int c = tid; c < nc; c += LOD_NT) {
-            if (!(obits[c / 32] & (1u << (c % 32)))) { mx = fmaxf(mx, lg[c]); }
-        }
-        mx = lod_block_max<LOD_NW>(mx, red);
-        float sw = 0.0f;
-        for (int c = tid; c < nc; c += LOD_NT) {
-            if (!(obits[c / 32] & (1u << (c % 32)))) { sw += expf(lg[c] - mx); }
-        }
-        sw = lod_block_sum<LOD_NW>(sw, red);
-        if (tid == 0) { s_m[g] = mx; s_s[g] = sw; }
-    }
-    __syncthreads();
-    constexpr int NG = D >= LOD_NT ? 1 : LOD_NT / D;
+
     float acc[LOD_GMAX];
 #pragma unroll
     for (int g = 0; g < LOD_GMAX; ++g) { acc[g] = 0.0f; }
-    const int grp = tid / D, d = tid % D;
-    if (grp < NG) {
-        for (int c = grp; c < nc; c += NG) {
-            if (obits[c / 32] & (1u << (c % 32))) {
-                continue;
-            }
-            const int pid = c_pid[c];
-            const float vx = __half2float(pid >= 0 ? pval[(int64_t) pid*D + d] : rval[(int64_t) c_reg[c]*D + d]);
+#pragma unroll 4
+    for (int k = 0; k < nk; ++k) {
+        const int v = v_s[k];
+        const float vx = __half2float(v >= 0 ? pval[(int64_t) v*D + d] : rval[(int64_t) (-1 - v)*D + d]);
 #pragma unroll
-            for (int g = 0; g < LOD_GMAX; ++g) {
-                if (g < G && s_s[g] > 0.0f) {
-                    acc[g] += expf(orow0[(int64_t) g*p.n_q*p.row + p.off_pg + c] - s_m[g]) * vx;
-                }
-            }
-        }
-    }
-    // sum the groups' accumulators in q_s[0] (q is not needed any more)
-    for (int g = 0; g < G; ++g) {
-        __syncthreads();
-        q_s[0][tid % D] = 0.0f;
-        __syncthreads();
-        if (grp < NG) { atomicAdd(&q_s[0][d], acc[g]); }
-        __syncthreads();
-        float * part = orow0 + (int64_t) g*p.n_q*p.row + p.off_part + (int64_t) p.n_split*(D + 2);
-        if (tid < D) { part[2 + tid] = q_s[0][tid]; }
-        if (tid == 0) {
-            part[0] = s_s[g] > 0.0f ? s_m[g] : -INFINITY;
-            part[1] = s_s[g];
+        for (int g = 0; g < LOD_GMAX; ++g) {
+            if (g < G) { acc[g] += w_s[g][k]*vx; }
         }
     }
     __syncthreads();
-
-    // the union regions are covered by the candidates
-    for (int g = 0; g < G; ++g) {
-        float * og = orow0 + (int64_t) g*p.n_q*p.row;
-        for (int j = tid; j < n_u; j += LOD_NT) {
-            og[u_ids[j]] = -INFINITY;
-        }
-        if (tid == 0) {
-            ((int32_t *) (og + p.off_sel))[0] = 0;
+#pragma unroll
+    for (int g = 0; g < LOD_GMAX; ++g) {
+        if (g < G) {
+            float * part = orow0 + (int64_t) g*p.n_q*p.row + p.off_part + (int64_t) (p.n_split + z)*(D + 2);
+            part[2 + d] = acc[g];
+            if (d == 0) {
+                part[0] = s_s[g] > 0.0f ? m_s[g] : -INFINITY;
+                part[1] = s_s[g];
+            }
         }
     }
 }
@@ -2926,7 +3085,7 @@ static __global__ void __launch_bounds__(LOD_NT) lod_combine_kernel(
     __shared__ int   sp_id[LOD_NT];
     __shared__ float a_s[LOD_NT];
     __shared__ int   tmp_i[LOD_NW];
-    const int n_all = p.n_split + p.tiled + ((p.flags & (LOD_F_PSUM | LOD_F_PAGES)) ? 1 : 0);
+    const int n_all = p.n_split + p.tiled + ((p.flags & LOD_F_PAGES) ? LOD_PG_NZ : (p.flags & LOD_F_PSUM) ? 1 : 0);
     const float pm = tid < n_all ? orow[p.off_part + (int64_t) tid*(p.D + 2)] : -INFINITY;
     const float s1 = tid < n_all ? orow[p.off_part + (int64_t) tid*(p.D + 2) + 1] : 0.0f;
     const float me = lod_block_max<LOD_NW>(pm, red);
@@ -3222,8 +3381,12 @@ static void lod_attn_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
     }
     CUDA_CHECK(cudaGetLastError());
     if (p.flags & LOD_F_PAGES) {
-        const size_t smem = (size_t) (p.R_max + 31)/32*sizeof(uint32_t) + LOD_PG_CMAX/8;
-        lod_page_kernel<D><<<dim3(p.n_q, p.n_kv_head, 1), LOD_NT, smem, stream>>>((const char *) q->data, meta, dyn, out, p);
+        const int G = p.H / p.n_kv_head;
+        lod_page_cand_kernel<<<dim3(p.n_q, p.n_kv_head, 1), LOD_NT, (size_t) (p.R_max + 31)/32*sizeof(uint32_t), stream>>>(meta, dyn, out, p);
+        lod_page_score_kernel<D><<<dim3(p.n_q, p.n_kv_head, LOD_PG_ZS), LOD_X_NT, 0, stream>>>((const char *) q->data, meta, dyn, out, p);
+        lod_page_topk_kernel<<<dim3(p.n_q, p.n_kv_head, G), LOD_NT, 0, stream>>>(dyn, out, p);
+        lod_page_seg_kernel<<<dim3(p.n_q, p.n_kv_head, 1), LOD_NT, 0, stream>>>(meta, dyn, out, p);
+        lod_page_sum_kernel<D><<<dim3(p.n_q, p.n_kv_head, LOD_PG_NZ), D, 0, stream>>>(dyn, out, p);
         CUDA_CHECK(cudaGetLastError());
     } else if (p.flags & LOD_F_UNION) {
         lod_union_kernel<<<dim3(p.n_q, p.n_kv_head, 1), LOD_NT, (size_t) (p.R_max + 31)/32*sizeof(uint32_t), stream>>>(meta, dyn, out, p);
@@ -3367,7 +3530,7 @@ void ggml_cuda_internal_lod_attn(ggml_backend_cuda_context & ctx, ggml_tensor * 
     p.rw        = (p.flags & LOD_F_PSUM) ? 0 : p.R_max;
     p.off_sel   = p.rw + p.D + 4;
     p.off_part  = p.off_sel + LOD_SEL;
-    p.off_pg    = p.off_part + (int64_t) (p.n_split + 2)*(p.D + 2);
+    p.off_pg    = p.off_part + (int64_t) (p.n_split + 1 + LOD_PG_NZ)*(p.D + 2);
     p.nbq1 = q->nb[1]; p.nbq2 = q->nb[2];
     p.nbk1 = k->nb[1]; p.nbk2 = k->nb[2];
     p.nbv1 = v->nb[1]; p.nbv2 = v->nb[2];
@@ -3391,7 +3554,8 @@ void ggml_cuda_internal_lod_attn(ggml_backend_cuda_context & ctx, ggml_tensor * 
     GGML_ASSERT(p.row >= p.off_part + (int64_t) (p.n_split + p.tiled + ((p.flags & LOD_F_PSUM) ? 1 : 0))*(p.D + 2) && dst->ne[1] == p.n_q && dst->ne[2] == p.H);
     GGML_ASSERT(p.H % p.n_kv_head == 0);
     GGML_ASSERT(p.route_count <= LOD_MAXOPEN && "LoD gpu: route_count > 128 is not supported");
-    GGML_ASSERT((!(p.flags & LOD_F_UNION) || (p.H / p.n_kv_head) * p.route_count <= LOD_MAXSEL) && "LoD gpu: group_union needs n_head/n_head_kv * route_count <= 512");
+    GGML_ASSERT((!(p.flags & LOD_F_UNION) || (p.H / p.n_kv_head) * p.route_count <= ((p.flags & LOD_F_PAGES) ? LOD_MAXSEG : LOD_MAXSEL)) &&
+                "LoD gpu: group_union needs n_head/n_head_kv * route_count <= 512 (1024 with pages)");
     GGML_ASSERT(p.n_split >= 1 && p.n_split + 1 <= LOD_NT);
     GGML_ASSERT((!(p.flags & LOD_F_PAGES) || ((p.flags & LOD_F_UNION) && !(p.flags & LOD_F_PSUM) && p.n_q == 1 && p.H / p.n_kv_head <= LOD_GMAX &&
                 p.row >= p.off_pg + LOD_PG_EXTRA)) && "LoD gpu: pages are for decode with group_union");
