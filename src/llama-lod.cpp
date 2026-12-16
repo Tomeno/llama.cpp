@@ -188,7 +188,7 @@ namespace {
 struct lod_head {
     std::vector<float>   ksum;    // [R, dk]
     std::vector<float>   ksq;     // [R, dk] sums of squared keys
-    std::vector<float>   kvar;    // [R, dk] per-dimension key variance, refreshed after each update
+    std::vector<float>   kvar;    // [R, dk] per-dimension key variance, refreshed after each update (CPU path only)
     std::vector<float>   vsum;    // [R, dv]
     std::vector<float>   count;   // [R]
     std::vector<std::vector<int32_t>> members; // region -> positions
@@ -198,6 +198,7 @@ struct lod_head {
     std::vector<std::vector<int32_t>> pages;    // region -> page ids (empty: one page, or no room in the page table)
     std::vector<char> nopage;                   // the page table was full when the region needed a page
     int32_t n_pages = 0;
+    int64_t r_cap   = 0; // region count to reserve for at once (0: grow by 1/4)
 
     int n_regions() const { return (int) count.size(); }
 };
@@ -438,6 +439,7 @@ llama_lod::llama_lod(const llama_lod_params & params, int n_layer, int n_head, i
                 GGML_ASSERT(G.host_buft && "LoD: archive=host needs a device with a pinned host buffer type");
             }
             G.host.heads.resize(n_head_kv);
+            for (auto & hs : G.host.heads) { hs.r_cap = pimpl->R_max; }
         }
         size_t total = 0;
         for (auto & c : ctxs) {
@@ -556,6 +558,19 @@ static void append_state(const llama_lod_params & P, int dk, int dv, lod_head & 
     auto new_region = [&](int64_t p) {
         if (dirty) {
             dirty->push_back(h.n_regions());
+        }
+        // reserve for r_cap regions (pages are only touched when used), else grow by 1/4: doubling leaves up to
+        // half of these large arrays unused
+        if (h.ksum.size() + dk > h.ksum.capacity()) {
+            const size_t n = (size_t) h.r_cap > h.count.size() ? (size_t) h.r_cap : h.count.size() + h.count.size() / 4 + 64;
+            h.ksum.reserve(n * dk);
+            h.ksq.reserve(n * dk);
+            h.vsum.reserve(n * dv);
+            if (p_max > 0) {
+                h.lk.reserve(n * dk);
+                h.lq.reserve(n * dk);
+                h.lv.reserve(n * dv);
+            }
         }
         const float * k = key(p);
         h.ksum.insert(h.ksum.end(), k, k + dk);
@@ -778,6 +793,7 @@ void llama_lod::begin_ubatch(const llama_ubatch & ubatch) {
         for (auto & G : pimpl->gpu_layers) {
             G.host = lod_layer();
             G.host.heads.resize(n_head_kv);
+            for (auto & hs : G.host.heads) { hs.r_cap = pimpl->R_max; }
             if (G.ctab) {
                 ggml_backend_tensor_memset(G.ctab, 0, 0, ggml_nbytes(G.ctab));
                 for (auto & v : G.score)  { v.clear(); }
@@ -904,8 +920,12 @@ static void lod_upload_head(const lod_gpu_layer & G, int h, const lod_head & hs,
             ggml_backend_tensor_set(G.vct, f16.data(), (size_t) h * G.vct->nb[2], (size_t) R_max * dv * sizeof(ggml_fp16_t));
             if (G.kvar) {
                 f32.resize((size_t) R * dk);
-                for (size_t i = 0; i < f32.size(); ++i) {
-                    f32[i] = std::min(hs.kvar[i], 65504.0f);
+                for (int r = 0; r < R; ++r) {
+                    const float inv = 1.0f / hs.count[r];
+                    for (int d = 0; d < dk; ++d) {
+                        const float mu = hs.ksum[(size_t) r * dk + d] * inv;
+                        f32[(size_t) r * dk + d] = std::min(std::max(0.0f, hs.ksq[(size_t) r * dk + d] * inv - mu * mu), 65504.0f);
+                    }
                 }
                 set_table(G.kvar, f32.data());
             }
@@ -1124,9 +1144,6 @@ void llama_lod::rebalance_gpu() {
             for (int r = 0; r < R; ++r) {
                 GGML_ASSERT(hs.count[r] > 0.0f && "LoD: rebalance left an empty region");
             }
-            if (params.summary != 0) {
-                refresh_kvar(hs, dk);
-            }
             lod_upload_head(G, (int) h, hs, R_max, dk, dv, pimpl->n_ctx);
         });
     }
@@ -1323,13 +1340,9 @@ void llama_lod::update_gpu() {
                 [&](int64_t p) { return vb + ((size_t) (p - first) * nkv + h) * dv; },
                 use_hint ? hint[il].data() + (size_t) h * cnt : nullptr, 1, &dirty[j], (int32_t) pimpl->P_max, &pdirty[j], &prows[j]);
             if (!scatter) {
-                if (params.summary != 0) {
-                    refresh_kvar(hs, dk);
-                }
                 lod_upload_head(G, h, hs, R_max, dk, dv, pimpl->n_ctx);
                 return;
             }
-            hs.kvar.resize((size_t) hs.n_regions() * dk);
             auto & out = packed[j];
             out.resize(dirty[j].size() * 3 * dk);
             for (size_t i = 0; i < dirty[j].size(); ++i) {
@@ -1339,7 +1352,6 @@ void llama_lod::update_gpu() {
                 for (int d = 0; d < dk; ++d) {
                     const float mu = hs.ksum[(size_t) r * dk + d] * inv;
                     const float var = std::max(0.0f, hs.ksq[(size_t) r * dk + d] * inv - mu * mu);
-                    hs.kvar[(size_t) r * dk + d] = var;
                     o[d]          = ggml_fp32_to_fp16(mu);
                     o[dk + d]     = ggml_fp32_to_fp16(hs.vsum[(size_t) r * dv + d] * inv);
                     o[2 * dk + d] = ggml_fp32_to_fp16(std::min(var, 65504.0f));

@@ -611,3 +611,5 @@ VRAM cache in pages (68aa05d28): with three tiers the cache units are full pages
 256K, KV in RAM, three-tier rc64 with 128 pages, page cache 2000 MiB: decode 23.1 t/s, prompt 399 t/s, passkey correct, 37.8 GB host RAM peak (two-tier rc16 with cache 2500: 25.2 t/s, prompt 430 t/s).
 
 Retrieval at 128K with three tiers (rc64, 128 pages, KV in RAM, page cache 3000 MiB): 7/7 correct on the Nanbeige 126K passkey and multikey prompts (`tasks_nb_128k.jsonl`), about 226 s prompt each.
+
+Host RAM (128K, three-tier rc128 sg32, KV in RAM, cache 2500): the per-region host arrays grew by doubling and kept a key variance copy that only the CPU path reads. Reserving them once for R_max regions (untouched pages stay unallocated) and computing the variance at upload time: peak 34.5 -> 26.7 GB (12.9 GB of it is the pinned KV cache). Output unchanged (bit-identical KL); decode 22.2 t/s, prompt 392 t/s (one run each, the earlier run had 420).
