@@ -46,6 +46,7 @@ class Ctx:
     metric = {}             # layer -> A [nkv, d, d]
     qstat = None            # layer -> accumulated q q^T, when collecting
     stats = {}
+    poskl = None            # per-position KL, when collecting
 
 
 def lod_heads(q, K, V, layer, s):
@@ -56,7 +57,8 @@ def lod_heads(q, K, V, layer, s):
     g = H // nkv
     with torch.no_grad():
         Kd = K.detach().float()
-        Kb = torch.einsum("tkd,ked->tke", Kd, Ctx.metric[layer]) if layer in Ctx.metric else Kd
+        use_m = layer in Ctx.metric and (a.metric_layers is None or layer in a.metric_layers)
+        Kb = torch.einsum("tkd,ked->tke", Kd, Ctx.metric[layer]) if use_m else Kd
         heads, cov, _, _, _ = R.build(P, Kb, V.detach().float(), T)
     t = torch.arange(T, device=K.device)
     pos = T - Qn + torch.arange(Qn, device=K.device)
@@ -112,6 +114,12 @@ def lod_heads(q, K, V, layer, s):
         for b0 in range(0, Qn, a.qblock):
             sl = slice(b0, b0 + a.qblock)
             ob.append(checkpoint(block, qg[sl], opened[sl], causal[sl], Kf, Vf, mean, var, vmean, gvec, lnw, use_reentrant=False))
+            if a.attn_err:
+                with torch.no_grad():
+                    lgd = (s * torch.einsum("bgd,td->bgt", qg[sl], Kf)).masked_fill(~causal[sl][:, None], -torch.inf)
+                    ref = torch.softmax(lgd, -1) @ Vf
+                    e = (ob[-1] - ref).norm(dim=-1) / ref.norm(dim=-1).clamp_min(1e-12)
+                    Ctx.stats.setdefault(("err", layer), []).append(e.flatten())
         out.append(torch.cat(ob))
     return torch.cat(out, 1)                                               # [Qn, H, dv]
 
@@ -162,7 +170,10 @@ def kl_last(model, ids, teacher_lp, a):
         # top-k terms plus the rest of the mass as one bucket
         rt = (1 - pt.sum(-1)).clamp_min(1e-8)
         rs = (1 - sl.exp().sum(-1)).clamp_min(1e-8)
-        tot = tot + (pt * (tl - sl)).sum() + (rt * (rt.log() - rs.log())).sum()
+        kp = (pt * (tl - sl)).sum(-1) + rt * (rt.log() - rs.log())
+        if Ctx.poskl is not None:
+            Ctx.poskl.append(kp.detach().cpu())
+        tot = tot + kp.sum()
     return tot / n
 
 
@@ -193,12 +204,17 @@ def main():
     ap.add_argument("--lora-alpha", type=float, default=16.0)
     ap.add_argument("--summary", action="store_true")
     ap.add_argument("--metric", action="store_true")
+    ap.add_argument("--metric-layers", help="comma list: apply the metric only to these layers")
+    ap.add_argument("--pos-kl", action="store_true", help="report how the KL is spread over positions")
+    ap.add_argument("--attn-err", action="store_true", help="also report the per-layer attention error against dense")
+    ap.add_argument("--summary-init", help="lod_adapt.py --out file to start the summary weights from")
     ap.add_argument("--epochs", type=int, default=3)
     ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--slr", type=float, default=3e-3, help="lr of the summary weights")
     ap.add_argument("--out")
     a = ap.parse_args()
     a.ubatch = a.q_last
+    a.metric_layers = [int(x) for x in a.metric_layers.split(",")] if a.metric_layers else None
     torch.backends.cuda.matmul.allow_tf32 = True
     dev = "cuda"
     Ctx.args, Ctx.q_last = a, a.q_last
@@ -260,8 +276,15 @@ def main():
     sparams = []
     if a.summary:
         for il in att_layers:
-            gv = torch.nn.Parameter(torch.full((nkv, hd), a.gamma, device=dev))
-            lw = torch.nn.Parameter(torch.ones(nkv, device=dev))
+            gv = torch.full((nkv, hd), a.gamma, device=dev)
+            lw = torch.ones(nkv, device=dev)
+            if a.summary_init:
+                # start from statically trained weights (lod_adapt.py --out), keyed "layer.kvh"
+                st = torch.load(a.summary_init)["summary"]
+                for k in range(nkv):
+                    gv[k] = st[f"{il}.{k}"]["gvec"].to(dev)
+                    lw[k] = st[f"{il}.{k}"]["lnw"].to(dev)
+            gv, lw = torch.nn.Parameter(gv), torch.nn.Parameter(lw)
             Ctx.summ[il] = (gv, lw)
             sparams += [gv, lw]
     groups = []
@@ -275,9 +298,25 @@ def main():
     def evaluate(tag):
         Ctx.mode = "lod"
         Ctx.stats = {}
+        Ctx.poskl = [] if a.pos_kl else None
         with torch.no_grad():
             kls = [float(kl_last(model, ids, tl, a)) for ids, tl in zip(ev, t_ev)]
+        if a.pos_kl:
+            pk = torch.cat(Ctx.poskl)
+            srt = pk.sort(descending=True).values
+            tot = float(pk.sum())
+            print(f"{tag:10s} per-position KL: median {float(pk.median()):.5f}, share of top 1% {float(srt[:len(srt) // 100].sum()) / tot:.2f}, "
+                  f"top 5% {float(srt[:len(srt) // 20].sum()) / tot:.2f}, top 20 positions {float(srt[:20].sum()) / tot:.2f}", flush=True)
+            ids0 = ev[0][0, -a.q_last:]
+            for i in pk.topk(8).indices.tolist():
+                ctx = tok.decode(ids0[max(0, i - 12):i + 1]).replace("\n", " ")
+                nxt = tok.decode(ids0[i + 1:i + 2]) if i + 1 < len(ids0) else ""
+                print(f"   pos {i}: KL {float(pk[i]):.3f}  ...{ctx[-70:]!r} -> {nxt!r}", flush=True)
         op = sum(Ctx.stats.get("opened", [0])) / max(len(Ctx.stats.get("opened", [])), 1)
+        if a.attn_err:
+            errs = {k[1]: float(torch.cat(v).mean()) for k, v in Ctx.stats.items() if isinstance(k, tuple)}
+            print(f"{tag:10s} attn err " + " ".join(f"{k}:{v:.4f}" for k, v in sorted(errs.items())) +
+                  f"  mean {sum(errs.values()) / len(errs):.4f}", flush=True)
         print(f"{tag:10s} eval KL {sum(kls) / len(kls):.5f}  per chat {[round(x, 5) for x in kls]}  opened {op:.1f}  {time.time() - t0:.0f} s", flush=True)
         return kls
 
