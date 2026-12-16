@@ -15,7 +15,7 @@
 //           W == 0: k/v are the full cache; opened members are read from the host rows if there are any
 //           W >  0: k/v are a ring of the last W positions (row p % W); older positions come from the host rows
 //           (the whole cache lives there, kv=host)
-//           then (kv=host with a VRAM cache, else 0) a 64-bit pointer to the cache table I32 [3*R_max, n_kv_head]
+//           then (kv=host with a VRAM cache, else 0) a 64-bit pointer to the cache table I32 [3*R_max (+ 2*P_max with pages), n_kv_head]
 //           (per region: arena slot of its first cached member, cached member count, open count), a 64-bit
 //           pointer to the arena (per kv head: slots of K row + V row), the slots per kv head, and the slot bytes,
 //           then (flag 128) a 64-bit pointer to the mean values F16 [R_max, D, n_kv_head] (transposed)
@@ -256,6 +256,12 @@ static __device__ __forceinline__ int lod_seg_find(const int * pre, const int n,
         if (pre[mid] <= li) { lo = mid; } else { hi = mid - 1; }
     }
     return lo;
+}
+
+// cache table of one kv head: first slot, cached members, open count of each region [3*R_max], then with pages
+// slot + 1 (0: not cached) and open count of each page [2*P_max]
+static __device__ __forceinline__ int64_t lod_ct_stride(const int32_t * dyn, const int R_max) {
+    return 3*(int64_t) R_max + 2*(int64_t) dyn[LOD_DYN_PMAX];
 }
 
 struct lod_pos_info {
@@ -531,7 +537,7 @@ static __global__ void __launch_bounds__(LOD_NT) lod_union_kernel(
     memcpy(&ctp, dyn + 10, sizeof(ctp));
     // the VRAM cache follows decode: prompt queries are not counted
     if (ctp && p.n_q == 1) {
-        int32_t * hits = (int32_t *) ctp + (int64_t) kvh*3*p.R_max + 2*p.R_max;
+        int32_t * hits = (int32_t *) ctp + kvh*lod_ct_stride(dyn, p.R_max) + 2*p.R_max;
         for (int j = tid; j < n_u; j += LOD_NT) {
             atomicAdd(&hits[u_ids[j]], 1);
         }
@@ -764,7 +770,7 @@ static __global__ void __launch_bounds__(LOD_X_NT) lod_gexact_kernel(
     unsigned long long ctp, arp;
     memcpy(&ctp, dyn + 10, sizeof(ctp));
     memcpy(&arp, dyn + 12, sizeof(arp));
-    const int32_t * ctab = ctp ? (const int32_t *) ctp + (int64_t) kvh*3*p.R_max : nullptr;
+    const int32_t * ctab = ctp ? (const int32_t *) ctp + kvh*lod_ct_stride(dyn, p.R_max) : nullptr;
     const int64_t slot_b = dyn[15];
     const char * arena = arp ? (const char *) arp + (int64_t) kvh*dyn[14]*slot_b : nullptr;
 
@@ -1038,7 +1044,7 @@ static __global__ void __launch_bounds__(LOD_X_NT) lod_gexact_mma_kernel(
     unsigned long long ctp, arp;
     memcpy(&ctp, dyn + 10, sizeof(ctp));
     memcpy(&arp, dyn + 12, sizeof(arp));
-    const int32_t * ctab = ctp ? (const int32_t *) ctp + (int64_t) kvh*3*p.R_max : nullptr;
+    const int32_t * ctab = ctp ? (const int32_t *) ctp + kvh*lod_ct_stride(dyn, p.R_max) : nullptr;
     const int64_t slot_b = dyn[15];
     const char * arena = arp ? (const char *) arp + (int64_t) kvh*dyn[14]*slot_b : nullptr;
 
@@ -2692,15 +2698,6 @@ static __global__ void __launch_bounds__(LOD_NT) lod_page_cand_kernel(
     }
     __syncthreads();
 
-    unsigned long long ctp;
-    memcpy(&ctp, dyn + 10, sizeof(ctp));
-    if (ctp && p.n_q == 1) {
-        int32_t * hits = (int32_t *) ctp + (int64_t) kvh*3*p.R_max + 2*p.R_max;
-        for (int j = tid; j < n_u; j += LOD_NT) {
-            atomicAdd(&hits[u_ids[j]], 1);
-        }
-    }
-
     // 4 union regions per thread (n_u <= LOD_MAXSEG = 4*LOD_NT)
     int np[4];
 #pragma unroll
@@ -2711,6 +2708,16 @@ static __global__ void __launch_bounds__(LOD_NT) lod_page_cand_kernel(
             // the last page of a region is empty when the size is a multiple of LOD_PAGE
             const int r = u_ids[j];
             np[i] = min(poffs[r + 1] - poffs[r], (offs[r + 1] - offs[r] + LOD_PAGE - 1) / LOD_PAGE);
+        }
+    }
+    // the VRAM cache counts the opens of the regions without pages here, of the pages in the segment kernel
+    unsigned long long ctp;
+    memcpy(&ctp, dyn + 10, sizeof(ctp));
+    if (ctp) {
+        int32_t * hits = (int32_t *) ctp + kvh*lod_ct_stride(dyn, p.R_max) + 2*p.R_max;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            if (4*tid + i < n_u && np[i] == 0) { atomicAdd(&hits[u_ids[4*tid + i]], 1); }
         }
     }
     int nc = 0;
@@ -2899,7 +2906,8 @@ static __global__ void __launch_bounds__(LOD_NT) lod_page_seg_kernel(
     const int32_t * offs = meta + (int64_t) kvh*p.meta_ne0;
     unsigned long long ctp;
     memcpy(&ctp, dyn + 10, sizeof(ctp));
-    const int32_t * ctab = ctp ? (const int32_t *) ctp + (int64_t) kvh*3*p.R_max : nullptr;
+    int32_t * ctab = ctp ? (int32_t *) ctp + kvh*lod_ct_stride(dyn, p.R_max) : nullptr;
+    const int P_max = dyn[LOD_DYN_PMAX];
     __shared__ int tmp[LOD_NW];
 
     const int per = (nc + LOD_NT - 1) / LOD_NT;
@@ -2914,11 +2922,21 @@ static __global__ void __launch_bounds__(LOD_NT) lod_page_seg_kernel(
     for (int c = c0; c < c1; ++c) {
         if (x.obits[c / 32] & (1u << (c % 32))) {
             if (o < LOD_MAXSEG) {
-                const int r = x.reg[c], off = x.st[c] - offs[r];
+                const int r = x.reg[c], pid = x.pid[c];
                 x.seg_st[o]  = x.st[c];
                 x.seg_pre[o] = k;
-                x.seg_cs[o]  = ctab ? ctab[r] + off : 0;
-                x.seg_cn[o]  = ctab ? max(0, ctab[p.R_max + r] - off) : 0;
+                if (!ctab) {
+                    x.seg_cs[o] = 0;
+                    x.seg_cn[o] = 0;
+                } else if (pid >= 0) {
+                    const int ps = ctab[3*p.R_max + pid];
+                    x.seg_cs[o] = ps - 1;
+                    x.seg_cn[o] = ps > 0 ? x.len[c] : 0;
+                    atomicAdd(&ctab[3*p.R_max + P_max + pid], 1);
+                } else {
+                    x.seg_cs[o] = ctab[r];
+                    x.seg_cn[o] = ctab[p.R_max + r];
+                }
             }
             o++;
             k += x.len[c];

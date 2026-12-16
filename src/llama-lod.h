@@ -152,6 +152,7 @@ struct llama_lod {
 
 private:
     void refresh_cache();
+    void refresh_cache_pages(int il, int h, int32_t * slot, std::vector<int32_t> & fl);
 public:
 
     // builds the attention of layer il; q: [dk, n_head, n_tokens], k/v: the layer's KV cache

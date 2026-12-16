@@ -17,6 +17,7 @@
 #include <sstream>
 #include <atomic>
 #include <thread>
+#include <unordered_map>
 
 //
 // parameters
@@ -300,9 +301,12 @@ struct lod_gpu_layer {
     lod_layer host; // regions on the host (no K/V copies)
 
     // kv=host VRAM cache of opened regions' members
-    ggml_tensor * ctab  = nullptr; // I32 [3*R_max, n_kv_head]: first slot, cached members, open count of each region
+    // I32 [3*R_max (+ 2*P_max), n_kv_head]: first slot, cached members, open count of each region; with pages
+    // slot + 1 and open count of each page
+    ggml_tensor * ctab  = nullptr;
     ggml_tensor * arena = nullptr; // I8 [n_kv_head * slots * slot_bytes]: K row + V row per slot
     std::vector<std::vector<float>>                score;  // per kv head: decayed open count of each region
+    std::vector<std::vector<float>>                pscore; // per kv head: decayed open count of each page
     struct cslot { int r, n, s; }; // region, cached members, first slot
     std::vector<std::vector<cslot>> cached; // per kv head
 };
@@ -416,9 +420,10 @@ llama_lod::llama_lod(const llama_lod_params & params, int n_layer, int n_head, i
             }
             G.dyn  = ggml_view_1d(ctx, dyn_all, LOD_DYN, (size_t) il * LOD_DYN * sizeof(int32_t));
             if (pimpl->slots > 0) {
-                G.ctab  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 3 * pimpl->R_max, n_head_kv);
+                G.ctab  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 3 * pimpl->R_max + 2 * pimpl->P_max, n_head_kv);
                 G.arena = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, n_head_kv * pimpl->slots * pimpl->slot_b);
                 G.score.assign(n_head_kv, std::vector<float>());
+                G.pscore.assign(n_head_kv, std::vector<float>(pimpl->P_max, 0.0f));
                 G.cached.assign(n_head_kv, {});
             }
             if (params.kv) {
@@ -777,6 +782,7 @@ void llama_lod::begin_ubatch(const llama_ubatch & ubatch) {
                 ggml_backend_tensor_memset(G.ctab, 0, 0, ggml_nbytes(G.ctab));
                 for (auto & v : G.score)  { v.clear(); }
                 for (auto & v : G.cached) { v.clear(); }
+                for (auto & v : G.pscore) { std::fill(v.begin(), v.end(), 0.0f); }
             }
         }
     }
@@ -1128,6 +1134,7 @@ void llama_lod::rebalance_gpu() {
     for (auto & G : pimpl->gpu_layers) {
         if (G.ctab) {
             for (auto & v : G.cached) { v.clear(); }
+                for (auto & v : G.pscore) { std::fill(v.begin(), v.end(), 0.0f); }
             std::vector<int32_t> zero(ggml_nelements(G.ctab), 0);
             ggml_backend_tensor_set(G.ctab, zero.data(), 0, ggml_nbytes(G.ctab));
         }
@@ -1792,13 +1799,105 @@ ggml_tensor * llama_lod::build_attn(ggml_context * ctx, ggml_tensor * q, ggml_te
                           lod_attn_op, GGML_N_TASKS_MAX, &op);
 }
 
+// VRAM cache with pages: the units are full pages and regions without pages (at most LOD_PAGE members), one block of
+// LOD_PAGE slots each; rank them by decayed open counts, the cached units that stay keep their blocks
+void llama_lod::refresh_cache_pages(int il, int h, int32_t * slot, std::vector<int32_t> & fl) {
+    auto & G = pimpl->gpu_layers[il];
+    const lod_head & hs = G.host.heads[h];
+    const int64_t R_max = pimpl->R_max, P_max = pimpl->P_max, NB = pimpl->slots / LOD_PAGE;
+    const int R = hs.n_regions();
+    int32_t * cn    = slot + R_max;
+    int32_t * hits  = slot + 2 * R_max;
+    int32_t * pslot = slot + 3 * R_max;
+    int32_t * phits = pslot + P_max;
+    auto & score  = G.score[h];
+    auto & pscore = G.pscore[h];
+    score.resize(R, 0.0f);
+
+    // unit id: region r >= 0, page p as -1 - p; the page's region and index for the fill
+    struct unit { int id, r, i; float s; };
+    std::vector<unit> units;
+    for (int r = 0; r < R; ++r) {
+        const int n = (int) hs.members[r].size();
+        score[r] = 0.5f * score[r] + (float) hits[r];
+        if (hs.pages[r].empty()) {
+            if (score[r] > 0.0f && n > 0 && n <= LOD_PAGE) {
+                units.push_back({ r, r, 0, score[r] });
+            }
+            continue;
+        }
+        for (int i = 0; i < (int) hs.pages[r].size(); ++i) {
+            const int pid = hs.pages[r][i];
+            pscore[pid] = 0.5f * pscore[pid] + (float) phits[pid];
+            if (pscore[pid] > 0.0f && LOD_PAGE * (i + 1) <= n) {
+                units.push_back({ -1 - pid, r, i, pscore[pid] });
+            }
+        }
+    }
+    std::sort(units.begin(), units.end(), [](const unit & a, const unit & b) { return a.s > b.s || (a.s == b.s && a.id < b.id); });
+    if ((int64_t) units.size() > NB) {
+        units.resize(NB);
+    }
+    std::unordered_map<int, size_t> want;
+    for (size_t u = 0; u < units.size(); ++u) {
+        want[units[u].id] = u;
+    }
+    // keep the wanted units (a region must still have no pages and the same member count)
+    auto & old = G.cached[h];
+    std::vector<lod_gpu_layer::cslot> keep;
+    std::vector<char> used(NB, 0);
+    std::unordered_map<int, char> kept;
+    for (const auto & c : old) {
+        auto it = want.find(c.r);
+        if (it == want.end()) {
+            continue;
+        }
+        if (c.r >= 0 && (c.r >= R || !hs.pages[c.r].empty() || (int) hs.members[c.r].size() != c.n)) {
+            continue;
+        }
+        keep.push_back(c);
+        kept[c.r] = 1;
+        used[c.s / LOD_PAGE] = 1;
+    }
+    int64_t nb = 0;
+    for (const auto & u : units) {
+        if (kept.count(u.id)) {
+            continue;
+        }
+        while (nb < NB && used[nb]) { nb++; }
+        if (nb >= NB) {
+            break;
+        }
+        used[nb] = 1;
+        const int s0 = (int) (nb * LOD_PAGE);
+        const int m0 = u.id >= 0 ? 0 : LOD_PAGE * u.i;
+        const int n  = u.id >= 0 ? (int) hs.members[u.r].size() : LOD_PAGE;
+        keep.push_back({ u.id, n, s0 });
+        for (int i = 0; i < n; ++i) {
+            fl.push_back(h);
+            fl.push_back(s0 + i);
+            fl.push_back(hs.members[u.r][m0 + i]);
+        }
+    }
+    old = keep;
+    std::fill(slot, slot + 3 * R_max + 2 * P_max, 0);
+    for (const auto & c : old) {
+        if (c.r >= 0) {
+            slot[c.r] = c.s;
+            cn[c.r]   = c.n;
+        } else {
+            pslot[-1 - c.r] = c.s + 1;
+        }
+    }
+}
+
 // VRAM cache: rank the regions of every (layer, kv head) by their decayed open count, fill the slots in that
 // rank the regions by decayed open counts; the cached regions that stay keep their slots, the new ones go to free
 // slot ranges (first fit) and their rows are copied from the host cache on the GPU
 void llama_lod::refresh_cache() {
     const int64_t t0 = ggml_time_us();
     const int nkv = n_head_kv;
-    const int64_t R_max = pimpl->R_max, B = pimpl->slots;
+    const int64_t R_max = pimpl->R_max, P_max = pimpl->P_max, B = pimpl->slots, CT = 3 * R_max + 2 * P_max;
     std::vector<int> todo;
     for (int il = 0; il < n_layer; ++il) {
         if (pimpl->gpu_layers[il].ctab && pimpl->gpu_layers[il].k_src) {
@@ -1808,12 +1907,16 @@ void llama_lod::refresh_cache() {
     std::vector<std::vector<int32_t>> fills(todo.size()); // (kv head, slot, position) triplets
     lod_parallel_for(todo.size(), [&](size_t j) {
         auto & G = pimpl->gpu_layers[todo[j]];
-        std::vector<int32_t> tab((size_t) 3 * R_max * nkv);
+        std::vector<int32_t> tab((size_t) CT * nkv);
         ggml_backend_tensor_get(G.ctab, tab.data(), 0, tab.size() * sizeof(int32_t));
         for (int h = 0; h < nkv; ++h) {
             const lod_head & hs = G.host.heads[h];
             const int R = hs.n_regions();
-            int32_t * slot = tab.data() + (size_t) h * 3 * R_max;
+            int32_t * slot = tab.data() + (size_t) h * CT;
+            if (P_max > 0) {
+                refresh_cache_pages(todo[j], h, slot, fills[j]);
+                continue;
+            }
             int32_t * cn   = slot + R_max;
             int32_t * hits = slot + 2 * R_max;
             auto & score = G.score[h];
