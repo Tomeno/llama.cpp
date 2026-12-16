@@ -599,3 +599,13 @@ KV cache in RAM (`kv=host`, VRAM cache `cache=MiB` as noted), same prompt settin
 | three-tier rc128, 128 pages, sg32 (0.144), cache 4000 / 2500 | 28.8 | 552 | 23.1 | 420 |
 
 With the KV cache in RAM the smaller exact-key set counts more: at 128K three-tier rc128 sg32 is 12% faster than two-tier rc64 sg32 at lower KL, and at 64K three-tier rc64 matches two-tier rc32 sg32 in decode at lower KL and 29% faster prompts. sg32 needs more host RAM: the 128K three-tier sg32 run peaked at 34.5 GB (two-tier rc64 sg32: 26.2 GB); the host keeps sums of every region and of the last page of every region. At 128K, three-tier sg32 with a 4000 MiB VRAM cache does not fit in 16 GB.
+
+VRAM cache in pages (68aa05d28): with three tiers the cache units are full pages and regions without pages (at most 16 members), one block of 16 slots each, ranked by decayed open counts; before, it held a prefix of each hot region's members, so the opened pages deep inside big regions were rarely cached. Output is the same with and without the cache (Nanbeige 3K KL bit-identical at cache 0 / 60 / 300 MiB). 128K, three-tier rc64, 128 pages:
+
+| VRAM cache | region cache t/s | page cache t/s |
+|---|---|---|
+| none | 20.1 | |
+| 500 MiB | 21.9 | 23.8 |
+| 3000 MiB | 27.2 | 28.4 |
+
+256K, KV in RAM, three-tier rc64 with 128 pages, page cache 2000 MiB: decode 23.1 t/s, prompt 399 t/s, passkey correct, 37.8 GB host RAM peak (two-tier rc16 with cache 2500: 25.2 t/s, prompt 430 t/s).
