@@ -2649,7 +2649,7 @@ static __global__ void __launch_bounds__(QM == 16 ? LOD_GMAX*WARP_SIZE : LOD_M32
 }
 
 // prompt, three tiers: the queries of a tile pick pages from the pages of the tile's routed regions; a page opens
-// when its logit is within delta (dyn[29]) of the best page of a (query, head) row of the tile; regions without pages open whole.
+// when its logit is within delta (dyn[29]) of the best routed region of a (query, head) row of the tile; regions without pages open whole.
 // grid (ceil(n_q/QM), n_kv_head), G*QM/16 warps; writes the tile lists (lod_ppg_at)
 template <int D> static size_t lod_ppg_smem(const int G, const int QM, const int R_max, const int cmax) {
     constexpr int RT = lod_p_rt<D>();
@@ -2659,8 +2659,8 @@ template <int D> static size_t lod_ppg_smem(const int G, const int QM, const int
 
 template <int D, int QM, ggml_type TT>
 static __global__ void __launch_bounds__(QM == 16 ? LOD_GMAX*WARP_SIZE : LOD_M32_NT) lod_ppg_kernel(
-        const char * __restrict__ q, const int32_t * __restrict__ meta, const int32_t * __restrict__ dyn,
-        float * __restrict__ dst, const lod_attn_params p, const int cmax) {
+        const char * __restrict__ q, const char * __restrict__ kc, const char * __restrict__ kvar, const int32_t * __restrict__ meta,
+        const int32_t * __restrict__ dyn, float * __restrict__ dst, const lod_attn_params p, const int64_t nb2, const int cmax) {
 #if defined(LOD_MMA) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
     constexpr int RT = lod_p_rt<D>(), LQ = D + 8, NQB = QM/16, RB = lod_row_bytes<TT, D>();
     const int G  = p.H / p.n_kv_head, NW = G*NQB, NT = NW*WARP_SIZE;
@@ -2765,18 +2765,30 @@ static __global__ void __launch_bounds__(QM == 16 ? LOD_GMAX*WARP_SIZE : LOD_M32
     float delta;
     memcpy(&delta, dyn + 29, sizeof(delta));
 
-    // pass 0: the best page logit of every row; pass 1: open the pages within delta of it
+    // pass 0: the best routed region logit of every row; pass 1: open the pages within delta of it
+    const char * rk = kc + (int64_t) kvh*nb2;
+    const char * rv = var && kvar ? kvar + (int64_t) kvh*nb2 : nullptr;
     float ma = -INFINITY, mb = -INFINITY;
     for (int pass = 0; pass < 2; ++pass) {
-        for (int c0 = 0; c0 < nc; c0 += RT) {
+        const int n_it = pass == 0 ? n_u : nc;
+        for (int c0 = 0; c0 < n_it; c0 += RT) {
             __syncthreads();
             for (int i = tid; i < RT*(D/32); i += NT) {
                 const int j = i / (D/32), blk = i % (D/32), cc = c0 + j;
-                const int pid = cc < nc ? c_pid[cc] : -1;
                 half2 * kd = (half2 *) (Tb + j*LQ + 32*blk), * vd = (half2 *) (Tb + (RT + j)*LQ + 32*blk);
-                if (pid >= 0) {
-                    lod_load32<TT>(pk + (int64_t) pid*RB, blk, kd);
-                    if (var) { lod_load32<TT>(pv + (int64_t) pid*RB, blk, vd); }
+                const char * kr = nullptr, * vr = nullptr;
+                if (cc < n_it) {
+                    if (pass == 0) {
+                        kr = rk + (int64_t) u_r[cc]*RB;
+                        vr = rv ? rv + (int64_t) u_r[cc]*RB : nullptr;
+                    } else if (c_pid[cc] >= 0) {
+                        kr = pk + (int64_t) c_pid[cc]*RB;
+                        vr = var ? pv + (int64_t) c_pid[cc]*RB : nullptr;
+                    }
+                }
+                if (kr) {
+                    lod_load32<TT>(kr, blk, kd);
+                    if (vr) { lod_load32<TT>(vr, blk, vd); }
                 } else {
 #pragma unroll
                     for (int x = 0; x < 16; ++x) { kd[x] = __float2half2_rn(0.0f); vd[x] = __float2half2_rn(0.0f); }
@@ -2784,7 +2796,10 @@ static __global__ void __launch_bounds__(QM == 16 ? LOD_GMAX*WARP_SIZE : LOD_M32
             }
             if (tid < RT) {
                 const int cc = c0 + tid;
-                const int n  = cc < nc && c_pid[cc] >= 0 ? c_sz[cc] : 0;
+                int n = 0;
+                if (cc < n_it) {
+                    n = pass == 0 ? offs[u_r[cc] + 1] - offs[u_r[cc]] : c_pid[cc] >= 0 ? c_sz[cc] : 0;
+                }
                 s_n[tid]    = n;
                 s_logn[tid] = n > 0 ? logf((float) n) : 0.0f;
             }
@@ -2855,7 +2870,7 @@ static __global__ void __launch_bounds__(QM == 16 ? LOD_GMAX*WARP_SIZE : LOD_M32
         *lod_ppg_at(dst, p, kvh, G, t0, nt, 2) = cb;
     }
 #else
-    GGML_UNUSED_VARS(q, meta, dyn, dst, p, cmax);
+    GGML_UNUSED_VARS(q, kc, kvar, meta, dyn, dst, p, nb2, cmax);
     NO_DEVICE_CODE;
 #endif
 }
@@ -3072,10 +3087,21 @@ static __global__ void __launch_bounds__(QM == 16 ? LOD_GMAX*WARP_SIZE : LOD_M32
                     for (int x = 0; x < 16; ++x) { kd[x] = __float2half2_rn(0.0f); vd[x] = __float2half2_rn(0.0f); }
                 }
             }
-            for (int i = tid; i < RT*D; i += NT) {
-                const int j = i / D, d = i % D, cc = c0 + j;
+            for (int i = tid; i < RT*(D/32); i += NT) {
+                const int j = i / (D/32), blk = i % (D/32), cc = c0 + j;
                 const int pid = cc < n_cl ? *lod_ppg_at(dst, p, kvh, G, t0, nt, cb + 2*cc) : -1;
-                Ms[d*LV + j] = __float2half(pid >= 0 ? lod_load<TT>(pm + (int64_t) pid*RB, d) : 0.0f);
+                half2 m2[16];
+                if (pid >= 0) {
+                    lod_load32<TT>(pm + (int64_t) pid*RB, blk, m2);
+                } else {
+#pragma unroll
+                    for (int x = 0; x < 16; ++x) { m2[x] = __float2half2_rn(0.0f); }
+                }
+#pragma unroll
+                for (int x = 0; x < 16; ++x) {
+                    Ms[(32*blk + 2*x)*LV + j]     = __low2half(m2[x]);
+                    Ms[(32*blk + 2*x + 1)*LV + j] = __high2half(m2[x]);
+                }
             }
             if (tid < RT) {
                 const int cc = c0 + tid;
@@ -4036,7 +4062,8 @@ static void lod_attn_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
             const size_t sp = lod_ppg_smem<D>(G, QM, p.R_max, cmax);
             auto launch_pg = [&](auto kern) {
                 CUDA_CHECK(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sp));
-                kern<<<grid_p, nthr_p, sp, stream>>>((const char *) q->data, meta, dyn, out, pt, cmax);
+                kern<<<grid_p, nthr_p, sp, stream>>>((const char *) q->data, (const char *) c->data, cv ? (const char *) cv->data : nullptr,
+                    meta, dyn, out, pt, c->nb[2], cmax);
             };
             if (QM == 32) {
                 if constexpr (D <= 128) {
