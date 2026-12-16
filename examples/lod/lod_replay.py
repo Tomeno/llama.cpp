@@ -318,11 +318,15 @@ def attend_pages(P, h, q, K, V, pos, coverage, scale, routed, force=None):
     if force is not None:
         pass  # opened pages come from the group
     elif P.page_global:
-        n_open = P.page_budget or int(own_routed.sum()) * P.pages
         sc = pl.masked_fill(~in_own, -torch.inf)
-        top = torch.topk(sc, min(n_open, int(in_own.sum()))).indices
-        popen = torch.zeros(h.n_pages, dtype=torch.bool, device=dev)
-        popen[top] = True
+        if P.page_rel > 0:
+            # every page within page_rel of the best page's log-mass
+            popen = in_own & (sc >= sc.max() - P.page_rel)
+        else:
+            n_open = P.page_budget or int(own_routed.sum()) * P.pages
+            top = torch.topk(sc, min(n_open, int(in_own.sum()))).indices
+            popen = torch.zeros(h.n_pages, dtype=torch.bool, device=dev)
+            popen[top] = True
     else:
         sc = pl.masked_fill(~in_own, -torch.inf)
         o1 = torch.sort(-sc, stable=True).indices
@@ -532,6 +536,19 @@ def run_layer(P, dump_dir, il, needle, q_eval, dev):
                 ksel = u[h.pg_of_key] if P.pages else u[h.owner[1:coverage + 1]]
                 res["n_union"] = res.get("n_union", 0) + int(ksel.sum()) + 1 + p - coverage
                 res["n_uq"] = res.get("n_uq", 0) + 1
+            if P.tile > 1 and P.pages and P.page_pool == "tile":
+                # the queries of a tile pick pages from the tile's union of routed regions
+                ps = list(range(n_tok - q_eval, n_tok))
+                for t0 in range(0, len(ps), P.tile):
+                    tp = ps[t0:t0 + P.tile]
+                    ur = torch.stack([union[(kvh, p)][1] for p in tp]).any(0)
+                    u = None
+                    for p in tp:
+                        for qh in range(kvh * g, (kvh + 1) * g):
+                            _, det = attend(P, h, Q[p - q_first, qh], Kh[kvh], Vh[kvh], p, coverage, scale, (None, ur))
+                            u = det["popen"] if u is None else u | det["popen"]
+                    for p in tp:
+                        union[(kvh, p)] = (u, ur)
             if P.tile > 1:
                 # prompt tiles: T consecutive queries share the union of their opened regions (pages)
                 ps = list(range(n_tok - q_eval, n_tok))
@@ -543,6 +560,8 @@ def run_layer(P, dump_dir, il, needle, q_eval, dev):
                         for p in tp:
                             union[(kvh, p)] = (u, ur)
                         ksel = u[h.pg_of_key]
+                        res["n_tile_pscored"] = res.get("n_tile_pscored", 0) + int(ur[h.pg_region].sum())
+                        res["n_tile_regions"] = res.get("n_tile_regions", 0) + int(ur.sum())
                     else:
                         u = torch.stack([union[(kvh, p)] for p in tp]).any(0)
                         for p in tp:
@@ -630,8 +649,9 @@ def main():
     ap.add_argument("--pages", type=int, default=0, help="three tiers: a routed region opens its N best pages")
     ap.add_argument("--page-size", type=int, default=16)
     ap.add_argument("--page-rest", choices=["region", "pages"], default="region", help="summary of a routed region's closed pages")
-    ap.add_argument("--page-pool", choices=["own", "union"], default="own", help="group union: a head picks pages from its own or the group's routed regions")
+    ap.add_argument("--page-pool", choices=["own", "union", "tile"], default="own", help="group union: a head picks pages from its own or the group's routed regions")
     ap.add_argument("--page-budget", type=int, default=0, help="pages opened per head with --page-global (0: route_count * pages)")
+    ap.add_argument("--page-rel", type=float, default=0.0, help="with --page-global: open the pages within this of the best page's log-mass")
     ap.add_argument("--page-global", action="store_true", help="open the best routed*N pages over all routed regions")
     ap.add_argument("--tile", type=int, default=1, help="with --group-union: T consecutive queries share their union (prompt tiles)")
     ap.add_argument("--heavy", type=float, default=0.01, help="dense weight of a heavy archived key")
@@ -669,6 +689,10 @@ def main():
         if P.tile > 1:
             nt = sum(r.get("n_tile_keys", 0) for r in results) / max(sum(r.get("n_tiles", 0) for r in results), 1)
             print(f"archived keys per tile of {P.tile} queries and kv head {nt:.0f}")
+            if P.pages:
+                ntp = sum(r.get("n_tile_pscored", 0) for r in results) / max(sum(r.get("n_tiles", 0) for r in results), 1)
+                ntr = sum(r.get("n_tile_regions", 0) for r in results) / max(sum(r.get("n_tiles", 0) for r in results), 1)
+                print(f"routed regions per tile and kv head {ntr:.0f}, their pages {ntp:.0f}")
         if P.pages:
             print(f"pages scored per kv head {sum(r.get('n_pscored', 0) for r in results) / max(sum(r.get('n_uq', 0) for r in results), 1):.0f}")
     print(f"heavy keys {hn}, dense mass {ht:.3f}, in opened regions {ho:.3f} ({ho / max(ht, 1e-12):.3f})")
