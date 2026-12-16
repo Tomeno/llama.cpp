@@ -2327,8 +2327,7 @@ static __device__ __forceinline__ float lod_p_logit(const float s1, const float 
 
 // a ranks before b: larger key, then smaller index
 static __device__ __forceinline__ bool lod_p_better(const float ka, const int ia, const float kb, const int ib) {
-    const uint32_t ua = lod_fkey(ka), ub = lod_fkey(kb);
-    return ua > ub || (ua == ub && ia < ib);
+    return ka > kb || (ka == kb && ia < ib);
 }
 
 template <int D, int QM, ggml_type TT>
