@@ -74,6 +74,7 @@ bool llama_lod_params::parse(const std::string & spec, std::string & err) {
             else if (key == "table_q8")           { table_q8           = std::stoi(val) != 0; }
             else if (key == "tile_union")         { tile_union         = std::stoi(val) != 0; }
             else if (key == "prefill_route")      { prefill_route      = std::stoi(val); }
+            else if (key == "prefill_pages")      { prefill_pages      = std::stof(val); }
             else if (key == "cache")              { cache              = std::stoi(val); }
             else if (key == "cache_every")        { cache_every        = std::max(1, std::stoi(val)); }
             else if (key == "route_gamma")        { route_gamma        = std::stof(val); }
@@ -154,7 +155,7 @@ std::string llama_lod_params::to_string() const {
        << ",open_all=" << open_all << ",tile=" << tile << ",prefill=" << (prefill_dense ? "dense" : "lod") << ",summary=" << (summary == 0 ? "mean" : summary == 1 ? "iso" : "diag")
        << ",summary_gamma=" << summary_gamma << ",summary_soft=" << summary_soft << ",summary_route=" << summary_route
        << ",route_gamma=" << route_gamma_eff() << ",route_err=" << route_err << ",pages=" << pages << ",group_union=" << group_union << ",table_q8=" << table_q8
-       << ",tile_union=" << tile_union << ",prefill_route=" << prefill_route
+       << ",tile_union=" << tile_union << ",prefill_route=" << prefill_route << ",prefill_pages=" << prefill_pages
        << ",rebalance=" << rebalance << ",rebalance_min=" << rebalance_min << ",rebalance_grow=" << rebalance_grow
        << ",impl=" << (impl < 0 ? "auto" : impl == 0 ? "cpu" : "gpu") << ",archive=" << (archive ? "host" : "gpu") << ",kv=" << (kv ? "host" : "gpu") << ",cache=" << cache;
     if (!rc_layers.empty()) {
@@ -397,7 +398,12 @@ llama_lod::llama_lod(const llama_lod_params & params, int n_layer, int n_head, i
             while (pimpl->W < need) { pimpl->W *= 2; }
         }
         pimpl->gpu_layers.resize(n_layer);
-        if (params.kv && params.cache > 0 && params.group_union) {
+        const bool cache_types = (type_k == GGML_TYPE_F16 || type_k == GGML_TYPE_Q8_0) && (type_v == GGML_TYPE_F16 || type_v == GGML_TYPE_Q8_0);
+        if (params.kv && params.cache > 0 && !cache_types) {
+            // other cache types give wrong results with the VRAM cache (not found yet)
+            LLAMA_LOG_WARN("%s: LoD cache= needs an F16 or Q8_0 KV cache, the VRAM cache is off\n", __func__);
+        }
+        if (params.kv && params.cache > 0 && params.group_union && cache_types) {
             int n_active = 0;
             for (int il = 0; il < n_layer; ++il) {
                 n_active += il < (int) layer_buft.size() && layer_buft[il] ? 1 : 0;
@@ -1620,6 +1626,7 @@ void llama_lod::update_gpu() {
             dyn[26] = (int32_t) pimpl->P_max;
             dyn[27] = params.pages;
             dyn[28] = G.pk->type == GGML_TYPE_Q8_0 ? 1 : 0;
+            std::memcpy(dyn + 29, &params.prefill_pages, sizeof(float));
         }
         const uint64_t vct = (uint64_t) (uintptr_t) G.vct->data;
         std::memcpy(dyn + 16, &vct, sizeof(vct));
@@ -2288,7 +2295,9 @@ ggml_tensor * llama_lod::build_attn_gpu(ggml_context * ctx, ggml_tensor * q, ggm
     const bool pages = G.pk && n_q == 1 && params.group_union && n_g <= 8 && !psum;
     GGML_ASSERT((!pages || n_g * params.pages <= 1024) && "LoD: n_head/n_head_kv * pages must be <= 1024");
     const int64_t rw = psum ? 0 : R_max; // the fused prompt path keeps no region weights in the row
-    int64_t row = rw + dv + 4 + (8 + 2 * 512) + (n_split + 1 + (pages ? 16 : psum ? 1 : 0)) * (dv + 2);
+    // prompt, three tiers: the tile lists of the page kernel, LOD_PPG_S of lod-attn.cu per row
+    const bool ppage = psum && G.pk && params.prefill_pages > 0.0f && params.tile_union;
+    int64_t row = rw + dv + 4 + (8 + 2 * 512) + (n_split + 1 + (pages ? 16 : psum ? 1 : 0)) * (dv + 2) + (ppage ? 128 : 0);
     if (pages) {
         row += 5 * 8192 + 4 * 1024 + 16 + 8192 / 32; // LOD_PG_EXTRA of lod-attn.cu
     }
@@ -2356,7 +2365,7 @@ ggml_tensor * llama_lod::build_attn_gpu(ggml_context * ctx, ggml_tensor * q, ggm
     op[3] = params.exact_decode_limit;
     op[4] = (params.route_norm_query ? 1 : 0) | (params.summary == 2 ? 2 : 0) | (params.summary_route ? 4 : 0) |
             (params.open_all ? 8 : 0) | (params.tile ? 16 : 0) | (params.route_err ? 32 : 0) | (params.group_union ? 64 : 0) |
-            (sumv ? 128 : 0) | (scores ? 256 : 0) | (params.tile_union ? 512 : 0) | (psum ? 1024 : 0) | (pages ? 2048 : 0) | ((int32_t) n_split << 12);
+            (sumv ? 128 : 0) | (scores ? 256 : 0) | (params.tile_union ? 512 : 0) | (psum ? 1024 : 0) | (pages ? 2048 : 0) | ((int32_t) n_split << 12) | (ppage ? 1 << 24 : 0);
     const float route_gamma = params.route_gamma_eff();
     std::memcpy(op + 5, &params.summary_gamma, sizeof(float));
     std::memcpy(op + 6, &params.summary_soft, sizeof(float));
