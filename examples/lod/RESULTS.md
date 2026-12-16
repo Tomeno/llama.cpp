@@ -542,6 +542,29 @@ Last 2048-token ubatch at 32K depth (Nanbeige, KV in VRAM): dense flash attentio
 
 Not kept: raw-row staging without async copies (slower: 202 vs 119 ms on the 0.8B), `__launch_bounds__(512)` for 32-query tiles (register spills, 5x slower).
 
+## Prompt kernel pipelining (2026-12-16, Nanbeige4.3-3B)
+
+Nsight Compute on the three fused prompt kernels at 32K (one instance each, before): all at 25% occupancy (one 12-warp block per SM: 168 registers x 384 threads), tensor pipe 29-35% busy. The members kernel lost ~30% of its samples at barriers: warp 0 built each chunk's key list alone (a dependent chain of global loads per 32 regions) while 11 warps waited, and each 64-key chunk had three barriers with the tensor cores idle during conversion. psel and psum waited on synchronous gathers of the Q8_0 tables at every 32-region step.
+
+Changes (all prompt-only, decode untouched):
+- Members: all threads compact the opened regions into a shared list (256 per pass) with prefix sums; a chunk's keys are found by binary search, positions load with `cp.async`. With raw rows (head size <= 128) the loop is pipelined: positions 3 chunks ahead, raw rows 2 ahead, half tiles 1 ahead (double-buffered, 32 keys per chunk), one barrier per chunk. The launcher now counts static shared memory (the 128K case overflowed).
+- psel / psum (Q8_0 tables, head size <= 128): table rows and region offsets copied with `cp.async` two steps ahead, converted one step ahead, one barrier per step; psum also prefetches the mean values. psum keeps the old loop when the raw buffers do not fit (256K).
+
+Per-layer kernel time of the last 2048-token ubatch at 32K depth (nsys), and prompt speed (`llama-bench -p 2048 -d 32768`, spec `route_count=16,...,tile_union=1,prefill_route=8,table_q8=1`, KV in VRAM):
+
+| build | members | psel | psum | LoD total | pp2048 t/s |
+|---|---|---|---|---|---|
+| bin-t3g (before) | 15.7 ms | 8.3 | 8.6 | 37.8 | 786 |
+| parallel fill | 14.2 | 8.7 | 9.0 | 37.2 | 785 |
+| pipelined members | 11.7 | 8.5 | 8.8 | 34.3 | 829 |
+| + pipelined psel / psum | 12.2 | 7.9 | 7.7 | 33.2 | 837 |
+
+At 128K with the KV cache in RAM (`kv=host`): 405 -> 433 t/s; last ubatch 4.67 -> 4.30 s (members 1.59 -> 1.31 s, psum 0.75 -> 0.67, psel 0.69 -> 0.62). The scheduler's copy of each layer's K and V to VRAM (88 x 145 MB, 0.49 s) runs on the compute stream and overlaps nothing.
+
+Correctness: the pipelined members loop is bit-identical to an unpipelined loop with the same 32-key chunks; 32 instead of 64 keys per chunk changes the softmax rounding, which Nanbeige amplifies (16K prompt KL 0.209 -> 0.197, median 0.003965 both). The pipelined psel feeds bit-identical tables and sizes to the selection (checked in a debug build), but the selection flips on one-ulp changes from code generation (a build with read-only debug checks also differs). The 0.8B (head size 256) takes the unpipelined paths and is bit-identical (KL 0.001860).
+
+Not kept: 16-query tiles (members 14.3 -> 19.2 ms), raw rows without `cp.async` (16.6 ms), scanning psel's regions newest first (8.5 -> 9.4 ms: old regions, with the sinks, score high), `max_region_size` 512 / 256 for prompts (members -3% / -18%, KL 0.209 -> 0.210 / 0.232).
+
 ## Three tiers: pages inside routed regions (replay, 2026-12-15)
 
 `lod_replay.py --pages N` splits each region's members, in position order, into pages of `--page-size` keys (16) with their own key sum, key square sum and value sum. A routed region no longer opens all its members: it opens its N best pages, ranked by the same estimated log-mass as regions (mean + diag correction). The closed pages of a routed region become one leftover summary (region sums minus opened pages), or one summary per page with `--page-rest pages`. `--page-global` opens the best `route_count * N` pages (or `--page-budget`) over all routed regions instead of N per region; `--page-pool union` picks them from all regions the kv group routed. With all pages open the replay matches two-tier exactly.
