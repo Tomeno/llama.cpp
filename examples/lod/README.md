@@ -127,7 +127,7 @@ corrected mass. Further keys:
 | `rc_layers=a-b/N:c-d/M` | per-layer `route_count` (gpu) |
 | `archive=gpu\|host` | host: decode reads opened members from a pinned host copy of the archive, zero-copy over PCIe (a prototype of the CPU/GPU split; the KV cache in VRAM is still complete) |
 | `kv=gpu\|host` | host: the KV cache of the LoD layers lives in pinned host memory; a VRAM ring holds the last 4096 positions; decode reads older positions zero-copy, prompt ubatches get the cache copied by the scheduler |
-| `cache=MiB`, `cache_every=N` | gpu, `kv=host` + `group_union=1`: a VRAM cache of the members of the most often opened regions (decayed open counts per layer and KV head); refreshed from the host cache after 16, 32, ... decoded tokens, then every `cache_every` (256); decode reads cached members from VRAM, the rest zero-copy |
+| `cache=MiB`, `cache_every=N` | gpu, `kv=host` + `group_union=1`: a VRAM cache of the members of the most often opened regions (with `pages`: of the most often opened pages) (decayed open counts per layer and KV head); refreshed from the host cache after 16, 32, ... decoded tokens, then every `cache_every` (256); decode reads cached members from VRAM, the rest zero-copy |
 | `prefill=lod\|dense` | dense: ubatches of 16+ tokens use dense attention (exact prompt, LoD decode); the regions are still built |
 | `tile=0` | prompt ubatches use the per-query exact kernel (gpu) |
 | `route_gamma=g` | gamma of the summary correction used for routing (default: `summary_gamma`); e.g. `summary_gamma=1.0,route_gamma=0.5` |
@@ -135,6 +135,7 @@ corrected mass. Further keys:
 | `group_union=1` | gpu: every query head of a KV group attends the union of the regions routed by the group's heads (needs `n_head/n_head_kv * route_count <= 512`); on Ampere+ with head size <= 128 the decode kernel uses tensor cores (`LOD_NO_GMMA=1` in the environment selects the scalar kernel) |
 | `table_q8=1` | gpu: the mean key and key variance tables in Q8_0 instead of F16 (half the bytes of the region scores; Nanbeige 32K decode +2%, median KL +4%) |
 | `tile_union=1` | gpu prompt: every query of a tile (16 or 32 consecutive queries) attends exactly the union of the tile's opened regions; same cost as without it, lower KL (0.8B 16K: 0.00122 vs 0.00191) |
+| `pages=B` | gpu decode, `group_union=1`, no rebalance: three tiers. A region with more than 16 members is split into pages of 16 with their own mean key, key variance and mean value; every query head opens its best B candidates (pages of the group's routed regions, or whole regions without pages), the group reads their union as exact keys, every closed candidate is one summary. B <= 1024 / (query heads per KV head). With `cache=MiB` the VRAM cache holds pages. Nanbeige 16K KL: rc64 + `pages=128` 0.186 vs rc16 0.266 (32K decode 36.5 vs 40.1 t/s) |
 | `prefill_route=N` | gpu prompt: route count of ubatches of >= 16 tokens (0: `route_count`); with `tile_union=1`, 8 gives about the KL of 16 without it |
 | `rebalance=N` | gpu: N k-means passes over all archived keys (same region count) once the coverage reaches `rebalance_min` (8192) and grew by `rebalance_grow` (0.25) since the last rebalance |
 | `stats=1` | at exit: regions per head, and (gpu) host time of the region updates |

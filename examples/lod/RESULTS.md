@@ -583,6 +583,8 @@ Nanbeige4.3-3B Q6_K, Q8_0 KV. KL: 16K wikitext, decode path (`-b 1 -ub 1`). Spee
 | three-tier rc128, 128 pages | 0.183 | 0.0026 | 0.926 | 35.3 | 920 |
 | two-tier rc64 sg32 | 0.161 | 0.0024 | 0.929 | 34.6 | 793 |
 | three-tier rc128, 128 pages, sg32 | 0.144 | 0.0021 | 0.932 | 32.3 | |
+| three-tier rc64, 170 pages | 0.182 | 0.0028 | 0.924 | 34.1 | 902 |
+| three-tier rc128, 170 pages | 0.158 | 0.0024 | 0.929 | 32.6 | 882 |
 
 With the KV cache in VRAM at 32K, three tiers are a small step ahead of two-tier at the same decode speed (0.186 vs 0.198 at 36.5 t/s), and the best KL (0.144) costs about 7% of decode speed against two-tier rc64 sg32. sg32 also costs prompt speed (about 800 vs 920-980 t/s).
 
