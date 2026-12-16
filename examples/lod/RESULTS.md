@@ -613,6 +613,23 @@ Base: diag 0.75, route_err, group union, last 16 queries. Keys: exact keys read 
 
 N pages per region (the paper's rule) is only even with two-tier at 2x regions. The gain comes from ranking pages over all routed regions and from 2x regions; per-page summaries of the closed pages add little (0.0295 -> 0.0293). With 128 pages from the group's routed regions (the GPU rule), rc128 and sg32 have the error of two-tier rc64 sg32 at about 3x fewer exact keys (Nanbeige 4152 vs 13978, Qwen 3662 vs 10395); vs the current rc16: 38% fewer keys, 37% lower error. An earlier version of this table counted a page twice in group union mode with page summaries (fixed).
 
+## Three tiers for prompts: replay with prompt tiles (2026-12-16)
+
+`lod_replay.py --tile 32`: with `--group-union`, 32 consecutive queries share the union of their opened regions (pages), as the fused prompt path does. "Keys" are archived keys per 32-query tile and KV head (what the members kernel reads). Nanbeige 64K multikey dump, layers 22/28/34/40, last 64 queries, `--summary 2 --summary-gamma 0.75 --rank-err 0.5`, default region count. Three tiers: `--page-global --page-rest pages --page-pool union --page-budget B`.
+
+| setting | keys / tile | err mean | p50 | p99 |
+|---|---|---|---|---|
+| two-tier rc4 | 5378 | 0.0599 | 0.0347 | 0.318 |
+| two-tier rc8 (current `prefill_route=8`) | 10622 | 0.0468 | 0.0254 | 0.266 |
+| two-tier rc16 | 17520 | 0.0354 | 0.0183 | 0.209 |
+| rc16, best 32 pages | 5852 | 0.0440 | 0.0243 | 0.232 |
+| rc16, best 64 pages | 9152 | 0.0394 | 0.0212 | 0.217 |
+| rc16, best 64 pages, own pool | 10876 | 0.0382 | 0.0204 | 0.212 |
+| rc32, best 64 pages | 10128 | 0.0333 | 0.0175 | 0.183 |
+| rc32, best 128 pages | 14973 | 0.0289 | 0.0144 | 0.168 |
+
+The tile union keeps most of the decode gain: at the current error, ~45% fewer keys (rc16 / 32 pages: 5852 vs 10622, err 0.0440 vs 0.0468); at the current key count, ~29% lower error (rc32 / 64 pages). Page scoring adds ~425 page logits per KV head and query (rc16), small next to the ~4K region logits. The members kernel is ~36% of a 128K ubatch, so the faster setting would save roughly 12-15% of prompt time.
+
 ## Three tiers on the GPU (decode, 2026-12-16)
 
 `pages=B` (decode only, needs `group_union`): a routed region with more than 16 members is split into pages of 16 with their own mean key, key variance and mean value tables. The kv group's routed regions give the candidates (their pages, or the whole region when it has one page); every query head opens its best B candidates, the group reads the union of them as exact keys, and every closed candidate is one summary. Five kernels: candidates, page logits (one warp per candidate), top-B per head, segments, closed summaries (16 partial slots). With all candidates open the output is the same as two-tier (Nanbeige rc1 KL 0.235627 both).
