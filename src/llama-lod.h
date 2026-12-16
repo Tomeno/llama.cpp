@@ -64,6 +64,9 @@ struct llama_lod_params {
     bool    tile_union         = false; // gpu prompt: a query opens the union of the routed regions of its 16-query tile
     int32_t prefill_route      = 0;     // gpu prompt: route count of ubatches of >= 16 tokens (0: route_count)
     bool    table_q8           = false; // gpu: mean key and key variance tables in Q8_0 (half the bytes of the region scores)
+    // gpu decode, three tiers: a region of more than 16 keys is split into pages of 16 keys; every query head opens
+    // its `pages` best pages of the group's routed regions, the other pages of those regions are page summaries
+    int32_t pages              = 0;
     bool    route_err          = false; // rank regions by the expected summary error: coarse logit + log(correction + 0.5)
     // gpu: k-means passes over all archived keys (same region count) once the coverage reaches rebalance_min
     // and grew by rebalance_grow since the last rebalance; fixes the order dependence of the streaming assignment

@@ -68,6 +68,7 @@ bool llama_lod_params::parse(const std::string & spec, std::string & err) {
             else if (key == "summary_soft")       { summary_soft       = std::stof(val); }
             else if (key == "summary_route")      { summary_route      = std::stoi(val) != 0; }
             else if (key == "route_err")          { route_err          = std::stoi(val) != 0; }
+            else if (key == "pages")              { pages              = std::stoi(val); }
             else if (key == "group_union")        { group_union        = std::stoi(val) != 0; }
             else if (key == "table_q8")           { table_q8           = std::stoi(val) != 0; }
             else if (key == "tile_union")         { tile_union         = std::stoi(val) != 0; }
@@ -151,7 +152,7 @@ std::string llama_lod_params::to_string() const {
        << ",exact_decode_limit=" << exact_decode_limit << ",route_norm_query=" << route_norm_query
        << ",open_all=" << open_all << ",tile=" << tile << ",prefill=" << (prefill_dense ? "dense" : "lod") << ",summary=" << (summary == 0 ? "mean" : summary == 1 ? "iso" : "diag")
        << ",summary_gamma=" << summary_gamma << ",summary_soft=" << summary_soft << ",summary_route=" << summary_route
-       << ",route_gamma=" << route_gamma_eff() << ",route_err=" << route_err << ",group_union=" << group_union << ",table_q8=" << table_q8
+       << ",route_gamma=" << route_gamma_eff() << ",route_err=" << route_err << ",pages=" << pages << ",group_union=" << group_union << ",table_q8=" << table_q8
        << ",tile_union=" << tile_union << ",prefill_route=" << prefill_route
        << ",rebalance=" << rebalance << ",rebalance_min=" << rebalance_min << ",rebalance_grow=" << rebalance_grow
        << ",impl=" << (impl < 0 ? "auto" : impl == 0 ? "cpu" : "gpu") << ",archive=" << (archive ? "host" : "gpu") << ",kv=" << (kv ? "host" : "gpu") << ",cache=" << cache;
@@ -180,6 +181,9 @@ std::string llama_lod_params::to_string() const {
 namespace {
 
 // one KV head of one layer: the online semantic regions over archived keys
+#define LOD_PAGE 16
+#define LOD_DYN  32 // ints of a layer's dyn
+
 struct lod_head {
     std::vector<float>   ksum;    // [R, dk]
     std::vector<float>   ksq;     // [R, dk] sums of squared keys
@@ -188,8 +192,30 @@ struct lod_head {
     std::vector<float>   count;   // [R]
     std::vector<std::vector<int32_t>> members; // region -> positions
 
+    // pages: a region with more than LOD_PAGE members is split, in member order, into pages of LOD_PAGE members
+    std::vector<float> lk, lq, lv;              // [R, dk/dk/dv] sums of the last page of a paged region
+    std::vector<std::vector<int32_t>> pages;    // region -> page ids (empty: one page, or no room in the page table)
+    std::vector<char> nopage;                   // the page table was full when the region needed a page
+    int32_t n_pages = 0;
+
     int n_regions() const { return (int) count.size(); }
 };
+
+// mean key, mean value, key variance of n keys from their sums
+static void lod_page_row(const float * ks, const float * kq, const float * vs, float n, int dk, int dv, std::vector<float> & out) {
+    const size_t o = out.size();
+    out.resize(o + 2 * dk + dv);
+    float * x = out.data() + o;
+    const float inv = 1.0f / n;
+    for (int d = 0; d < dk; ++d) {
+        const float mu = ks[d] * inv;
+        x[d] = mu;
+        x[dk + dv + d] = std::max(0.0f, kq[d] * inv - mu * mu);
+    }
+    for (int d = 0; d < dv; ++d) {
+        x[dk + d] = vs[d] * inv;
+    }
+}
 
 struct lod_layer {
     std::vector<float> k;     // [n_pos, n_head_kv, dk] float copy of the cached keys
@@ -257,7 +283,9 @@ struct lod_gpu_layer {
     ggml_tensor * kc   = nullptr; // F16 [dk, R_max, n_kv_head] region mean keys
     ggml_tensor * vct  = nullptr; // F16 [R_max, dv, n_kv_head] region mean values, transposed
     ggml_tensor * kvar = nullptr; // F32 [dk, R_max, n_kv_head] per-dimension key variance (summary=diag)
-    ggml_tensor * meta = nullptr; // I32 [R_max + 1 + n_ctx, n_kv_head] CSR offsets, then the members
+    ggml_tensor * meta = nullptr; // I32 [R_max + 1 + n_ctx (+ R_max + 1 + P_max), n_kv_head] CSR offsets, the members (, page CSR offsets, page ids)
+    ggml_tensor * pk = nullptr, * pv = nullptr, * pvar = nullptr; // pages: like kc, kvar with P_max rows; pv: F16 [dv, P_max, n_kv_head] mean values
+    ggml_tensor * vr = nullptr;   // pages: F16 [dv, R_max, n_kv_head] region mean values, row-major
     ggml_tensor * dyn  = nullptr; // I32 [12] pos0, coverage, R, ready, host pointers of K and V (or 0), ring size W (or 0)
     ggml_tensor * ring_k = nullptr, * ring_v = nullptr; // kv=host: [n_embd_kv_gqa, W] of the cache types
 
@@ -286,6 +314,7 @@ struct llama_lod::impl {
     std::vector<ggml_context *>     gpu_ctxs;
     std::vector<ggml_backend_buffer_t> gpu_bufs;
     int64_t R_max = 0;
+    int64_t P_max = 0;                  // pages: rows of the page tables
     int64_t n_ctx = 0;
     int64_t W     = 0;                  // kv=host: ring size
     int64_t n_written = 0;              // kv=host: positions < n_written are in the ring or the host cache
@@ -298,7 +327,7 @@ struct llama_lod::impl {
     ggml_backend_t sbk    = nullptr;
     ggml_gallocr_t salloc = nullptr;
     ggml_tensor * ring_idx = nullptr;  // kv=host: I32 ring slots of the ubatch's tokens
-    std::vector<ggml_tensor *> dyn_all; // per state buffer: I32 [18 * n_layer], the layers' dyn are views (one upload per ubatch)
+    std::vector<ggml_tensor *> dyn_all; // per state buffer: I32 [LOD_DYN * n_layer], the layers' dyn are views (one upload per ubatch)
     // GPU: host time of the updates (us): fetch, region update, upload, and their count
     int64_t t_fetch = 0, t_assign = 0, n_update = 0;
     int64_t t_rebalance = 0, rebalanced_cov = 0;
@@ -335,6 +364,10 @@ llama_lod::llama_lod(const llama_lod_params & params, int n_layer, int n_head, i
         pimpl->R_max = std::max<int64_t>({ (int64_t) params.state_min_size, (int64_t) params.chunk_size,
             (int64_t) std::floor(params.state_growth * std::sqrt((double) n_ctx)) + 1 });
         pimpl->R_max = (pimpl->R_max + 31) / 32 * 32;
+        if (params.pages > 0) {
+            GGML_ASSERT(params.rebalance == 0 && params.group_union && dk == dv && "LoD: pages need group_union, no rebalance, dk == dv");
+            pimpl->P_max = (n_ctx / LOD_PAGE + 32 + 31) / 32 * 32;
+        }
         if (params.kv) {
             GGML_ASSERT(params.layers.empty() && "LoD: kv=host needs LoD on every attention layer");
             const int64_t need = std::max<int64_t>(params.exact_decode_limit, params.local_window + params.chunk_size) + params.chunk_size;
@@ -364,7 +397,7 @@ llama_lod::llama_lod(const llama_lod_params & params, int n_layer, int n_head, i
                 ctx = ggml_init(ip);
                 ctxs.push_back({ layer_buft[il], ctx });
                 pimpl->gpu_ctxs.push_back(ctx);
-                pimpl->dyn_all.push_back(ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 18 * (int64_t) n_layer));
+                pimpl->dyn_all.push_back(ggml_new_tensor_1d(ctx, GGML_TYPE_I32, LOD_DYN * (int64_t) n_layer));
             }
             ggml_tensor * dyn_all = nullptr;
             for (size_t c = 0; c < ctxs.size(); ++c) {
@@ -376,8 +409,14 @@ llama_lod::llama_lod(const llama_lod_params & params, int n_layer, int n_head, i
             G.kc   = ggml_new_tensor_3d(ctx, ttype, dk, pimpl->R_max, n_head_kv);
             G.vct  = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, pimpl->R_max, dv, n_head_kv);
             G.kvar = params.summary == 2 ? ggml_new_tensor_3d(ctx, ttype, dk, pimpl->R_max, n_head_kv) : nullptr;
-            G.meta = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, pimpl->R_max + 1 + n_ctx, n_head_kv);
-            G.dyn  = ggml_view_1d(ctx, dyn_all, 18, (size_t) il * 18 * sizeof(int32_t));
+            G.meta = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, pimpl->R_max + 1 + n_ctx + (pimpl->P_max > 0 ? pimpl->R_max + 1 + pimpl->P_max : 0), n_head_kv);
+            if (pimpl->P_max > 0) {
+                G.pk   = ggml_new_tensor_3d(ctx, ttype, dk, pimpl->P_max, n_head_kv);
+                G.pv   = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, dv, pimpl->P_max, n_head_kv);
+                G.pvar = params.summary == 2 ? ggml_new_tensor_3d(ctx, ttype, dk, pimpl->P_max, n_head_kv) : nullptr;
+                G.vr   = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, dv, pimpl->R_max, n_head_kv);
+            }
+            G.dyn  = ggml_view_1d(ctx, dyn_all, LOD_DYN, (size_t) il * LOD_DYN * sizeof(int32_t));
             if (pimpl->slots > 0) {
                 G.ctab  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 3 * pimpl->R_max, n_head_kv);
                 G.arena = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, n_head_kv * pimpl->slots * pimpl->slot_b);
@@ -509,7 +548,8 @@ static float fast_dot(const float * a, const float * b, int n) { return dot(a, b
 template <typename KF, typename VF>
 static void append_state(const llama_lod_params & P, int dk, int dv, lod_head & h, int64_t p0, int64_t p1,
                          int64_t context_length, KF key, VF val, const int32_t * hint = nullptr, int64_t hint_stride = 1,
-                         std::vector<int32_t> * dirty = nullptr) {
+                         std::vector<int32_t> * dirty = nullptr, int32_t p_max = 0,
+                         std::vector<int32_t> * pdirty = nullptr, std::vector<float> * prows = nullptr) {
     auto new_region = [&](int64_t p) {
         if (dirty) {
             dirty->push_back(h.n_regions());
@@ -523,6 +563,13 @@ static void append_state(const llama_lod_params & P, int dk, int dv, lod_head & 
         h.vsum.insert(h.vsum.end(), v, v + dv);
         h.count.push_back(1.0f);
         h.members.push_back({ (int32_t) p });
+        if (p_max > 0) {
+            h.lk.resize(h.ksum.size(), 0.0f);
+            h.lq.resize(h.ksum.size(), 0.0f);
+            h.lv.resize(h.vsum.size(), 0.0f);
+            h.pages.emplace_back();
+            h.nopage.push_back(0);
+        }
     };
 
     // first update: the first chunk_size entries seed singleton regions
@@ -629,6 +676,7 @@ static void append_state(const llama_lod_params & P, int dk, int dv, lod_head & 
         }
         dest[i] = arg;
     }
+    std::vector<int32_t> plast; // regions whose last page changed
     for (int64_t i = 0; i < n; ++i) {
         if (dest[i] < 0) {
             continue;
@@ -636,6 +684,41 @@ static void append_state(const llama_lod_params & P, int dk, int dv, lod_head & 
         const int r = dest[i];
         const float * k = key(p0 + i);
         const float * v = val(p0 + i);
+        if (p_max > 0 && !h.nopage[r]) {
+            const size_t m = h.members[r].size();
+            auto & pg = h.pages[r];
+            const int need = m == LOD_PAGE && pg.empty() ? 2 : (m > LOD_PAGE && m % LOD_PAGE == 0 ? 1 : 0);
+            if (need > 0 && h.n_pages + need > p_max) {
+                // no room: the region stays one page
+                h.nopage[r] = 1;
+                pg.clear();
+            } else if (need > 0) {
+                if (need == 2) {
+                    // the first page is the region so far
+                    pg.push_back(h.n_pages++);
+                    pdirty->push_back(pg.back());
+                    lod_page_row(h.ksum.data() + (size_t) r * dk, h.ksq.data() + (size_t) r * dk, h.vsum.data() + (size_t) r * dv,
+                                 h.count[r], dk, dv, *prows);
+                } else {
+                    // the last page is full
+                    pdirty->push_back(pg.back());
+                    lod_page_row(h.lk.data() + (size_t) r * dk, h.lq.data() + (size_t) r * dk, h.lv.data() + (size_t) r * dv,
+                                 (float) LOD_PAGE, dk, dv, *prows);
+                }
+                pg.push_back(h.n_pages++);
+                std::fill_n(h.lk.begin() + (size_t) r * dk, dk, 0.0f);
+                std::fill_n(h.lq.begin() + (size_t) r * dk, dk, 0.0f);
+                std::fill_n(h.lv.begin() + (size_t) r * dv, dv, 0.0f);
+            }
+            if (!pg.empty()) {
+                float * a = h.lk.data() + (size_t) r * dk;
+                float * b = h.lq.data() + (size_t) r * dk;
+                float * c = h.lv.data() + (size_t) r * dv;
+                for (int d = 0; d < dk; ++d) { a[d] += k[d]; b[d] += k[d] * k[d]; }
+                for (int d = 0; d < dv; ++d) { c[d] += v[d]; }
+                plast.push_back(r);
+            }
+        }
         float * ks = h.ksum.data() + (size_t) r * dk;
         float * kq = h.ksq.data()  + (size_t) r * dk;
         float * vs = h.vsum.data() + (size_t) r * dv;
@@ -650,6 +733,17 @@ static void append_state(const llama_lod_params & P, int dk, int dv, lod_head & 
     if (dirty) {
         std::sort(dirty->begin(), dirty->end());
         dirty->erase(std::unique(dirty->begin(), dirty->end()), dirty->end());
+    }
+    std::sort(plast.begin(), plast.end());
+    plast.erase(std::unique(plast.begin(), plast.end()), plast.end());
+    for (int r : plast) {
+        if (h.pages[r].empty()) {
+            continue;
+        }
+        const size_t m = h.members[r].size();
+        pdirty->push_back(h.pages[r].back());
+        lod_page_row(h.lk.data() + (size_t) r * dk, h.lq.data() + (size_t) r * dk, h.lv.data() + (size_t) r * dv,
+                     (float) (m - (h.pages[r].size() - 1) * LOD_PAGE), dk, dv, *prows);
     }
 }
 
@@ -804,6 +898,14 @@ static void lod_upload_head(const lod_gpu_layer & G, int h, const lod_head & hs,
             }
             ggml_fp32_to_fp16_row(f32.data(), f16.data(), (int64_t) R_max * dv);
             ggml_backend_tensor_set(G.vct, f16.data(), (size_t) h * G.vct->nb[2], (size_t) R_max * dv * sizeof(ggml_fp16_t));
+            if (G.vr) {
+                for (int r = 0; r < R; ++r) {
+                    const float inv = 1.0f / hs.count[r];
+                    for (int d = 0; d < dv; ++d) { f32[(size_t) r * dv + d] = hs.vsum[(size_t) r * dv + d] * inv; }
+                }
+                ggml_fp32_to_fp16_row(f32.data(), f16.data(), (int64_t) R * dv);
+                ggml_backend_tensor_set(G.vr, f16.data(), (size_t) h * G.vr->nb[2], (size_t) R * dv * sizeof(ggml_fp16_t));
+            }
             if (G.kvar) {
                 f32.resize((size_t) R * dk);
                 for (size_t i = 0; i < f32.size(); ++i) {
@@ -828,6 +930,22 @@ static void lod_upload_head(const lod_gpu_layer & G, int h, const lod_head & hs,
             }
             GGML_ASSERT((int64_t) tot <= n_ctx);
             ggml_backend_tensor_set(G.meta, meta.data(), (size_t) h * G.meta->nb[1], meta.size() * sizeof(int32_t));
+            if (G.pk) {
+                // page CSR: offsets [R_max + 1], then the page ids of every region (none: the region is one page)
+                std::vector<int32_t> pm(R_max + 1, 0);
+                int32_t pt = 0;
+                for (int r = 0; r < R; ++r) {
+                    pm[r] = pt;
+                    pt += (int32_t) hs.pages[r].size();
+                }
+                for (int64_t r = R; r <= R_max; ++r) {
+                    pm[r] = pt;
+                }
+                for (int r = 0; r < R; ++r) {
+                    pm.insert(pm.end(), hs.pages[r].begin(), hs.pages[r].end());
+                }
+                ggml_backend_tensor_set(G.meta, pm.data(), (size_t) h * G.meta->nb[1] + (size_t) (R_max + 1 + n_ctx) * sizeof(int32_t), pm.size() * sizeof(int32_t));
+            }
 }
 
 // k-means passes over all archived keys of every LoD layer, keeping the region count: the GPU assigns each
@@ -1194,6 +1312,9 @@ void llama_lod::update_gpu() {
         const bool scatter = pimpl->sbk != nullptr && dk == dv;
         std::vector<std::vector<int32_t>> dirty(jobs.size());
         std::vector<std::vector<ggml_fp16_t>> packed(jobs.size());
+        std::vector<std::vector<int32_t>> pdirty(jobs.size());
+        std::vector<std::vector<float>>   prows(jobs.size());
+        GGML_ASSERT((pimpl->P_max == 0 || scatter) && "LoD gpu: pages need the GPU table scatter");
         parallel_for(jobs.size(), [&](size_t j) {
             const int il = jobs[j].first, h = jobs[j].second;
             auto & G = pimpl->gpu_layers[il];
@@ -1203,7 +1324,7 @@ void llama_lod::update_gpu() {
             append_state(params, dk, dv, hs, first, target + 1, pos0 + 1,
                 [&](int64_t p) { return kb + ((size_t) (p - first) * nkv + h) * dk; },
                 [&](int64_t p) { return vb + ((size_t) (p - first) * nkv + h) * dv; },
-                use_hint ? hint[il].data() + (size_t) h * cnt : nullptr, 1, &dirty[j]);
+                use_hint ? hint[il].data() + (size_t) h * cnt : nullptr, 1, &dirty[j], (int32_t) pimpl->P_max, &pdirty[j], &prows[j]);
             if (!scatter) {
                 if (params.summary != 0) {
                     refresh_kvar(hs, dk);
@@ -1230,14 +1351,15 @@ void llama_lod::update_gpu() {
             lod_upload_head(G, h, hs, R_max, dk, dv, pimpl->n_ctx, false);
         });
         if (scatter) {
-            const size_t n_nodes = 8 * todo.size() + 16;
+            const size_t n_nodes = 16 * todo.size() + 16;
             ggml_init_params ip = { ggml_tensor_overhead() * n_nodes + ggml_graph_overhead_custom(n_nodes, false), nullptr, true };
             ggml_context * sctx = ggml_init(ip);
             ggml_cgraph * gf = ggml_new_graph_custom(sctx, n_nodes, false);
-            std::vector<ggml_tensor *> rows(n_layer, nullptr), idx(n_layer, nullptr);
-            std::vector<int64_t> n_rows(n_layer, 0);
+            std::vector<ggml_tensor *> rows(n_layer, nullptr), idx(n_layer, nullptr), prow_t(n_layer, nullptr), pidx(n_layer, nullptr);
+            std::vector<int64_t> n_rows(n_layer, 0), n_prows(n_layer, 0);
             for (size_t j = 0; j < jobs.size(); ++j) {
                 n_rows[jobs[j].first] += (int64_t) dirty[j].size();
+                n_prows[jobs[j].first] += (int64_t) pdirty[j].size();
             }
             for (int il : todo) {
                 auto & G = pimpl->gpu_layers[il];
@@ -1246,9 +1368,18 @@ void llama_lod::update_gpu() {
                 idx[il]  = ggml_new_tensor_1d(sctx, GGML_TYPE_I32, n_rows[il]);
                 ggml_set_input(rows[il]);
                 ggml_set_input(idx[il]);
-                ggml_tensor * args[] = { G.kc, G.vct, G.kvar, rows[il], idx[il] };
-                ggml_tensor * op = ggml_custom_4d(sctx, GGML_TYPE_F32, 1, 1, 1, 1, args, 5, nullptr, 1, (void *) "ggml_internal_lod_scatter");
+                ggml_tensor * args[] = { G.kc, G.vct, G.kvar, rows[il], idx[il], G.vr };
+                ggml_tensor * op = ggml_custom_4d(sctx, GGML_TYPE_F32, 1, 1, 1, 1, args, 6, nullptr, 1, (void *) "ggml_internal_lod_scatter");
                 ggml_build_forward_expand(gf, op);
+                if (G.pk && n_prows[il] > 0) {
+                    prow_t[il] = ggml_new_tensor_2d(sctx, GGML_TYPE_F16, 3 * dk, n_prows[il]);
+                    pidx[il]   = ggml_new_tensor_1d(sctx, GGML_TYPE_I32, n_prows[il]);
+                    ggml_set_input(prow_t[il]);
+                    ggml_set_input(pidx[il]);
+                    ggml_tensor * pargs[] = { G.pk, nullptr, G.pvar, prow_t[il], pidx[il], G.pv };
+                    ggml_tensor * pop = ggml_custom_4d(sctx, GGML_TYPE_F32, 1, 1, 1, 1, pargs, 6, nullptr, 1, (void *) "ggml_internal_lod_scatter");
+                    ggml_build_forward_expand(gf, pop);
+                }
             }
             bool ok = ggml_gallocr_alloc_graph(pimpl->salloc, gf);
             if (ok) {
@@ -1269,6 +1400,27 @@ void llama_lod::update_gpu() {
                     if (!ids.empty()) {
                         ggml_backend_tensor_set(rows[il], buf.data(), 0, buf.size() * sizeof(ggml_fp16_t));
                         ggml_backend_tensor_set(idx[il], ids.data(), 0, ids.size() * sizeof(int32_t));
+                    }
+                    if (prow_t[il]) {
+                        ids.clear();
+                        buf.clear();
+                        for (size_t j = 0; j < jobs.size(); ++j) {
+                            if (jobs[j].first != il) {
+                                continue;
+                            }
+                            for (int32_t pg : pdirty[j]) {
+                                ids.push_back((int32_t) (jobs[j].second * pimpl->P_max + pg));
+                            }
+                            const size_t o = buf.size();
+                            buf.resize(o + prows[j].size());
+                            ggml_fp32_to_fp16_row(prows[j].data(), buf.data() + o, (int64_t) prows[j].size());
+                        }
+                        // large variances overflow F16
+                        for (size_t i = 0; i < buf.size(); ++i) {
+                            if (!std::isfinite(ggml_fp16_to_fp32(buf[i]))) { buf[i] = ggml_fp32_to_fp16(65504.0f); }
+                        }
+                        ggml_backend_tensor_set(prow_t[il], buf.data(), 0, buf.size() * sizeof(ggml_fp16_t));
+                        ggml_backend_tensor_set(pidx[il], ids.data(), 0, ids.size() * sizeof(int32_t));
                     }
                 }
                 ok = ggml_backend_graph_compute(pimpl->sbk, gf) == GGML_STATUS_SUCCESS;
@@ -1308,8 +1460,19 @@ void llama_lod::update_gpu() {
             continue;
         }
         G.host.n_pos = pos0 + n;
-        int32_t dyn[18] = { (int32_t) pos0, (int32_t) G.host.coverage, G.host.heads[0].n_regions(),
-                            G.host.coverage > 0 ? 1 : 0, 0, 0, 0, 0, (int32_t) pimpl->W, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        int32_t dyn[LOD_DYN] = { (int32_t) pos0, (int32_t) G.host.coverage, G.host.heads[0].n_regions(),
+                                 G.host.coverage > 0 ? 1 : 0, 0, 0, 0, 0, (int32_t) pimpl->W };
+        if (G.pk) {
+            const uint64_t a = (uint64_t) (uintptr_t) G.pk->data, b = G.pvar ? (uint64_t) (uintptr_t) G.pvar->data : 0,
+                           c = (uint64_t) (uintptr_t) G.pv->data, d = (uint64_t) (uintptr_t) G.vr->data;
+            std::memcpy(dyn + 18, &a, sizeof(a));
+            std::memcpy(dyn + 20, &b, sizeof(b));
+            std::memcpy(dyn + 22, &c, sizeof(c));
+            std::memcpy(dyn + 24, &d, sizeof(d));
+            dyn[26] = (int32_t) pimpl->P_max;
+            dyn[27] = params.pages;
+            dyn[28] = G.pk->type == GGML_TYPE_Q8_0 ? 1 : 0;
+        }
         const uint64_t vct = (uint64_t) (uintptr_t) G.vct->data;
         std::memcpy(dyn + 16, &vct, sizeof(vct));
         if (G.ctab) {
@@ -1335,7 +1498,7 @@ void llama_lod::update_gpu() {
         std::memcpy(dyn + 6, &pv, sizeof(pv));
         for (size_t c = 0; c < dyn_host.size(); ++c) {
             if (G.dyn->view_src == pimpl->dyn_all[c]) {
-                std::memcpy(dyn_host[c].data() + (size_t) il * 18, dyn, sizeof(dyn));
+                std::memcpy(dyn_host[c].data() + (size_t) il * LOD_DYN, dyn, sizeof(dyn));
             }
         }
     }
@@ -1877,8 +2040,14 @@ ggml_tensor * llama_lod::build_attn_gpu(ggml_context * ctx, ggml_tensor * q, ggm
     }
     // row: weights [R_max] (none on the fused prompt path), numerator [dv], denominator + pad [4], routed regions [8 + 2*512], splits x [dv + 2]
     // the extra partial slot holds the tiled sink + local window
+    // decode, three tiers: the page kernel replaces the union kernel and adds a partial slot and its scratch
+    const bool pages = G.pk && n_q == 1 && params.group_union && n_g <= 8 && !psum;
+    GGML_ASSERT((!pages || n_g * params.pages <= 1024) && "LoD: n_head/n_head_kv * pages must be <= 1024");
     const int64_t rw = psum ? 0 : R_max; // the fused prompt path keeps no region weights in the row
-    int64_t row = rw + dv + 4 + (8 + 2 * 512) + (n_split + 1 + (psum ? 1 : 0)) * (dv + 2);
+    int64_t row = rw + dv + 4 + (8 + 2 * 512) + (n_split + 1 + (psum || pages ? 1 : 0)) * (dv + 2);
+    if (pages) {
+        row += 5 * 8192 + 4 * 1024 + 8; // LOD_PG_EXTRA of lod-attn.cu
+    }
     row = (row + 3) / 4 * 4;
 
     ggml_tensor * ka = k, * va = v, * kord = k_cpy, * vord = v_cpy;
@@ -1909,7 +2078,7 @@ ggml_tensor * llama_lod::build_attn_gpu(ggml_context * ctx, ggml_tensor * q, ggm
     op[3] = params.exact_decode_limit;
     op[4] = (params.route_norm_query ? 1 : 0) | (params.summary == 2 ? 2 : 0) | (params.summary_route ? 4 : 0) |
             (params.open_all ? 8 : 0) | (params.tile ? 16 : 0) | (params.route_err ? 32 : 0) | (params.group_union ? 64 : 0) |
-            (sumv ? 128 : 0) | (scores ? 256 : 0) | (params.tile_union ? 512 : 0) | (psum ? 1024 : 0) | ((int32_t) n_split << 12);
+            (sumv ? 128 : 0) | (scores ? 256 : 0) | (params.tile_union ? 512 : 0) | (psum ? 1024 : 0) | (pages ? 2048 : 0) | ((int32_t) n_split << 12);
     const float route_gamma = params.route_gamma_eff();
     std::memcpy(op + 5, &params.summary_gamma, sizeof(float));
     std::memcpy(op + 6, &params.summary_soft, sizeof(float));

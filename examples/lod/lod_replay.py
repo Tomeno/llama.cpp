@@ -305,17 +305,26 @@ def attend_pages(P, h, q, K, V, pos, coverage, scale, routed, force=None):
     dev = q.device
     q64 = q.double()
     pl = summary_logit(P, h.pg_count, h.pg_ksum, h.pg_ksq, q64, scale)
-    in_routed = routed[h.pg_region]
+    own_routed = routed
+    if force is not None and force[0] is None:
+        # page_pool=union: pick pages from all regions the group routed
+        own_routed = routed = force[1]
+        force = None
     if force is not None:
-        popen = force.clone()
+        # group union: the group's opened pages, and its routed regions are summarized by pages
+        popen, routed = force[0].clone(), force[1]
+    in_routed = routed[h.pg_region]
+    in_own = own_routed[h.pg_region]
+    if force is not None:
+        pass  # opened pages come from the group
     elif P.page_global:
-        n_open = int(routed.sum()) * P.pages
-        sc = pl.masked_fill(~in_routed, -torch.inf)
-        top = torch.topk(sc, min(n_open, int(in_routed.sum()))).indices
+        n_open = P.page_budget or int(own_routed.sum()) * P.pages
+        sc = pl.masked_fill(~in_own, -torch.inf)
+        top = torch.topk(sc, min(n_open, int(in_own.sum()))).indices
         popen = torch.zeros(h.n_pages, dtype=torch.bool, device=dev)
         popen[top] = True
     else:
-        sc = pl.masked_fill(~in_routed, -torch.inf)
+        sc = pl.masked_fill(~in_own, -torch.inf)
         o1 = torch.sort(-sc, stable=True).indices
         o2 = o1[torch.sort(h.pg_region[o1], stable=True).indices]
         reg = h.pg_region[o2]
@@ -323,7 +332,7 @@ def attend_pages(P, h, q, K, V, pos, coverage, scale, routed, force=None):
         rk = torch.arange(len(o2), device=dev) - first
         popen = torch.zeros(h.n_pages, dtype=torch.bool, device=dev)
         popen[o2[(rk < P.pages)]] = True
-        popen &= in_routed
+        popen &= in_own
     sel = popen[h.pg_of_key]
     exact_pos = torch.cat([torch.zeros(1, dtype=torch.long, device=dev), torch.nonzero(sel).squeeze(1) + 1,
                            torch.arange(coverage + 1, pos + 1, device=dev)])
@@ -361,7 +370,7 @@ def attend_pages(P, h, q, K, V, pos, coverage, scale, routed, force=None):
         pk = h.owner[1:coverage + 1]
     wkey_tok = torch.zeros(coverage + 1, dtype=torch.float64, device=dev)
     wkey_tok[1:] = torch.where(sel, torch.zeros_like(wsum[pk]), wsum[pk] / wkey[pk].clamp_min(1))
-    return out, dict(popen=popen, sel=sel, exact_pos=exact_pos, we=we / s, wtok=wkey_tok)
+    return out, dict(popen=popen, sel=sel, exact_pos=exact_pos, we=we / s, wtok=wkey_tok, n_pscored=int(in_routed.sum()))
 
 
 def attend(P, h, q, K, V, pos, coverage, scale, force=None):
@@ -505,12 +514,21 @@ def run_layer(P, dump_dir, il, needle, q_eval, dev):
         for kvh in range(nkv):
             h = heads[kvh]
             for p in range(n_tok - q_eval, n_tok):
-                u = None
+                u, ur = None, None
                 for qh in range(kvh * g, (kvh + 1) * g):
                     _, det = attend(P, h, Q[p - q_first, qh], Kh[kvh], Vh[kvh], p, coverage, scale)
                     o = det["popen"] if P.pages else det["opened"]
                     u = o if u is None else u | o
-                union[(kvh, p)] = u
+                    ur = det["opened"] if ur is None else ur | det["opened"]
+                if P.pages and P.page_pool == "union":
+                    u = None
+                    for qh in range(kvh * g, (kvh + 1) * g):
+                        _, det = attend(P, h, Q[p - q_first, qh], Kh[kvh], Vh[kvh], p, coverage, scale, (None, ur))
+                        u = det["popen"] if u is None else u | det["popen"]
+                union[(kvh, p)] = (u, ur) if P.pages else u
+                if P.pages:
+                    u = union[(kvh, p)][0]
+                    res["n_pscored"] = res.get("n_pscored", 0) + int(ur[h.pg_region].sum())
                 ksel = u[h.pg_of_key] if P.pages else u[h.owner[1:coverage + 1]]
                 res["n_union"] = res.get("n_union", 0) + int(ksel.sum()) + 1 + p - coverage
                 res["n_uq"] = res.get("n_uq", 0) + 1
@@ -594,6 +612,8 @@ def main():
     ap.add_argument("--pages", type=int, default=0, help="three tiers: a routed region opens its N best pages")
     ap.add_argument("--page-size", type=int, default=16)
     ap.add_argument("--page-rest", choices=["region", "pages"], default="region", help="summary of a routed region's closed pages")
+    ap.add_argument("--page-pool", choices=["own", "union"], default="own", help="group union: a head picks pages from its own or the group's routed regions")
+    ap.add_argument("--page-budget", type=int, default=0, help="pages opened per head with --page-global (0: route_count * pages)")
     ap.add_argument("--page-global", action="store_true", help="open the best routed*N pages over all routed regions")
     ap.add_argument("--heavy", type=float, default=0.01, help="dense weight of a heavy archived key")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -627,6 +647,8 @@ def main():
     if P.group_union:
         nu = sum(r.get("n_union", 0) for r in results) / max(sum(r.get("n_uq", 0) for r in results), 1)
         print(f"keys read per kv head (group union) {nu:.0f}")
+        if P.pages:
+            print(f"pages scored per kv head {sum(r.get('n_pscored', 0) for r in results) / max(sum(r.get('n_uq', 0) for r in results), 1):.0f}")
     print(f"heavy keys {hn}, dense mass {ht:.3f}, in opened regions {ho:.3f} ({ho / max(ht, 1e-12):.3f})")
     ab = np.concatenate([np.array(r.get("bias", [])) for r in results])
     print(f"closed mass log bias mean {ab.mean():+.4f} median {np.median(ab):+.4f}")
