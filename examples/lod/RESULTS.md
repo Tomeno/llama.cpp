@@ -609,3 +609,5 @@ VRAM cache in pages (68aa05d28): with three tiers the cache units are full pages
 | 3000 MiB | 27.2 | 28.4 |
 
 256K, KV in RAM, three-tier rc64 with 128 pages, page cache 2000 MiB: decode 23.1 t/s, prompt 399 t/s, passkey correct, 37.8 GB host RAM peak (two-tier rc16 with cache 2500: 25.2 t/s, prompt 430 t/s).
+
+Retrieval at 128K with three tiers (rc64, 128 pages, KV in RAM, page cache 3000 MiB): 7/7 correct on the Nanbeige 126K passkey and multikey prompts (`tasks_nb_128k.jsonl`), about 226 s prompt each.
