@@ -398,12 +398,7 @@ llama_lod::llama_lod(const llama_lod_params & params, int n_layer, int n_head, i
             while (pimpl->W < need) { pimpl->W *= 2; }
         }
         pimpl->gpu_layers.resize(n_layer);
-        const bool cache_types = (type_k == GGML_TYPE_F16 || type_k == GGML_TYPE_Q8_0) && (type_v == GGML_TYPE_F16 || type_v == GGML_TYPE_Q8_0);
-        if (params.kv && params.cache > 0 && !cache_types) {
-            // other cache types give wrong results with the VRAM cache (not found yet)
-            LLAMA_LOG_WARN("%s: LoD cache= needs an F16 or Q8_0 KV cache, the VRAM cache is off\n", __func__);
-        }
-        if (params.kv && params.cache > 0 && params.group_union && cache_types) {
+        if (params.kv && params.cache > 0 && params.group_union) {
             int n_active = 0;
             for (int il = 0; il < n_layer; ++il) {
                 n_active += il < (int) layer_buft.size() && layer_buft[il] ? 1 : 0;
@@ -2169,9 +2164,8 @@ void llama_lod::refresh_cache() {
             std::memcpy(pp + 2, &vh, sizeof(vh));
             pp[4] = (int32_t) G.k_nb1;
             pp[5] = (int32_t) G.v_nb1;
-            pp[6] = (int32_t) G.k_nb2;
-            pp[7] = (int32_t) G.v_nb2;
-            pp[8] = (int32_t) B;
+            pp[6] = (int32_t) nkv; // position stride: nkv rows (op params hold 8 ints)
+            pp[7] = (int32_t) B;
             ggml_build_forward_expand(gf, op);
         }
         bool ok = ggml_gallocr_alloc_graph(pimpl->salloc, gf);

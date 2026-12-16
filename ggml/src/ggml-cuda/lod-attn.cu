@@ -4506,14 +4506,15 @@ void ggml_cuda_internal_lod_assign(ggml_backend_cuda_context & ctx, ggml_tensor 
 
 // VRAM cache fill: copy K and V rows from the pinned host cache (zero-copy) into arena slots
 // srcs: 0 arena I8, 1 list I32 [3, n] (kv head, slot, position)
+// op params: K and V host pointers, K and V row bytes, kv heads, slots per kv head
 // op params: host K base (2 ints), host V base (2 ints), K row bytes, V row bytes, K pos stride, V pos stride, slots per kv head
 static __global__ void lod_fill_kernel(char * __restrict__ arena, const int32_t * __restrict__ list,
-        const char * __restrict__ kh, const char * __restrict__ vh, const int kb, const int vb, const int64_t ks, const int64_t vs, const int B) {
+        const char * __restrict__ kh, const char * __restrict__ vh, const int kb, const int vb, const int nkv, const int B) {
     const int n = blockIdx.x;
     const int h = list[3*n + 0], slot = list[3*n + 1], pos = list[3*n + 2];
     char * dst = arena + ((int64_t) h*B + slot)*(kb + vb);
-    const uint32_t * k = (const uint32_t *) (kh + (int64_t) pos*ks + (int64_t) h*kb);
-    const uint32_t * v = (const uint32_t *) (vh + (int64_t) pos*vs + (int64_t) h*vb);
+    const uint32_t * k = (const uint32_t *) (kh + ((int64_t) pos*nkv + h)*kb);
+    const uint32_t * v = (const uint32_t *) (vh + ((int64_t) pos*nkv + h)*vb);
     for (int i = threadIdx.x; i < kb/4; i += blockDim.x) { ((uint32_t *) dst)[i] = k[i]; }
     for (int i = threadIdx.x; i < vb/4; i += blockDim.x) { ((uint32_t *) (dst + kb))[i] = v[i]; }
 }
@@ -4534,7 +4535,7 @@ void ggml_cuda_internal_lod_fill(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int64_t N = list->ne[1];
     if (N > 0) {
         lod_fill_kernel<<<(unsigned) N, 64, 0, ctx.stream()>>>((char *) arena->data, (const int32_t *) list->data,
-            (const char *) kh, (const char *) vh, pp[4], pp[5], pp[6], pp[7], pp[8]);
+            (const char *) kh, (const char *) vh, pp[4], pp[5], pp[6], pp[7]);
         CUDA_CHECK(cudaGetLastError());
     }
 }
