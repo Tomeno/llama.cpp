@@ -583,6 +583,8 @@ KL (16K prompt, -b/-ub 2048, the spec above): bit-identical for the copy change;
 
 llama-bench idles the GPU for ~2.3 s (state restore) before the timed ubatch: the first assignment kernels after it ran at 5.6 ms instead of 1.3 ms (clocks ramping up), so the 128K bench numbers understate the gain in a continuous prompt.
 
+End to end (`llama-lod-gen`, one 128K passkey prompt, KV in RAM, three tiers `route_count=64,pages=128,cache=3000` + the prompt spec above): whole prompt 571 t/s (bin-t3g, before today's prompt work) -> 694 t/s (bin-t3h), decode 28.4 -> 28.0 t/s, answer correct in both.
+
 Remaining per 2048-token ubatch at 64K: key fetch 17 ms, F32 conversion 40 ms, assignment 44 ms (GPU), region updates ~60 ms (16 threads), scatter 11 ms. At 128K the LoD kernels dominate: members 1.38 s, psum 0.68, psel 0.64, tile 0.20 of a ~3.8 s ubatch (mul_mat 0.58).
 
 ## Three tiers: pages inside routed regions (replay, 2026-12-15)
