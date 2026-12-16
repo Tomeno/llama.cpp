@@ -559,6 +559,31 @@ static float dot_avx2(const float * a, const float * b, int n) {
     for (; i < n; ++i) { r += a[i] * b[i]; }
     return r;
 }
+__attribute__((target("avx2,fma")))
+static float hsum_avx2(__m256 v) {
+    __m128 h = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    h = _mm_hadd_ps(h, h);
+    h = _mm_hadd_ps(h, h);
+    return _mm_cvtss_f32(h);
+}
+// out[i*nb + j] = a_i . b_j for 4 rows of a and 2 rows of b, n % 8 == 0
+__attribute__((target("avx2,fma")))
+static void dots_4x2_avx2(const float * a, const float * b, int n, float * out, int nb) {
+    __m256 c[4][2];
+    for (int i = 0; i < 4; ++i) { c[i][0] = c[i][1] = _mm256_setzero_ps(); }
+    for (int d = 0; d < n; d += 8) {
+        const __m256 b0 = _mm256_loadu_ps(b + d), b1 = _mm256_loadu_ps(b + n + d);
+        for (int i = 0; i < 4; ++i) {
+            const __m256 x = _mm256_loadu_ps(a + (size_t) i * n + d);
+            c[i][0] = _mm256_fmadd_ps(x, b0, c[i][0]);
+            c[i][1] = _mm256_fmadd_ps(x, b1, c[i][1]);
+        }
+    }
+    for (int i = 0; i < 4; ++i) {
+        out[(size_t) i * nb + 0] = hsum_avx2(c[i][0]);
+        out[(size_t) i * nb + 1] = hsum_avx2(c[i][1]);
+    }
+}
 static const bool lod_have_avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
 static float fast_dot(const float * a, const float * b, int n) {
     return lod_have_avx2 ? dot_avx2(a, b, n) : dot(a, b, n);
@@ -566,6 +591,27 @@ static float fast_dot(const float * a, const float * b, int n) {
 #else
 static float fast_dot(const float * a, const float * b, int n) { return dot(a, b, n); }
 #endif
+
+// out[i*nb + j] = a_i . b_j for na rows of a and nb rows of b (rows of n floats)
+static void fast_dots(const float * a, int na, const float * b, int nb, int n, float * out) {
+    int i = 0;
+#if defined(__x86_64__) || defined(__i386__)
+    if (lod_have_avx2 && n % 8 == 0) {
+        for (; i + 4 <= na; i += 4) {
+            int j = 0;
+            for (; j + 2 <= nb; j += 2) {
+                dots_4x2_avx2(a + (size_t) i * n, b + (size_t) j * n, n, out + (size_t) i * nb + j, nb);
+            }
+            for (; j < nb; ++j) {
+                for (int ii = i; ii < i + 4; ++ii) { out[(size_t) ii * nb + j] = fast_dot(a + (size_t) ii * n, b + (size_t) j * n, n); }
+            }
+        }
+    }
+#endif
+    for (; i < na; ++i) {
+        for (int j = 0; j < nb; ++j) { out[(size_t) i * nb + j] = fast_dot(a + (size_t) i * n, b + (size_t) j * n, n); }
+    }
+}
 
 // add archived positions [p0, p1) of one KV head to its regions (the paper's scheduled append-and-merge
 // update); key(p)/val(p) return the float key/value of position p. Similarity is the cosine on
@@ -674,40 +720,44 @@ static void append_state(const llama_lod_params & P, int dk, int dv, lod_head & 
         }
     }
     const int R0 = h.n_regions();
-    std::vector<float> cdir((size_t) R0 * dk);
-    for (int r = 0; r < R0; ++r) {
-        const float inv = 1.0f / h.count[r];
-        float * c = cdir.data() + (size_t) r * dk;
-        for (int d = 0; d < dk; ++d) {
-            c[d] = h.ksum[(size_t) r * dk + d] * inv;
-        }
-        const float rc = rms(c, dk);
-        for (int d = 0; d < dk; ++d) {
-            c[d] /= rc;
-        }
-    }
     // best existing region of every new key (hint: computed on the GPU, see llama_lod::update_gpu)
+    // the direction of region r is ksum_r / rms(ksum_r)
     std::vector<float> best0(n);
     std::vector<int>   arg0(n);
-    for (int64_t i = 0; i < n; ++i) {
-        float best = -std::numeric_limits<float>::infinity();
-        int arg = 0;
-        const float * di = dir.data() + i * dk;
-        if (hint) {
-            arg = std::min(std::max(0, (int) hint[i * hint_stride]), R0 - 1);
-            best0[i] = fast_dot(di, cdir.data() + (size_t) arg * dk, dk) / dk;
-            arg0[i]  = arg;
-            continue;
+    if (hint) {
+        std::vector<float> irms(R0, -1.0f);
+        for (int64_t i = 0; i < n; ++i) {
+            const int r = std::min(std::max(0, (int) hint[i * hint_stride]), R0 - 1);
+            const float * ks = h.ksum.data() + (size_t) r * dk;
+            if (irms[r] < 0.0f) {
+                irms[r] = 1.0f / rms(ks, dk);
+            }
+            best0[i] = fast_dot(dir.data() + i * dk, ks, dk) * irms[r] / dk;
+            arg0[i]  = r;
         }
+    } else {
+        std::vector<float> cdir((size_t) R0 * dk);
         for (int r = 0; r < R0; ++r) {
-            const float sc = fast_dot(di, cdir.data() + (size_t) r * dk, dk) / dk;
-            if (sc > best) {
-                best = sc;
-                arg  = r;
+            const float * ks = h.ksum.data() + (size_t) r * dk;
+            const float inv = 1.0f / rms(ks, dk);
+            for (int d = 0; d < dk; ++d) {
+                cdir[(size_t) r * dk + d] = ks[d] * inv;
             }
         }
-        best0[i] = best;
-        arg0[i]  = arg;
+        for (int64_t i = 0; i < n; ++i) {
+            float best = -std::numeric_limits<float>::infinity();
+            int arg = 0;
+            const float * di = dir.data() + i * dk;
+            for (int r = 0; r < R0; ++r) {
+                const float sc = fast_dot(di, cdir.data() + (size_t) r * dk, dk) / dk;
+                if (sc > best) {
+                    best = sc;
+                    arg  = r;
+                }
+            }
+            best0[i] = best;
+            arg0[i]  = arg;
+        }
     }
 
     std::vector<char> appended(n, 0);
@@ -733,21 +783,32 @@ static void append_state(const llama_lod_params & P, int dk, int dv, lod_head & 
     // the rest join their most similar region, against the state after the appends
     // (an appended singleton's direction is its key's direction)
     std::vector<int> dest(n, -1);
-    for (int64_t i = 0; i < n; ++i) {
-        if (appended[i]) {
-            continue;
-        }
-        float best = best0[i];
-        int arg = arg0[i];
-        const float * di = dir.data() + i * dk;
-        for (size_t j = 0; j < pick.size(); ++j) {
-            const float sc = fast_dot(di, dir.data() + pick[j] * dk, dk) / dk;
-            if (sc > best) {
-                best = sc;
-                arg  = R0 + (int) j;
+    const int m = (int) pick.size();
+    std::vector<float> pdir((size_t) m * dk);
+    for (int j = 0; j < m; ++j) {
+        std::copy_n(dir.data() + pick[j] * dk, dk, pdir.data() + (size_t) j * dk);
+    }
+    constexpr int64_t BI = 64;
+    std::vector<float> sc((size_t) BI * m);
+    for (int64_t i0 = 0; i0 < n; i0 += BI) {
+        const int64_t ni = std::min<int64_t>(BI, n - i0);
+        fast_dots(dir.data() + i0 * dk, (int) ni, pdir.data(), m, dk, sc.data());
+        for (int64_t i = i0; i < i0 + ni; ++i) {
+            if (appended[i]) {
+                continue;
             }
+            float best = best0[i];
+            int arg = arg0[i];
+            const float * si = sc.data() + (i - i0) * m;
+            for (int j = 0; j < m; ++j) {
+                const float x = si[j] / dk;
+                if (x > best) {
+                    best = x;
+                    arg  = R0 + j;
+                }
+            }
+            dest[i] = arg;
         }
-        dest[i] = arg;
     }
     std::vector<int32_t> plast; // regions whose last page changed
     for (int64_t i = 0; i < n; ++i) {
