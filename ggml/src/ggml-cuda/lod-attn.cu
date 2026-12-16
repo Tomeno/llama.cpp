@@ -2134,6 +2134,11 @@ static __global__ void __launch_bounds__(QM == 16 ? LOD_GMAX*WARP_SIZE : LOD_M32
 // regions' mean values flash-style into partial slot n_split + tiled. grid (ceil(n_q/QM), n_kv_head), G*QM/16 warps,
 // warp w takes query head w / (QM/16) and 16 queries of the block (the same blocks as lod_mtile_kernel)
 template <int D> static constexpr __host__ __device__ int lod_p_rt() { return D <= 128 ? 32 : 16; } // regions per step
+// bytes of the raw buffers of the pipelined path: 2 x [K rows | V rows] and 2 x (RT + 1) offsets
+template <int D> static constexpr __host__ __device__ size_t lod_p_raw_bytes() {
+    return (size_t) 2*2*lod_p_rt<D>()*lod_row_bytes<GGML_TYPE_Q8_0, D>() + (size_t) 2*(lod_p_rt<D>() + 1)*sizeof(int32_t);
+}
+
 #define LOD_P_QS 0.125f // q is scaled down in half precision, q^2 by LOD_P_QS^2
 #define LOD_P_MAXK 32   // max route_count of the fused prompt path
 #define LOD_P_MAXW 12   // max warps of a block
@@ -2142,7 +2147,8 @@ template <int D> static constexpr __host__ __device__ int lod_p_rt() { return D 
 template <int D> static constexpr __host__ __device__ int lod_psum_nbuf() { return D <= 128 ? 2 : 1; }
 template <int D> static size_t lod_psel_smem(const int G, const int QM, const int K) {
     constexpr int RT = lod_p_rt<D>();
-    return (size_t) (2*2*RT + (D <= 128 ? 0 : G*QM))*(D + 8)*sizeof(half) + (size_t) G*QM*K*(sizeof(float) + sizeof(int));
+    return (size_t) (2*2*RT + (D <= 128 ? 0 : G*QM))*(D + 8)*sizeof(half) + (size_t) G*QM*K*(sizeof(float) + sizeof(int)) +
+           (D <= 128 ? lod_p_raw_bytes<D>() : 0);
 }
 template <int D> static size_t lod_psum_smem(const int G, const int QM, const int R_max) {
     constexpr int RT = lod_p_rt<D>(), NB = lod_psum_nbuf<D>();
@@ -2211,6 +2217,50 @@ static __device__ __forceinline__ void lod_p_load_tables(half * Kt, half * Vt, h
         }
     }
     cp_async_commit_group();
+}
+
+// pipelined prompt path (Q8_0 tables): raw rows r0 .. r0 + RT of the mean key and key variance tables to kr, vr and
+// offs[r0 .. r0 + RT] to so, with cp.async (no commit); rows are contiguous, so this is one linear copy per table
+template <int D, int RT>
+static __device__ __forceinline__ void lod_p_issue_raw(char * kr, char * vr, int32_t * so, const char * kt, const char * vt,
+        const int32_t * offs, const int r0, const int NT) {
+    constexpr int RB = lod_row_bytes<GGML_TYPE_Q8_0, D>(), WB = RT*RB/8;
+    for (int i = threadIdx.x; i < (vt ? 2 : 1)*WB; i += NT) {
+        const bool isv = i >= WB;
+        const int  w   = isv ? i - WB : i;
+        lod_cp_async_8((isv ? vr : kr) + 8*w, (isv ? vt : kt) + (int64_t) r0*RB + 8*w);
+    }
+    for (int i = threadIdx.x; i <= RT; i += NT) {
+        lod_cp_async_4(so + i, offs + r0 + i);
+    }
+}
+
+// raw rows of lod_p_issue_raw to the half tiles Kt, Vt; region sizes and their logs (0 from R on) to sn, slogn
+template <int D, int RT>
+static __device__ __forceinline__ void lod_p_convert_raw(half * Kt, half * Vt, int * sn, float * slogn, const char * kr,
+        const char * vr, const int32_t * so, const int r0, const int R, const int NT) {
+    constexpr int LQ = D + 8, RB = lod_row_bytes<GGML_TYPE_Q8_0, D>(), NB = RT*(D/32);
+    for (int i = threadIdx.x; i < (vr ? 2 : 1)*NB; i += NT) {
+        const bool isv = i >= NB;
+        const int  ii  = isv ? i - NB : i;
+        const int  j   = ii / (D/32), blk = ii % (D/32);
+        lod_load32<GGML_TYPE_Q8_0>((isv ? vr : kr) + j*RB, blk, (half2 *) ((isv ? Vt : Kt) + j*LQ + 32*blk));
+    }
+    for (int i = threadIdx.x; i < RT; i += NT) {
+        const int n = r0 + i < R ? so[i + 1] - so[i] : 0;
+        sn[i]    = n;
+        slogn[i] = n > 0 ? logf((float) n) : 0.0f;
+    }
+}
+
+// mean values of regions r0 .. r0 + RT to Ms [D][RT + 8], cp.async (no commit)
+template <int D, int RT>
+static __device__ __forceinline__ void lod_p_issue_means(half * Ms, const half * mv, const int64_t R_max, const int r0, const int NT) {
+    constexpr int LV = RT + 8;
+    for (int i = threadIdx.x; i < D*RT/8; i += NT) {
+        const int d = i / (RT/8), u = i % (RT/8);
+        cp_async_cg_16<0>(ggml_cuda_cvta_generic_to_shared(Ms + d*LV + 8*u), mv + (int64_t) d*R_max + r0 + 8*u);
+    }
 }
 
 // s1 = (q qs) . mean_k, s2 = (q qs)^2 . var_k for the warp's 16 rows and RT regions
@@ -2333,100 +2383,141 @@ static __global__ void __launch_bounds__(QM == 16 ? LOD_GMAX*WARP_SIZE : LOD_M32
     float wka = -INFINITY, wkb = -INFINITY; // K-th best of rows ra, rb: key, index, slot
     int   wia = INT_MAX, wib = INT_MAX, wsa = 0, wsb = 0;
 
-    constexpr bool AS = TT == GGML_TYPE_F16; // double-buffered asynchronous table copies
-    if (R > 0 && AS) {
-        lod_p_load_tables<D, RT, TT>(Tb, Tb + RT*LQ, nullptr, kt, vt, nullptr, p.R_max, 0, NT);
-    }
-    for (int r0 = 0, b = 0; r0 < R; r0 += RT, b ^= AS ? 1 : 0) {
-        half * Kt = Tb + b*2*RT*LQ;
-        half * Vt = Kt + RT*LQ;
-        if (!AS) {
-            lod_p_load_tables<D, RT, TT>(Kt, Vt, nullptr, kt, vt, nullptr, p.R_max, r0, NT);
-        } else if (r0 + RT < R) {
-            lod_p_load_tables<D, RT, TT>(Tb + (b ^ 1)*2*RT*LQ, Tb + (b ^ 1)*2*RT*LQ + RT*LQ, nullptr, kt, vt, nullptr, p.R_max, r0 + RT, NT);
-        } else {
-            cp_async_commit_group();
-        }
-        if (tid < RT) {
-            const int r = r0 + tid;
-            const int n = r < R ? offs[r + 1] - offs[r] : 0;
-            s_n[b][tid]    = n;
-            s_logn[b][tid] = n > 0 ? logf((float) n) : 0.0f;
-        }
-        if (AS) {
-            cp_async_wait_group<1>();
-        } else {
-            cp_async_wait_group<0>();
-        }
-        __syncthreads();
-        float s1[RT/8][4], s2[RT/8][4];
-        lod_p_scores<D, RT>(s1, s2, qa, Qw, Kt, Vt, var);
-        float key[RT/8][4];
+    // scores, keys and top-K insertion of regions r0 .. r0 + RT
+    auto step = [&](const half * Kt, const half * Vt, const int * sn, const float * slogn, const int r0) {
+            float s1[RT/8][4], s2[RT/8][4];
+            lod_p_scores<D, RT>(s1, s2, qa, Qw, Kt, Vt, var);
+            float key[RT/8][4];
 #pragma unroll
-        for (int j = 0; j < RT/8; ++j) {
+            for (int j = 0; j < RT/8; ++j) {
 #pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                const int rr = j*8 + 2*c + (e & 1);
-                float dd, corr;
-                const float L = lod_p_logit(s1[j][e], s2[j][e], s_n[b][rr], s_logn[b][rr], var, p, &dd, &corr);
-                const float qr = e < 2 ? qra : qrb;
-                key[j][e] = (p.flags & LOD_F_RERR) ? L + logf(corr + 0.5f) :
-                    dd / qr + s_logn[b][rr] + ((p.flags & LOD_F_SROUTE) ? corr * rg / qr : 0.0f);
-            }
-        }
-        // insert into the rows' top K: the 4 lanes of a row take turns (8 independent rows per turn); every lane keeps the
-        // K-th best of its two rows in registers, it only rises, so a candidate below it is never inserted
-        uint32_t cand = 0;
-#pragma unroll
-        for (int j = 0; j < RT/8; ++j) {
-#pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                const int r = r0 + j*8 + 2*c + (e & 1);
-                const bool ok = r < R && lod_p_better(key[j][e], r, e < 2 ? wka : wkb, e < 2 ? wia : wib);
-                cand |= (ok ? 1u : 0u) << (j*4 + e);
-            }
-        }
-        if (__any_sync(0xffffffff, cand != 0)) {
-            for (int cc = 0; cc < 4; ++cc) {
-                if (c == cc) {
-                    uint32_t m = cand;
-                    while (m) {
-                        const int bit = __ffs(m) - 1;
-                        m &= m - 1;
-                        const int j = bit / 4, e = bit % 4;
-                        const int r = r0 + j*8 + 2*c + (e & 1);
-                        float kx = 0.0f;
-#pragma unroll
-                        for (int jj = 0; jj < RT/8; ++jj) {
-#pragma unroll
-                            for (int ee = 0; ee < 4; ++ee) {
-                                kx = jj == j && ee == e ? key[jj][ee] : kx;
-                            }
-                        }
-                        const bool  ia  = e < 2;
-                        const int   ro  = warp*16 + (ia ? ra : rb);
-                        if (!lod_p_better(kx, r, ia ? wka : wkb, ia ? wia : wib)) {
-                            continue;
-                        }
-                        float * kk_ = tk_k + ro*K;
-                        int   * ii_ = tk_i + ro*K;
-                        const int slot = ia ? wsa : wsb;
-                        kk_[slot] = kx;
-                        ii_[slot] = r;
-                        float wk = kk_[0];
-                        int   wi = ii_[0], ws = 0;
-                        for (int x = 1; x < K; ++x) {
-                            if (lod_p_better(wk, wi, kk_[x], ii_[x])) { wk = kk_[x]; wi = ii_[x]; ws = x; }
-                        }
-                        if (ia) { wka = wk; wia = wi; wsa = ws; } else { wkb = wk; wib = wi; wsb = ws; }
-                    }
+                for (int e = 0; e < 4; ++e) {
+                    const int rr = j*8 + 2*c + (e & 1);
+                    float dd, corr;
+                    const float L = lod_p_logit(s1[j][e], s2[j][e], sn[rr], slogn[rr], var, p, &dd, &corr);
+                    const float qr = e < 2 ? qra : qrb;
+                    key[j][e] = (p.flags & LOD_F_RERR) ? L + logf(corr + 0.5f) :
+                        dd / qr + slogn[rr] + ((p.flags & LOD_F_SROUTE) ? corr * rg / qr : 0.0f);
                 }
-                const int src = (lane & ~3) | cc;
-                wka = __shfl_sync(0xffffffff, wka, src); wia = __shfl_sync(0xffffffff, wia, src); wsa = __shfl_sync(0xffffffff, wsa, src);
-                wkb = __shfl_sync(0xffffffff, wkb, src); wib = __shfl_sync(0xffffffff, wib, src); wsb = __shfl_sync(0xffffffff, wsb, src);
             }
-        }
+            // insert into the rows' top K: the 4 lanes of a row take turns (8 independent rows per turn); every lane keeps the
+            // K-th best of its two rows in registers, it only rises, so a candidate below it is never inserted
+            uint32_t cand = 0;
+#pragma unroll
+            for (int j = 0; j < RT/8; ++j) {
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const int r = r0 + j*8 + 2*c + (e & 1);
+                    const bool ok = r < R && lod_p_better(key[j][e], r, e < 2 ? wka : wkb, e < 2 ? wia : wib);
+                    cand |= (ok ? 1u : 0u) << (j*4 + e);
+                }
+            }
+            if (__any_sync(0xffffffff, cand != 0)) {
+                for (int cc = 0; cc < 4; ++cc) {
+                    if (c == cc) {
+                        uint32_t m = cand;
+                        while (m) {
+                            const int bit = __ffs(m) - 1;
+                            m &= m - 1;
+                            const int j = bit / 4, e = bit % 4;
+                            const int r = r0 + j*8 + 2*c + (e & 1);
+                            float kx = 0.0f;
+#pragma unroll
+                            for (int jj = 0; jj < RT/8; ++jj) {
+#pragma unroll
+                                for (int ee = 0; ee < 4; ++ee) {
+                                    kx = jj == j && ee == e ? key[jj][ee] : kx;
+                                }
+                            }
+                            const bool  ia  = e < 2;
+                            const int   ro  = warp*16 + (ia ? ra : rb);
+                            if (!lod_p_better(kx, r, ia ? wka : wkb, ia ? wia : wib)) {
+                                continue;
+                            }
+                            float * kk_ = tk_k + ro*K;
+                            int   * ii_ = tk_i + ro*K;
+                            const int slot = ia ? wsa : wsb;
+                            kk_[slot] = kx;
+                            ii_[slot] = r;
+                            float wk = kk_[0];
+                            int   wi = ii_[0], ws = 0;
+                            for (int x = 1; x < K; ++x) {
+                                if (lod_p_better(wk, wi, kk_[x], ii_[x])) { wk = kk_[x]; wi = ii_[x]; ws = x; }
+                            }
+                            if (ia) { wka = wk; wia = wi; wsa = ws; } else { wkb = wk; wib = wi; wsb = ws; }
+                        }
+                    }
+                    const int src = (lane & ~3) | cc;
+                    wka = __shfl_sync(0xffffffff, wka, src); wia = __shfl_sync(0xffffffff, wia, src); wsa = __shfl_sync(0xffffffff, wsa, src);
+                    wkb = __shfl_sync(0xffffffff, wkb, src); wib = __shfl_sync(0xffffffff, wib, src); wsb = __shfl_sync(0xffffffff, wsb, src);
+                }
+            }
+    };
+
+    constexpr bool PIPE = TT == GGML_TYPE_Q8_0 && D <= 128; // raw rows copied two steps ahead, converted one step ahead
+    if constexpr (PIPE) {
+        char    * raw = (char *) (tk_i + NW*16*K); // 2 x [K rows | V rows], then 2 x (RT + 1) offsets
+        int32_t * so  = (int32_t *) (raw + 2*2*RT*lod_row_bytes<GGML_TYPE_Q8_0, D>());
+        auto issue = [&](const int x, const int r0) {
+            char * kr = raw + x*2*RT*lod_row_bytes<GGML_TYPE_Q8_0, D>();
+            lod_p_issue_raw<D, RT>(kr, kr + RT*lod_row_bytes<GGML_TYPE_Q8_0, D>(), so + x*(RT + 1), kt, vt, offs, r0, NT);
+        };
+        auto convert = [&](const int x, const int r0) {
+            const char * kr = raw + x*2*RT*lod_row_bytes<GGML_TYPE_Q8_0, D>();
+            half * Kt = Tb + x*2*RT*LQ;
+            lod_p_convert_raw<D, RT>(Kt, Kt + RT*LQ, s_n[x], s_logn[x], kr, vt ? kr + RT*lod_row_bytes<GGML_TYPE_Q8_0, D>() : nullptr,
+                so + x*(RT + 1), r0, R, NT);
+        };
+        const int nc = (R + RT - 1)/RT;
+        if (nc > 0) { issue(0, 0); }
+        cp_async_commit_group();
+        if (nc > 1) { issue(1, RT); }
+        cp_async_commit_group();
+        cp_async_wait_group<1>();
         __syncthreads();
+        if (nc > 0) { convert(0, 0); }
+        cp_async_wait_group<0>();
+        __syncthreads();
+        for (int ci = 0; ci < nc; ++ci) {
+            const int b = ci & 1;
+            if (ci + 2 < nc) { issue(b, (ci + 2)*RT); }
+            cp_async_commit_group();
+            if (ci + 1 < nc) { convert(b ^ 1, (ci + 1)*RT); }
+            const half * Kt = Tb + b*2*RT*LQ;
+            step(Kt, Kt + RT*LQ, s_n[b], s_logn[b], ci*RT);
+            cp_async_wait_group<0>();
+            __syncthreads();
+        }
+    } else {
+        constexpr bool AS = TT == GGML_TYPE_F16; // double-buffered asynchronous table copies
+        if (R > 0 && AS) {
+            lod_p_load_tables<D, RT, TT>(Tb, Tb + RT*LQ, nullptr, kt, vt, nullptr, p.R_max, 0, NT);
+        }
+        for (int r0 = 0, b = 0; r0 < R; r0 += RT, b ^= AS ? 1 : 0) {
+            half * Kt = Tb + b*2*RT*LQ;
+            half * Vt = Kt + RT*LQ;
+            if (!AS) {
+                lod_p_load_tables<D, RT, TT>(Kt, Vt, nullptr, kt, vt, nullptr, p.R_max, r0, NT);
+            } else if (r0 + RT < R) {
+                lod_p_load_tables<D, RT, TT>(Tb + (b ^ 1)*2*RT*LQ, Tb + (b ^ 1)*2*RT*LQ + RT*LQ, nullptr, kt, vt, nullptr, p.R_max, r0 + RT, NT);
+            } else {
+                cp_async_commit_group();
+            }
+            if (tid < RT) {
+                const int r = r0 + tid;
+                const int n = r < R ? offs[r + 1] - offs[r] : 0;
+                s_n[b][tid]    = n;
+                s_logn[b][tid] = n > 0 ? logf((float) n) : 0.0f;
+            }
+            if (AS) {
+                cp_async_wait_group<1>();
+            } else {
+                cp_async_wait_group<0>();
+            }
+            __syncthreads();
+            step(Kt, Vt, s_n[b], s_logn[b], r0);
+            __syncthreads();
+        }
     }
 
     // rank order, then keep the regions that are not too large
@@ -2478,7 +2569,7 @@ static __global__ void __launch_bounds__(QM == 16 ? LOD_GMAX*WARP_SIZE : LOD_M32
 #endif
 }
 
-template <int D, int QM, ggml_type TT>
+template <int D, int QM, ggml_type TT, bool PIPE>
 static __global__ void __launch_bounds__(QM == 16 ? LOD_GMAX*WARP_SIZE : LOD_M32_NT) lod_psum_kernel(
         const char * __restrict__ q, const char * __restrict__ kc, const char * __restrict__ kvar,
         const int32_t * __restrict__ meta, const int32_t * __restrict__ dyn, float * __restrict__ dst, const lod_attn_params p, const int64_t nb2) {
@@ -2495,7 +2586,8 @@ static __global__ void __launch_bounds__(QM == 16 ? LOD_GMAX*WARP_SIZE : LOD_M32
     const bool var = kvar != nullptr;
 
     extern __shared__ __align__(16) char lod_psum_buf[];
-    constexpr int NB = TT == GGML_TYPE_F16 ? lod_psum_nbuf<D>() : 1;
+    constexpr int NB = TT == GGML_TYPE_F16 || PIPE ? lod_psum_nbuf<D>() : 1;
+    static_assert(!PIPE || (TT == GGML_TYPE_Q8_0 && lod_psum_nbuf<D>() == 2), "psum: the pipelined path needs Q8_0 tables and 2 buffers");
     half * Tb = (half *) lod_psum_buf; // NB buffers of [Kt RT rows | Vt RT rows]
     half * Qs = Tb + NB*2*RT*LQ; // D > 128
     half * Mb = Qs + (D <= 128 ? 0 : NW*16*LQ); // NB buffers of mean values [D][LV]
@@ -2525,94 +2617,140 @@ static __global__ void __launch_bounds__(QM == 16 ? LOD_GMAX*WARP_SIZE : LOD_M32
     }
     float ma = -INFINITY, mb = -INFINITY, la = 0.0f, lb = 0.0f;
 
-    if (R > 0 && NB == 2) {
-        lod_p_load_tables<D, RT, TT>(Tb, Tb + RT*LQ, Mb, kt, vt, mv, p.R_max, 0, NT);
-    }
-    for (int r0 = 0, b = 0; r0 < R; r0 += RT, b ^= NB - 1) {
-        half * Kt = Tb + b*2*RT*LQ;
-        half * Vt = Kt + RT*LQ;
-        half * Ms = Mb + b*D*LV;
-        if (NB == 1) {
-            lod_p_load_tables<D, RT, TT>(Kt, Vt, Ms, kt, vt, mv, p.R_max, r0, NT);
-        } else if (r0 + RT < R) {
-            half * Kn = Tb + (b ^ 1)*2*RT*LQ;
-            lod_p_load_tables<D, RT, TT>(Kn, Kn + RT*LQ, Mb + (b ^ 1)*D*LV, kt, vt, mv, p.R_max, r0 + RT, NT);
-        } else {
+    // scores and the closed regions' mean values (flash-style) of regions r0 .. r0 + RT
+    auto step = [&](const half * Kt, const half * Vt, const half * Ms, const int * sn, const float * slogn, const int r0) {
+            float sc[RT/8][4], s2[RT/8][4];
+            lod_p_scores<D, RT>(sc, s2, qa, Qw, Kt, Vt, var);
+            float xa = -INFINITY, xb = -INFINITY;
+#pragma unroll
+            for (int j = 0; j < RT/8; ++j) {
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const int rr = j*8 + 2*c + (e & 1);
+                    const int r  = r0 + rr;
+                    float dd, corr;
+                    const float L = lod_p_logit(sc[j][e], s2[j][e], sn[rr], slogn[rr], var, p, &dd, &corr);
+                    const bool ok = r < R && (e < 2 ? va : vb) && !((qmask[r] >> (e < 2 ? ra : rb)) & 1u);
+                    sc[j][e] = ok ? L : -INFINITY;
+                }
+                xa = fmaxf(xa, fmaxf(sc[j][0], sc[j][1]));
+                xb = fmaxf(xb, fmaxf(sc[j][2], sc[j][3]));
+            }
+#pragma unroll
+            for (int off = 1; off < 4; off <<= 1) {
+                xa = fmaxf(xa, __shfl_xor_sync(0xffffffff, xa, off));
+                xb = fmaxf(xb, __shfl_xor_sync(0xffffffff, xb, off));
+            }
+            const float na = fmaxf(ma, xa), nb_ = fmaxf(mb, xb);
+            const float fa = na  == -INFINITY ? 1.0f : expf(ma - na);
+            const float fb = nb_ == -INFINITY ? 1.0f : expf(mb - nb_);
+            ma = na;
+            mb = nb_;
+            la *= fa;
+            lb *= fb;
+#pragma unroll
+            for (int j = 0; j < D/8; ++j) {
+                o[j][0] *= fa; o[j][1] *= fa;
+                o[j][2] *= fb; o[j][3] *= fb;
+            }
+            uint32_t pf[RT/16][4];
+#pragma unroll
+            for (int j = 0; j < RT/8; ++j) {
+                float pv[4];
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const float m = e < 2 ? ma : mb;
+                    pv[e] = sc[j][e] == -INFINITY ? 0.0f : expf(sc[j][e] - m);
+                }
+                la += pv[0] + pv[1];
+                lb += pv[2] + pv[3];
+                const half2 h01 = __floats2half2_rn(pv[0], pv[1]);
+                const half2 h23 = __floats2half2_rn(pv[2], pv[3]);
+                pf[j/2][(j % 2)*2 + 0] = *(const uint32_t *) &h01;
+                pf[j/2][(j % 2)*2 + 1] = *(const uint32_t *) &h23;
+            }
+#pragma unroll
+            for (int kk = 0; kk < RT/16; ++kk) {
+#pragma unroll
+                for (int nd = 0; nd < D/16; ++nd) {
+                    uint32_t b[4];
+                    lod_ldsm_x4<false>(b, Ms + (nd*16 + (lane / 16)*8 + lane % 8)*LV + kk*16 + ((lane / 8) % 2)*8);
+                    lod_mma(o[2*nd + 0], pf[kk], b[0], b[1]);
+                    lod_mma(o[2*nd + 1], pf[kk], b[2], b[3]);
+                }
+            }
+    };
+
+    if constexpr (PIPE) {
+        // raw table rows copied two steps ahead, converted (and mean values copied) one step ahead
+        constexpr int RB = lod_row_bytes<GGML_TYPE_Q8_0, D>();
+        // after the query masks, 8-byte aligned: 2 x [K rows | V rows], 2 x (RT + 1) offsets
+        char    * raw = (char *) (((uintptr_t) (qmask + p.R_max + 2) + 7) & ~(uintptr_t) 7);
+        int32_t * so  = (int32_t *) (raw + 2*2*RT*RB);
+        auto issue = [&](const int x, const int r0) {
+            char * kr = raw + x*2*RT*RB;
+            lod_p_issue_raw<D, RT>(kr, kr + RT*RB, so + x*(RT + 1), kt, vt, offs, r0, NT);
+        };
+        auto convert = [&](const int x, const int r0) {
+            const char * kr = raw + x*2*RT*RB;
+            half * Kt = Tb + x*2*RT*LQ;
+            lod_p_convert_raw<D, RT>(Kt, Kt + RT*LQ, s_n[x], s_logn[x], kr, vt ? kr + RT*RB : nullptr, so + x*(RT + 1), r0, R, NT);
+        };
+        const int nc = (R + RT - 1)/RT;
+        if (nc > 0) {
+            issue(0, 0);
+            lod_p_issue_means<D, RT>(Mb, mv, p.R_max, 0, NT);
+        }
+        cp_async_commit_group();
+        if (nc > 1) { issue(1, RT); }
+        cp_async_commit_group();
+        cp_async_wait_group<1>();
+        __syncthreads();
+        if (nc > 0) { convert(0, 0); }
+        cp_async_wait_group<0>();
+        __syncthreads();
+        for (int ci = 0; ci < nc; ++ci) {
+            const int b = ci & 1;
+            if (ci + 2 < nc) { issue(b, (ci + 2)*RT); }
+            if (ci + 1 < nc) { lod_p_issue_means<D, RT>(Mb + (b ^ 1)*D*LV, mv, p.R_max, (ci + 1)*RT, NT); }
             cp_async_commit_group();
-        }
-        if (tid < RT) {
-            const int r = r0 + tid;
-            const int n = r < R ? offs[r + 1] - offs[r] : 0;
-            s_n[b][tid]    = n;
-            s_logn[b][tid] = n > 0 ? logf((float) n) : 0.0f;
-        }
-        if (NB == 1) {
+            if (ci + 1 < nc) { convert(b ^ 1, (ci + 1)*RT); }
+            const half * Kt = Tb + b*2*RT*LQ;
+            step(Kt, Kt + RT*LQ, Mb + b*D*LV, s_n[b], s_logn[b], ci*RT);
             cp_async_wait_group<0>();
-        } else {
-            cp_async_wait_group<1>();
+            __syncthreads();
         }
-        __syncthreads();
-        float sc[RT/8][4], s2[RT/8][4];
-        lod_p_scores<D, RT>(sc, s2, qa, Qw, Kt, Vt, var);
-        float xa = -INFINITY, xb = -INFINITY;
-#pragma unroll
-        for (int j = 0; j < RT/8; ++j) {
-#pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                const int rr = j*8 + 2*c + (e & 1);
-                const int r  = r0 + rr;
-                float dd, corr;
-                const float L = lod_p_logit(sc[j][e], s2[j][e], s_n[b][rr], s_logn[b][rr], var, p, &dd, &corr);
-                const bool ok = r < R && (e < 2 ? va : vb) && !((qmask[r] >> (e < 2 ? ra : rb)) & 1u);
-                sc[j][e] = ok ? L : -INFINITY;
+    } else {
+        if (R > 0 && NB == 2) {
+            lod_p_load_tables<D, RT, TT>(Tb, Tb + RT*LQ, Mb, kt, vt, mv, p.R_max, 0, NT);
+        }
+        for (int r0 = 0, b = 0; r0 < R; r0 += RT, b ^= NB - 1) {
+            half * Kt = Tb + b*2*RT*LQ;
+            half * Vt = Kt + RT*LQ;
+            half * Ms = Mb + b*D*LV;
+            if (NB == 1) {
+                lod_p_load_tables<D, RT, TT>(Kt, Vt, Ms, kt, vt, mv, p.R_max, r0, NT);
+            } else if (r0 + RT < R) {
+                half * Kn = Tb + (b ^ 1)*2*RT*LQ;
+                lod_p_load_tables<D, RT, TT>(Kn, Kn + RT*LQ, Mb + (b ^ 1)*D*LV, kt, vt, mv, p.R_max, r0 + RT, NT);
+            } else {
+                cp_async_commit_group();
             }
-            xa = fmaxf(xa, fmaxf(sc[j][0], sc[j][1]));
-            xb = fmaxf(xb, fmaxf(sc[j][2], sc[j][3]));
-        }
-#pragma unroll
-        for (int off = 1; off < 4; off <<= 1) {
-            xa = fmaxf(xa, __shfl_xor_sync(0xffffffff, xa, off));
-            xb = fmaxf(xb, __shfl_xor_sync(0xffffffff, xb, off));
-        }
-        const float na = fmaxf(ma, xa), nb_ = fmaxf(mb, xb);
-        const float fa = na  == -INFINITY ? 1.0f : expf(ma - na);
-        const float fb = nb_ == -INFINITY ? 1.0f : expf(mb - nb_);
-        ma = na;
-        mb = nb_;
-        la *= fa;
-        lb *= fb;
-#pragma unroll
-        for (int j = 0; j < D/8; ++j) {
-            o[j][0] *= fa; o[j][1] *= fa;
-            o[j][2] *= fb; o[j][3] *= fb;
-        }
-        uint32_t pf[RT/16][4];
-#pragma unroll
-        for (int j = 0; j < RT/8; ++j) {
-            float pv[4];
-#pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                const float m = e < 2 ? ma : mb;
-                pv[e] = sc[j][e] == -INFINITY ? 0.0f : expf(sc[j][e] - m);
+            if (tid < RT) {
+                const int r = r0 + tid;
+                const int n = r < R ? offs[r + 1] - offs[r] : 0;
+                s_n[b][tid]    = n;
+                s_logn[b][tid] = n > 0 ? logf((float) n) : 0.0f;
             }
-            la += pv[0] + pv[1];
-            lb += pv[2] + pv[3];
-            const half2 h01 = __floats2half2_rn(pv[0], pv[1]);
-            const half2 h23 = __floats2half2_rn(pv[2], pv[3]);
-            pf[j/2][(j % 2)*2 + 0] = *(const uint32_t *) &h01;
-            pf[j/2][(j % 2)*2 + 1] = *(const uint32_t *) &h23;
-        }
-#pragma unroll
-        for (int kk = 0; kk < RT/16; ++kk) {
-#pragma unroll
-            for (int nd = 0; nd < D/16; ++nd) {
-                uint32_t b[4];
-                lod_ldsm_x4<false>(b, Ms + (nd*16 + (lane / 16)*8 + lane % 8)*LV + kk*16 + ((lane / 8) % 2)*8);
-                lod_mma(o[2*nd + 0], pf[kk], b[0], b[1]);
-                lod_mma(o[2*nd + 1], pf[kk], b[2], b[3]);
+            if (NB == 1) {
+                cp_async_wait_group<0>();
+            } else {
+                cp_async_wait_group<1>();
             }
+            __syncthreads();
+            step(Kt, Vt, Ms, s_n[b], s_logn[b], r0);
+            __syncthreads();
         }
-        __syncthreads();
     }
 
 #pragma unroll
@@ -3545,16 +3683,31 @@ static void lod_attn_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
         if (psum) {
             if constexpr (D % 16 == 0 && D <= 256) {
                 const char * kvp = cv ? (const char *) cv->data : nullptr;
-                auto launch = [&](auto kern) {
-                    CUDA_CHECK(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) su));
-                    kern<<<grid_p, nthr_p, su, stream>>>((const char *) q->data, (const char *) c->data, kvp, meta, dyn, out, pt, c->nb[2]);
+                auto launch = [&](auto kern, const size_t sm) {
+                    CUDA_CHECK(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm));
+                    kern<<<grid_p, nthr_p, sm, stream>>>((const char *) q->data, (const char *) c->data, kvp, meta, dyn, out, pt, c->nb[2]);
                 };
+                // pipelined when its raw buffers fit (static shared memory is about 1 KiB)
+                const size_t sp   = su + 8 + lod_p_raw_bytes<D>();
+                const bool   pipe = D <= 128 && c->type == GGML_TYPE_Q8_0 && sp + 1024 <= 99*1024;
                 if (QM == 32) {
                     if constexpr (D <= 128) {
-                        if (c->type == GGML_TYPE_Q8_0) { launch(lod_psum_kernel<D, 32, GGML_TYPE_Q8_0>); } else { launch(lod_psum_kernel<D, 32, GGML_TYPE_F16>); }
+                        if (c->type == GGML_TYPE_Q8_0) {
+                            if (pipe) { launch(lod_psum_kernel<D, 32, GGML_TYPE_Q8_0, true>, sp); } else { launch(lod_psum_kernel<D, 32, GGML_TYPE_Q8_0, false>, su); }
+                        } else {
+                            launch(lod_psum_kernel<D, 32, GGML_TYPE_F16, false>, su);
+                        }
                     }
                 } else {
-                    if (c->type == GGML_TYPE_Q8_0) { launch(lod_psum_kernel<D, 16, GGML_TYPE_Q8_0>); } else { launch(lod_psum_kernel<D, 16, GGML_TYPE_F16>); }
+                    if (c->type == GGML_TYPE_Q8_0) {
+                        if constexpr (D <= 128) {
+                            if (pipe) { launch(lod_psum_kernel<D, 16, GGML_TYPE_Q8_0, true>, sp); } else { launch(lod_psum_kernel<D, 16, GGML_TYPE_Q8_0, false>, su); }
+                        } else {
+                            launch(lod_psum_kernel<D, 16, GGML_TYPE_Q8_0, false>, su);
+                        }
+                    } else {
+                        launch(lod_psum_kernel<D, 16, GGML_TYPE_F16, false>, su);
+                    }
                 }
                 CUDA_CHECK(cudaGetLastError());
             }
