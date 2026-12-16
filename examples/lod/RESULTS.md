@@ -679,3 +679,28 @@ Retrieval at 128K with three tiers (rc64, 128 pages, KV in RAM, page cache 3000 
 Host RAM (128K, three-tier rc128 sg32, KV in RAM, cache 2500): the per-region host arrays grew by doubling and kept a key variance copy that only the CPU path reads. Reserving them once for R_max regions (untouched pages stay unallocated) and computing the variance at upload time: peak 34.5 -> 26.7 GB (12.9 GB of it is the pinned KV cache). Output unchanged (bit-identical KL); decode 22.2 t/s, prompt 392 t/s (one run each, the earlier run had 420).
 
 With `kv=host` the last-page sums of the regions are no longer kept on the host: when an update first touches a paged region, they are summed again from the page's rows in the pinned KV cache (at most 15 rows; the update's own keys are read from the same Q8_0 rows, so the result is bit-identical). Same 128K run: peak host RAM 26.7 -> 20.8 GB (12.9 GB pinned KV), prompt 400 t/s, decode 22.5 t/s. Two-tier with the same settings needs about the same host state now.
+
+## Prompt pages (`prefill_pages=δ`, three tiers in the prompt path)
+
+The fused prompt path can open pages instead of whole regions (needs `pages > 0` and `tile_union=1`). After the group union, a page kernel takes the union of the routed regions of each 32-query tile, scores the 16-key pages of those regions for every (query, head) row of the tile, and opens a page when its logit is within δ of the row's best routed region logit. Adjacent open pages merge into one segment for the members kernel; the closed pages of the routed regions are summarized one page each in the summary kernel. Regions whose page table is not up to date open whole; tiles with too many candidates fall back to whole regions.
+
+The replay's δ does not carry over. With the threshold relative to the row's best page, δ=4 opened 90-100% of the candidate keys on the GPU at 64K (the open set is the union over 192 rows: 32 queries x 6 heads); δ=1 opened 15-30%. The threshold relative to the best routed region also needs one scoring pass over the pages instead of two.
+
+Nanbeige, Q8_0 KV in VRAM; total GPU kernel time of a llama-bench run to 64K (prefill to depth plus one 2048-token ubatch, nsys), KL of the prompt path at 16K (`llama-lod-kld -b 2048`):
+
+| prompt setting | GPU time | KL mean | KL median |
+|---|---|---|---|
+| route 8 (before) | 70.9 s | 0.200 | 0.0039 |
+| route 16 | 82.0 s | 0.152 | 0.0028 |
+| route 16, pages δ=3 | 69.8 s | 0.181 | 0.0032 |
+| route 16, pages δ=4 | 74.4 s | 0.166 | 0.0029 |
+
+With δ=3, the members kernel takes 5.4 s (route 8: 17.4 s), the page kernel 5.3 s, and the closed page summaries add about 3 s to the summary kernel. Route 16 selection costs 4 s more than route 8.
+
+End to end at 128K (lod-gen, KV in RAM, decode three-tier rc64 128 pages with a 3000 MiB VRAM cache): prompt 695 t/s with route 8, 718 t/s with route 16 and δ=3, 691 t/s with δ=4; decode about 27 t/s in all three. Retrieval with δ=3: 7/7 correct on `tasks_nb_128k.jsonl` (prompt 718-725 t/s).
+
+## KV cache types
+
+The LoD kernels also read BF16, Q4_0, Q4_1, Q5_0 and IQ4_NL caches (K and V of the same type; F32, F16, Q8_0 and Q5_1 can still be mixed). CUDA copies IQ4_NL to F32 for the region update. Smoke tests only (0.8B and Nanbeige, prompt and decode, KV in VRAM and in RAM): all run, KL is in the expected range for the cache precision.
+
+The VRAM cache fill op wrote 9 op params into the 8 free slots, so its slot count came from outside the array; with many slots per layer (small rows or a large cache at short context) rows went to the wrong slots. Fixed in 7cc65d718: q4_0 with `cache=256` and q8_0 with `cache=600` now give the same KL as without the cache.
