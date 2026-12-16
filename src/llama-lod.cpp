@@ -554,7 +554,40 @@ template <typename KF, typename VF>
 static void append_state(const llama_lod_params & P, int dk, int dv, lod_head & h, int64_t p0, int64_t p1,
                          int64_t context_length, KF key, VF val, const int32_t * hint = nullptr, int64_t hint_stride = 1,
                          std::vector<int32_t> * dirty = nullptr, int32_t p_max = 0,
-                         std::vector<int32_t> * pdirty = nullptr, std::vector<float> * prows = nullptr) {
+                         std::vector<int32_t> * pdirty = nullptr, std::vector<float> * prows = nullptr,
+                         const std::function<void(int64_t, float *, float *)> * old_kv = nullptr) {
+    // sums of the last page of a region (key, squared key, value): kept in h.lk/lq/lv, or with old_kv rebuilt from
+    // the page's members when the update first touches the region (old_kv reads positions before p0)
+    std::unordered_map<int, std::vector<float>> lsum;
+    std::vector<float> kt(dk), vt(dv);
+    auto last = [&](int r) -> float * {
+        if (!old_kv) {
+            return nullptr;
+        }
+        auto it = lsum.find(r);
+        if (it != lsum.end()) {
+            return it->second.data();
+        }
+        std::vector<float> x((size_t) 2 * dk + dv, 0.0f);
+        const auto & mem = h.members[r];
+        for (size_t i = (h.pages[r].size() - 1) * LOD_PAGE; i < mem.size(); ++i) {
+            const int64_t q = mem[i];
+            const float * k = kt.data();
+            const float * v = vt.data();
+            if (q >= p0) {
+                k = key(q);
+                v = val(q);
+            } else {
+                (*old_kv)(q, kt.data(), vt.data());
+            }
+            for (int d = 0; d < dk; ++d) { x[d] += k[d]; x[dk + d] += k[d] * k[d]; }
+            for (int d = 0; d < dv; ++d) { x[2 * dk + d] += v[d]; }
+        }
+        return lsum.emplace(r, std::move(x)).first->second.data();
+    };
+    auto lk = [&](int r) { float * x = last(r); return x ? x : h.lk.data() + (size_t) r * dk; };
+    auto lq = [&](int r) { float * x = last(r); return x ? x + dk : h.lq.data() + (size_t) r * dk; };
+    auto lv = [&](int r) { float * x = last(r); return x ? x + 2 * dk : h.lv.data() + (size_t) r * dv; };
     auto new_region = [&](int64_t p) {
         if (dirty) {
             dirty->push_back(h.n_regions());
@@ -566,7 +599,7 @@ static void append_state(const llama_lod_params & P, int dk, int dv, lod_head & 
             h.ksum.reserve(n * dk);
             h.ksq.reserve(n * dk);
             h.vsum.reserve(n * dv);
-            if (p_max > 0) {
+            if (p_max > 0 && !old_kv) {
                 h.lk.reserve(n * dk);
                 h.lq.reserve(n * dk);
                 h.lv.reserve(n * dv);
@@ -582,9 +615,11 @@ static void append_state(const llama_lod_params & P, int dk, int dv, lod_head & 
         h.count.push_back(1.0f);
         h.members.push_back({ (int32_t) p });
         if (p_max > 0) {
-            h.lk.resize(h.ksum.size(), 0.0f);
-            h.lq.resize(h.ksum.size(), 0.0f);
-            h.lv.resize(h.vsum.size(), 0.0f);
+            if (!old_kv) {
+                h.lk.resize(h.ksum.size(), 0.0f);
+                h.lq.resize(h.ksum.size(), 0.0f);
+                h.lv.resize(h.vsum.size(), 0.0f);
+            }
             h.pages.emplace_back();
             h.nopage.push_back(0);
         }
@@ -720,18 +755,20 @@ static void append_state(const llama_lod_params & P, int dk, int dv, lod_head & 
                 } else {
                     // the last page is full
                     pdirty->push_back(pg.back());
-                    lod_page_row(h.lk.data() + (size_t) r * dk, h.lq.data() + (size_t) r * dk, h.lv.data() + (size_t) r * dv,
-                                 (float) LOD_PAGE, dk, dv, *prows);
+                    lod_page_row(lk(r), lq(r), lv(r), (float) LOD_PAGE, dk, dv, *prows);
+                }
+                // the new page is empty (a rebuilt page now starts at member m)
+                if (need == 1 || !old_kv) {
+                    std::fill_n(lk(r), dk, 0.0f);
+                    std::fill_n(lq(r), dk, 0.0f);
+                    std::fill_n(lv(r), dv, 0.0f);
                 }
                 pg.push_back(h.n_pages++);
-                std::fill_n(h.lk.begin() + (size_t) r * dk, dk, 0.0f);
-                std::fill_n(h.lq.begin() + (size_t) r * dk, dk, 0.0f);
-                std::fill_n(h.lv.begin() + (size_t) r * dv, dv, 0.0f);
             }
             if (!pg.empty()) {
-                float * a = h.lk.data() + (size_t) r * dk;
-                float * b = h.lq.data() + (size_t) r * dk;
-                float * c = h.lv.data() + (size_t) r * dv;
+                float * a = lk(r);
+                float * b = lq(r);
+                float * c = lv(r);
                 for (int d = 0; d < dk; ++d) { a[d] += k[d]; b[d] += k[d] * k[d]; }
                 for (int d = 0; d < dv; ++d) { c[d] += v[d]; }
                 plast.push_back(r);
@@ -760,8 +797,7 @@ static void append_state(const llama_lod_params & P, int dk, int dv, lod_head & 
         }
         const size_t m = h.members[r].size();
         pdirty->push_back(h.pages[r].back());
-        lod_page_row(h.lk.data() + (size_t) r * dk, h.lq.data() + (size_t) r * dk, h.lv.data() + (size_t) r * dv,
-                     (float) (m - (h.pages[r].size() - 1) * LOD_PAGE), dk, dv, *prows);
+        lod_page_row(lk(r), lq(r), lv(r), (float) (m - (h.pages[r].size() - 1) * LOD_PAGE), dk, dv, *prows);
     }
 }
 
@@ -1335,10 +1371,23 @@ void llama_lod::update_gpu() {
             lod_head & hs = G.host.heads[h];
             const float * kb = kf[il].data();
             const float * vb = vf[il].data();
+            // kv=host: the last page of a region is summed again from the cache rows (no per-region page sums)
+            std::function<void(int64_t, float *, float *)> old_kv;
+            if (pimpl->P_max > 0 && ggml_backend_buffer_is_host(G.k_src->buffer) && ggml_backend_buffer_is_host(G.v_src->buffer)) {
+                const uint8_t * k0 = (const uint8_t *) G.k_src->data + G.k_offs + h * G.k_nb1;
+                const uint8_t * v0 = (const uint8_t *) G.v_src->data + G.v_offs + h * G.v_nb1;
+                const auto * tk = ggml_get_type_traits(G.k_type);
+                const auto * tv = ggml_get_type_traits(G.v_type);
+                old_kv = [=, &G](int64_t p, float * k, float * v) {
+                    tk->to_float(k0 + p * G.k_nb2, k, dk);
+                    tv->to_float(v0 + p * G.v_nb2, v, dv);
+                };
+            }
             append_state(params, dk, dv, hs, first, target + 1, pos0 + 1,
                 [&](int64_t p) { return kb + ((size_t) (p - first) * nkv + h) * dk; },
                 [&](int64_t p) { return vb + ((size_t) (p - first) * nkv + h) * dv; },
-                use_hint ? hint[il].data() + (size_t) h * cnt : nullptr, 1, &dirty[j], (int32_t) pimpl->P_max, &pdirty[j], &prows[j]);
+                use_hint ? hint[il].data() + (size_t) h * cnt : nullptr, 1, &dirty[j], (int32_t) pimpl->P_max, &pdirty[j], &prows[j],
+                old_kv ? &old_kv : nullptr);
             if (!scatter) {
                 lod_upload_head(G, h, hs, R_max, dk, dv, pimpl->n_ctx);
                 return;
