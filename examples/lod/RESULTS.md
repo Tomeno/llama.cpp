@@ -565,6 +565,26 @@ Correctness: the pipelined members loop is bit-identical to an unpipelined loop 
 
 Not kept: 16-query tiles (members 14.3 -> 19.2 ms), raw rows without `cp.async` (16.6 ms), scanning psel's regions newest first (8.5 -> 9.4 ms: old regions, with the sinks, score high), `max_region_size` 512 / 256 for prompts (members -3% / -18%, KL 0.209 -> 0.210 / 0.232).
 
+## Prompt: KV copy one layer ahead, fused region assignment, host update (2026-12-16, Nanbeige4.3-3B)
+
+- `kv=host` LoD prompts: the op copies the next layer's old K/V rows from RAM into one VRAM staging buffer on a side stream while the current layer runs (in place of the scheduler's copy on the compute stream). Same VRAM as before (~290 MB at 128K). The copy joins the CUDA graph capture through the internal async bookkeeping. `LOD_NO_STAGE=1` restores the scheduler copy.
+- Region assignment of the new keys (best region of each key): one WMMA kernel scores the keys against the region mean keys and keeps the argmax, in place of rms_norm + mul_mat + argmax (no F32 score matrix, ~380 MB per layer at 128K). `LOD_NO_ASSIGN_OP=1` restores the graph.
+- Host region update: blocked AVX2 dots (4 keys x 2 regions) for the new keys against this update's new regions, and no direction table of all regions when the GPU gives the best one (it zero-filled ~2 MB per head and update).
+
+| step | before | after |
+|---|---|---|
+| 128K `kv=host` pp2048 (llama-bench) | 433 t/s | 470 (copy ahead), 493 (+ assign kernel) |
+| K/V copy on the compute stream, 128K | 88 x 145 MB, 475 ms, no overlap | on a side stream, overlapped |
+| assignment GPU time per update, 128K | ~354 ms (mul_mat 158-238, argmax 78-103, casts) | ~57 ms (1.3 ms per layer) |
+| host region update per update, 64K | 121 ms | 80 ms (pp2048 @ 64K: 662 -> 671 t/s) |
+| 0.8B `kv=host` pp2048 @ 64K | 6186 t/s | 6494 (copy ahead) |
+
+KL (16K prompt, -b/-ub 2048, the spec above): bit-identical for the copy change; Nanbeige 0.388 (old assignment) / 0.380 (kernel) / 0.380 (host update), 0.8B 0.00630 / 0.00628 / 0.00626: argmax ties and float order only.
+
+llama-bench idles the GPU for ~2.3 s (state restore) before the timed ubatch: the first assignment kernels after it ran at 5.6 ms instead of 1.3 ms (clocks ramping up), so the 128K bench numbers understate the gain in a continuous prompt.
+
+Remaining per 2048-token ubatch at 64K: key fetch 17 ms, F32 conversion 40 ms, assignment 44 ms (GPU), region updates ~60 ms (16 threads), scatter 11 ms. At 128K the LoD kernels dominate: members 1.38 s, psum 0.68, psel 0.64, tile 0.20 of a ~3.8 s ubatch (mul_mat 0.58).
+
 ## Three tiers: pages inside routed regions (replay, 2026-12-15)
 
 `lod_replay.py --pages N` splits each region's members, in position order, into pages of `--page-size` keys (16) with their own key sum, key square sum and value sum. A routed region no longer opens all its members: it opens its N best pages, ranked by the same estimated log-mass as regions (mean + diag correction). The closed pages of a routed region become one leftover summary (region sums minus opened pages), or one summary per page with `--page-rest pages`. `--page-global` opens the best `route_count * N` pages (or `--page-budget`) over all routed regions instead of N per region; `--page-pool union` picks them from all regions the kv group routed. With all pages open the replay matches two-tier exactly.
