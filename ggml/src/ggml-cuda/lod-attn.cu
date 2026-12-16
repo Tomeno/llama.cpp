@@ -80,7 +80,6 @@ enum {
 #define LOD_DYN_PK   18
 #define LOD_DYN_PVAR 20
 #define LOD_DYN_PV   22
-#define LOD_DYN_VR   24
 #define LOD_DYN_PMAX 26
 #define LOD_DYN_PB   27
 #define LOD_DYN_PQ8  28
@@ -3037,9 +3036,11 @@ static __global__ void __launch_bounds__(D) lod_page_sum_kernel(const int32_t * 
     const int P_max = dyn[LOD_DYN_PMAX];
     unsigned long long pvv, vrr;
     memcpy(&pvv, dyn + LOD_DYN_PV, sizeof(pvv));
-    memcpy(&vrr, dyn + LOD_DYN_VR, sizeof(vrr));
-    const half * pval = (const half *) pvv + (int64_t) kvh*P_max*D;
-    const half * rval = (const half *) vrr + (int64_t) kvh*p.R_max*D;
+    memcpy(&vrr, dyn + 16, sizeof(vrr));
+    const bool q8 = dyn[LOD_DYN_PQ8] != 0;
+    const int64_t pb = q8 ? (int64_t) (D/QK8_0)*sizeof(block_q8_0) : (int64_t) D*sizeof(half);
+    const char * pval = (const char *) pvv + (int64_t) kvh*P_max*pb;
+    const half * rval = (const half *) vrr + (int64_t) kvh*D*p.R_max; // transposed: [D][R_max]
 
     float acc[LOD_GMAX];
 #pragma unroll
@@ -3047,7 +3048,8 @@ static __global__ void __launch_bounds__(D) lod_page_sum_kernel(const int32_t * 
 #pragma unroll 4
     for (int k = 0; k < nk; ++k) {
         const int v = v_s[k];
-        const float vx = __half2float(v >= 0 ? pval[(int64_t) v*D + d] : rval[(int64_t) (-1 - v)*D + d]);
+        const float vx = v < 0 ? __half2float(rval[(int64_t) d*p.R_max + (-1 - v)]) :
+            q8 ? lod_load<GGML_TYPE_Q8_0>(pval + v*pb, d) : lod_load<GGML_TYPE_F16>(pval + v*pb, d);
 #pragma unroll
         for (int g = 0; g < LOD_GMAX; ++g) {
             if (g < G) { acc[g] += w_s[g][k]*vx; }
@@ -3590,18 +3592,21 @@ static __device__ void lod_store_q8_0(block_q8_0 * dst, const half * x, const in
 }
 
 // rows [3*D] F16 per changed region: mean key, mean value, key variance; idx: kv head * R_max + region
-// kc and kvar are F16 or Q8_0 (q8), vct is F16
-static __global__ void lod_scatter_kernel(char * __restrict__ kc, half * __restrict__ vct, char * __restrict__ kvar, half * __restrict__ vrow,
+// kc, kvar and vrow are F16 or Q8_0 (q8), vct is F16
+static __global__ void lod_scatter_kernel(char * __restrict__ kc, half * __restrict__ vct, char * __restrict__ kvar, char * __restrict__ vrow,
         const half * __restrict__ rows, const int32_t * __restrict__ idx, const int D, const int R_max, const bool q8) {
     const int n = blockIdx.x;
     const int hr = idx[n], h = hr / R_max, r = hr % R_max;
     const half * x = rows + (int64_t) n*3*D;
     for (int d = threadIdx.x; d < D; d += blockDim.x) {
         if (vct)  { vct[((int64_t) h*D + d)*R_max + r] = x[D + d]; }
-        if (vrow) { vrow[(int64_t) hr*D + d] = x[D + d]; }
+        if (vrow && !q8) { ((half *) vrow)[(int64_t) hr*D + d] = x[D + d]; }
     }
     if (q8) {
         lod_store_q8_0((block_q8_0 *) kc + (int64_t) hr*(D/QK8_0), x, D);
+        if (vrow) {
+            lod_store_q8_0((block_q8_0 *) vrow + (int64_t) hr*(D/QK8_0), x + D, D);
+        }
         if (kvar) {
             lod_store_q8_0((block_q8_0 *) kvar + (int64_t) hr*(D/QK8_0), x + 2*D, D);
         }
@@ -3619,7 +3624,7 @@ static __global__ void lod_scatter_kernel(char * __restrict__ kc, half * __restr
 bool ggml_cuda_internal_lod_scatter_supported(const ggml_tensor * op) {
     const ggml_tensor * kc = op->src[0], * vct = op->src[1], * kvar = op->src[2], * rows = op->src[3], * idx = op->src[4], * vrow = op->src[5];
     return kc && (vct || vrow) && rows && idx && (kc->type == GGML_TYPE_F16 || kc->type == GGML_TYPE_Q8_0) && (!vct || vct->type == GGML_TYPE_F16) &&
-        (!vrow || vrow->type == GGML_TYPE_F16) && (!kvar || kvar->type == kc->type) && rows->type == GGML_TYPE_F16 && idx->type == GGML_TYPE_I32 &&
+        (!vrow || vrow->type == kc->type) && (!kvar || kvar->type == kc->type) && rows->type == GGML_TYPE_F16 && idx->type == GGML_TYPE_I32 &&
         ggml_is_contiguous(kc) && (!vct || ggml_is_contiguous(vct)) && ggml_is_contiguous(rows) && ggml_is_contiguous(idx);
 }
 
@@ -3630,7 +3635,7 @@ void ggml_cuda_internal_lod_scatter(ggml_backend_cuda_context & ctx, ggml_tensor
     const int64_t N = idx->ne[0];
     if (N > 0) {
         lod_scatter_kernel<<<(unsigned) N, 128, 0, ctx.stream()>>>((char *) kc->data, vct ? (half *) vct->data : nullptr,
-            kvar ? (char *) kvar->data : nullptr, vrow ? (half *) vrow->data : nullptr, (const half *) rows->data, (const int32_t *) idx->data, D, R_max, kc->type == GGML_TYPE_Q8_0);
+            kvar ? (char *) kvar->data : nullptr, vrow ? (char *) vrow->data : nullptr, (const half *) rows->data, (const int32_t *) idx->data, D, R_max, kc->type == GGML_TYPE_Q8_0);
         CUDA_CHECK(cudaGetLastError());
     }
 }

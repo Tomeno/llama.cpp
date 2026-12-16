@@ -285,7 +285,6 @@ struct lod_gpu_layer {
     ggml_tensor * kvar = nullptr; // F32 [dk, R_max, n_kv_head] per-dimension key variance (summary=diag)
     ggml_tensor * meta = nullptr; // I32 [R_max + 1 + n_ctx (+ R_max + 1 + P_max), n_kv_head] CSR offsets, the members (, page CSR offsets, page ids)
     ggml_tensor * pk = nullptr, * pv = nullptr, * pvar = nullptr; // pages: like kc, kvar with P_max rows; pv: F16 [dv, P_max, n_kv_head] mean values
-    ggml_tensor * vr = nullptr;   // pages: F16 [dv, R_max, n_kv_head] region mean values, row-major
     ggml_tensor * dyn  = nullptr; // I32 [12] pos0, coverage, R, ready, host pointers of K and V (or 0), ring size W (or 0)
     ggml_tensor * ring_k = nullptr, * ring_v = nullptr; // kv=host: [n_embd_kv_gqa, W] of the cache types
 
@@ -393,7 +392,7 @@ llama_lod::llama_lod(const llama_lod_params & params, int n_layer, int n_head, i
                 if (c.first == layer_buft[il]) { ctx = c.second; }
             }
             if (!ctx) {
-                ggml_init_params ip = { (12 * (size_t) n_layer + 1) * ggml_tensor_overhead(), nullptr, true };
+                ggml_init_params ip = { (20 * (size_t) n_layer + 1) * ggml_tensor_overhead(), nullptr, true };
                 ctx = ggml_init(ip);
                 ctxs.push_back({ layer_buft[il], ctx });
                 pimpl->gpu_ctxs.push_back(ctx);
@@ -412,9 +411,8 @@ llama_lod::llama_lod(const llama_lod_params & params, int n_layer, int n_head, i
             G.meta = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, pimpl->R_max + 1 + n_ctx + (pimpl->P_max > 0 ? pimpl->R_max + 1 + pimpl->P_max : 0), n_head_kv);
             if (pimpl->P_max > 0) {
                 G.pk   = ggml_new_tensor_3d(ctx, ttype, dk, pimpl->P_max, n_head_kv);
-                G.pv   = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, dv, pimpl->P_max, n_head_kv);
+                G.pv   = ggml_new_tensor_3d(ctx, ttype, dv, pimpl->P_max, n_head_kv);
                 G.pvar = params.summary == 2 ? ggml_new_tensor_3d(ctx, ttype, dk, pimpl->P_max, n_head_kv) : nullptr;
-                G.vr   = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, dv, pimpl->R_max, n_head_kv);
             }
             G.dyn  = ggml_view_1d(ctx, dyn_all, LOD_DYN, (size_t) il * LOD_DYN * sizeof(int32_t));
             if (pimpl->slots > 0) {
@@ -898,14 +896,6 @@ static void lod_upload_head(const lod_gpu_layer & G, int h, const lod_head & hs,
             }
             ggml_fp32_to_fp16_row(f32.data(), f16.data(), (int64_t) R_max * dv);
             ggml_backend_tensor_set(G.vct, f16.data(), (size_t) h * G.vct->nb[2], (size_t) R_max * dv * sizeof(ggml_fp16_t));
-            if (G.vr) {
-                for (int r = 0; r < R; ++r) {
-                    const float inv = 1.0f / hs.count[r];
-                    for (int d = 0; d < dv; ++d) { f32[(size_t) r * dv + d] = hs.vsum[(size_t) r * dv + d] * inv; }
-                }
-                ggml_fp32_to_fp16_row(f32.data(), f16.data(), (int64_t) R * dv);
-                ggml_backend_tensor_set(G.vr, f16.data(), (size_t) h * G.vr->nb[2], (size_t) R * dv * sizeof(ggml_fp16_t));
-            }
             if (G.kvar) {
                 f32.resize((size_t) R * dk);
                 for (size_t i = 0; i < f32.size(); ++i) {
@@ -1368,7 +1358,7 @@ void llama_lod::update_gpu() {
                 idx[il]  = ggml_new_tensor_1d(sctx, GGML_TYPE_I32, n_rows[il]);
                 ggml_set_input(rows[il]);
                 ggml_set_input(idx[il]);
-                ggml_tensor * args[] = { G.kc, G.vct, G.kvar, rows[il], idx[il], G.vr };
+                ggml_tensor * args[] = { G.kc, G.vct, G.kvar, rows[il], idx[il], nullptr };
                 ggml_tensor * op = ggml_custom_4d(sctx, GGML_TYPE_F32, 1, 1, 1, 1, args, 6, nullptr, 1, (void *) "ggml_internal_lod_scatter");
                 ggml_build_forward_expand(gf, op);
                 if (G.pk && n_prows[il] > 0) {
@@ -1464,11 +1454,10 @@ void llama_lod::update_gpu() {
                                  G.host.coverage > 0 ? 1 : 0, 0, 0, 0, 0, (int32_t) pimpl->W };
         if (G.pk) {
             const uint64_t a = (uint64_t) (uintptr_t) G.pk->data, b = G.pvar ? (uint64_t) (uintptr_t) G.pvar->data : 0,
-                           c = (uint64_t) (uintptr_t) G.pv->data, d = (uint64_t) (uintptr_t) G.vr->data;
+                           c = (uint64_t) (uintptr_t) G.pv->data;
             std::memcpy(dyn + 18, &a, sizeof(a));
             std::memcpy(dyn + 20, &b, sizeof(b));
             std::memcpy(dyn + 22, &c, sizeof(c));
-            std::memcpy(dyn + 24, &d, sizeof(d));
             dyn[26] = (int32_t) pimpl->P_max;
             dyn[27] = params.pages;
             dyn[28] = G.pk->type == GGML_TYPE_Q8_0 ? 1 : 0;
