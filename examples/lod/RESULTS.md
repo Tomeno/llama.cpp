@@ -544,28 +544,58 @@ Not kept: raw-row staging without async copies (slower: 202 vs 119 ms on the 0.8
 
 ## Three tiers: pages inside routed regions (replay, 2026-12-15)
 
-`lod_replay.py --pages N` splits each region's members, in position order, into pages of `--page-size` keys (16) with their own key sum, key square sum and value sum. A routed region no longer opens all its members: it opens its N best pages, ranked by the same estimated log-mass as regions (mean + diag correction). The closed pages of a routed region become one leftover summary (region sums minus opened pages), or one summary per page with `--page-rest pages`. `--page-global` opens the best `route_count * N` pages over all routed regions instead of N per region. With all pages open the replay matches two-tier exactly.
+`lod_replay.py --pages N` splits each region's members, in position order, into pages of `--page-size` keys (16) with their own key sum, key square sum and value sum. A routed region no longer opens all its members: it opens its N best pages, ranked by the same estimated log-mass as regions (mean + diag correction). The closed pages of a routed region become one leftover summary (region sums minus opened pages), or one summary per page with `--page-rest pages`. `--page-global` opens the best `route_count * N` pages (or `--page-budget`) over all routed regions instead of N per region; `--page-pool union` picks them from all regions the kv group routed. With all pages open the replay matches two-tier exactly.
 
-Base: diag 0.75, route_err, group union, last 16 queries. Keys: exact keys read per KV head (group union). Nanbeige 64K multikey layers 22/28/34/40, Qwen3.5-0.8B 128K passkey prompts 1/2/7 (all 6 attention layers). sg32: `state_growth=32` (2x regions).
+Base: diag 0.75, route_err, group union, last 16 queries. Keys: exact keys read per KV head (group union). Pages: page logits computed per KV head. Nanbeige 64K multikey layers 22/28/34/40, Qwen3.5-0.8B 128K passkey prompts 1/2/7 (all 6 attention layers). sg32: `state_growth=32` (2x regions).
 
-| setting | Nanbeige keys | err mean | p99 | Qwen pk1 keys | err mean | p99 | Qwen pk2 err | Qwen pk7 err |
-|---|---|---|---|---|---|---|---|---|
-| two-tier rc16 (current) | 6721 | 0.0442 | 0.244 | 5350 | 0.0614 | 0.240 | 0.0693 | 0.0633 |
-| two-tier rc32 | 11480 | 0.0355 | 0.201 | 9317 | 0.0476 | 0.191 | 0.0546 | 0.0506 |
-| two-tier rc64 | 18052 | 0.0268 | 0.160 | 15807 | 0.0348 | 0.139 | 0.0404 | 0.0365 |
-| two-tier rc16 sg32 | 5696 | 0.0389 | 0.218 | 3541 | 0.0584 | 0.209 | 0.0666 | 0.0600 |
-| two-tier rc32 sg32 | 9287 | 0.0316 | 0.182 | 6106 | 0.0475 | 0.175 | 0.0529 | 0.0484 |
-| two-tier rc64 sg32 | 13978 | 0.0248 | 0.152 | 10395 | 0.0360 | 0.141 | 0.0405 | 0.0376 |
-| rc64, 2 pages per region | 5155 | 0.0397 | 0.202 | 4228 | 0.0532 | 0.201 | 0.0604 | 0.0587 |
-| rc64, 2 per region, page summaries | 5155 | 0.0362 | 0.187 | 4228 | 0.0499 | 0.192 | 0.0574 | 0.0554 |
-| rc64, best 128 pages | 5165 | 0.0346 | 0.187 | 4348 | 0.0447 | 0.172 | 0.0521 | 0.0473 |
-| rc128, best 128 pages | 4948 | 0.0328 | 0.176 | 4176 | 0.0429 | 0.160 | 0.0496 | 0.0460 |
-| rc128, best 128 pages, page summaries | 4948 | 0.0288 | 0.159 | 4176 | 0.0403 | 0.156 | 0.0471 | 0.0434 |
-| rc64, best 128 pages, page summaries, sg32 | 4844 | 0.0269 | 0.154 | 4158 | 0.0374 | 0.145 | 0.0432 | 0.0392 |
-| rc128, best 128 pages, page summaries, sg32 | 4624 | 0.0237 | 0.139 | 3866 | 0.0359 | 0.135 | 0.0411 | 0.0373 |
-| rc64, best 64 pages, page summaries, sg32 | 2679 | 0.0321 | 0.175 | 2121 | 0.0469 | 0.169 | 0.0539 | 0.0495 |
-| rc128, best 256 pages, page summaries | 9127 | 0.0227 | 0.139 | 8143 | 0.0296 | 0.129 | 0.0349 | 0.0318 |
+| setting | Nanbeige keys | err mean | p99 | Qwen pk1 keys | err mean | p99 | Qwen pk2 err | Qwen pk7 err | pages |
+|---|---|---|---|---|---|---|---|---|---|
+| two-tier rc16 (current) | 6721 | 0.0442 | 0.244 | 5350 | 0.0614 | 0.240 | 0.0693 | 0.0633 | |
+| two-tier rc32 | 11480 | 0.0355 | 0.201 | 9317 | 0.0476 | 0.191 | 0.0546 | 0.0506 | |
+| two-tier rc64 | 18052 | 0.0268 | 0.160 | 15807 | 0.0348 | 0.139 | 0.0404 | 0.0365 | |
+| two-tier rc16 sg32 | 5696 | 0.0389 | 0.218 | 3541 | 0.0584 | 0.209 | 0.0666 | 0.0600 | |
+| two-tier rc32 sg32 | 9287 | 0.0316 | 0.182 | 6106 | 0.0475 | 0.175 | 0.0529 | 0.0484 | |
+| two-tier rc64 sg32 | 13978 | 0.0248 | 0.152 | 10395 | 0.0360 | 0.141 | 0.0405 | 0.0376 | |
+| rc64, 2 pages per region | 5155 | 0.0397 | 0.202 | 4228 | 0.0532 | 0.201 | 0.0604 | 0.0587 | |
+| rc64, best 128 pages | 5165 | 0.0346 | 0.187 | 4348 | 0.0447 | 0.172 | 0.0521 | 0.0473 | |
+| rc64, best 128 pages, page summaries | 5165 | 0.0341 | 0.185 | 4348 | 0.0442 | 0.171 | 0.0516 | 0.0468 | 1173 |
+| rc128, best 128 pages | 4948 | 0.0328 | 0.176 | 4176 | 0.0429 | 0.160 | 0.0496 | 0.0460 | |
+| rc64, best 128 pages, sg32 | 4844 | 0.0295 | 0.164 | 4158 | 0.0407 | 0.150 | 0.0463 | 0.0422 | |
+| rc128, best 128 pages, page summaries, sg32 | 4624 | 0.0270 | 0.146 | 3866 | 0.0380 | 0.140 | 0.0431 | 0.0393 | 1341 |
+| rc128, 128 pages from the group's regions, page summaries, sg32 | 4152 | 0.0279 | 0.152 | 3662 | 0.0389 | 0.141 | 0.0436 | 0.0400 | 1341 |
+| rc64, 128 pages from the group's regions, page summaries, sg32 | 4145 | 0.0302 | 0.167 | 3594 | 0.0420 | 0.156 | 0.0474 | 0.0434 | 927 |
+| rc128, best 256 pages, page summaries | 9127 | 0.0254 | 0.146 | 8143 | 0.0319 | 0.134 | 0.0371 | 0.0340 | 1696 |
 
-N pages per region (the paper's rule) is only even with two-tier at 2x regions. The gain comes from ranking pages over all routed regions and keeping per-page summaries for the closed pages of routed regions; 2x regions adds to it. The best setting (rc128, best 128 pages, page summaries, sg32) has the error of two-tier rc64 sg32 at 3x fewer exact keys (Nanbeige 4624 vs 13978, Qwen 3866 vs 10395), and vs the current rc16: 31% fewer keys, 46% (Nanbeige) / 41% (Qwen) lower error. Heavy-key recall is 0.985-0.993 on Qwen (rc16: 0.939-0.953). The passkey digit mass of the last query moves the same way for all settings.
+N pages per region (the paper's rule) is only even with two-tier at 2x regions. The gain comes from ranking pages over all routed regions and from 2x regions; per-page summaries of the closed pages add little (0.0295 -> 0.0293). With 128 pages from the group's routed regions (the GPU rule), rc128 and sg32 have the error of two-tier rc64 sg32 at about 3x fewer exact keys (Nanbeige 4152 vs 13978, Qwen 3662 vs 10395); vs the current rc16: 38% fewer keys, 37% lower error. An earlier version of this table counted a page twice in group union mode with page summaries (fixed).
 
-Not measured yet: end-to-end KL and retrieval (needs the GPU path), and the cost of scoring 2x regions plus the pages of 128 routed regions per query.
+## Three tiers on the GPU (decode, 2026-12-16)
+
+`pages=B` (decode only, needs `group_union`): a routed region with more than 16 members is split into pages of 16 with their own mean key, key variance and mean value tables. The kv group's routed regions give the candidates (their pages, or the whole region when it has one page); every query head opens its best B candidates, the group reads the union of them as exact keys, and every closed candidate is one summary. Five kernels: candidates, page logits (one warp per candidate), top-B per head, segments, closed summaries (16 partial slots). With all candidates open the output is the same as two-tier (Nanbeige rc1 KL 0.235627 both).
+
+Nanbeige4.3-3B Q6_K, Q8_0 KV. KL: 16K wikitext, decode path (`-b 1 -ub 1`). Speed: 32K passkey prompt, KV in VRAM, LoD prompt (`tile_union=1,prefill_route=8,table_q8=1`), 300 decoded tokens; all answers correct. sg32: `state_growth=32` (2x regions).
+
+| setting | KL mean | median | top1 | decode t/s | prompt t/s |
+|---|---|---|---|---|---|
+| two-tier rc16 | 0.266 | 0.0061 | 0.899 | 40.1 | |
+| two-tier rc32 | 0.215 | 0.0040 | 0.914 | 38.6 | 983 |
+| two-tier rc32 sg32 | 0.198 | 0.0032 | 0.919 | 36.5 | 796 |
+| three-tier rc64, 128 pages | 0.186 | 0.0029 | 0.923 | 36.5 | 919 |
+| three-tier rc128, 128 pages | 0.183 | 0.0026 | 0.926 | 35.3 | 920 |
+| two-tier rc64 sg32 | 0.161 | 0.0024 | 0.929 | 34.6 | 793 |
+| three-tier rc128, 128 pages, sg32 | 0.144 | 0.0021 | 0.932 | 32.3 | |
+
+With the KV cache in VRAM at 32K, three tiers are a small step ahead of two-tier at the same decode speed (0.186 vs 0.198 at 36.5 t/s), and the best KL (0.144) costs about 7% of decode speed against two-tier rc64 sg32. sg32 also costs prompt speed (about 800 vs 920-980 t/s).
+
+Decode kernel time per layer at 32K (nsys, median): the first version (one block per kv head for all page work) took 565 us for pages alone (18.9 t/s). The five-kernel split and a binary search for the first segment of every exact-key split (the linear walk went through up to ~700 segments) brought three-tier rc128 sg32 to about 270 us per layer of LoD work (two-tier rc16: about 160 us): exact keys 66, region scores 45, closed region summaries 39, route 32, page logits 28, combine 17, page summaries 13, candidates 9, top-B 9, segments 7. The region tables are read at about 280-300 GB/s, so the sg32 kernels are near the bandwidth limit.
+
+KV cache in RAM (`kv=host`, VRAM cache `cache=MiB` as noted), same prompt settings, 300 decoded tokens, one passkey prompt per depth, all answers correct:
+
+| setting (16K KL) | 64K decode t/s | 64K prompt t/s | 128K decode t/s | 128K prompt t/s |
+|---|---|---|---|---|
+| two-tier rc16 (0.266), cache 5000 | 36.0 | 777 | 31.8 | 601 |
+| two-tier rc32 sg32 (0.198), cache 4000 | 31.2 | 568 | | |
+| three-tier rc64, 128 pages (0.186), cache 4000 / 3000 | 32.1 | 731 | 27.2 | 570 |
+| two-tier rc64 sg32 (0.161), cache 4000 / 2500 | 29.2 | 566 | 20.7 | 436 |
+| three-tier rc128, 128 pages, sg32 (0.144), cache 4000 / 2500 | 28.8 | 552 | 23.1 | 420 |
+
+With the KV cache in RAM the smaller exact-key set counts more: at 128K three-tier rc128 sg32 is 12% faster than two-tier rc64 sg32 at lower KL, and at 64K three-tier rc64 matches two-tier rc32 sg32 in decode at lower KL and 29% faster prompts. sg32 needs more host RAM: the 128K three-tier sg32 run peaked at 34.5 GB (two-tier rc64 sg32: 26.2 GB); the host keeps sums of every region and of the last page of every region. At 128K, three-tier sg32 with a 4000 MiB VRAM cache does not fit in 16 GB.

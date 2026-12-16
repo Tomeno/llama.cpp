@@ -3375,7 +3375,7 @@ static void lod_attn_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
         }
     } else {
         const size_t smem_route = (size_t) p.R_max * sizeof(float);
-        if (smem_route > 48*1024) {
+        if (smem_route > 32*1024) { // with the static shared memory
             CUDA_CHECK(cudaFuncSetAttribute(lod_route_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem_route));
         }
         lod_route_kernel<<<dim3(p.n_q, p.H, 1), LOD_NT, smem_route, stream>>>(
