@@ -1676,6 +1676,15 @@ static __global__ void __launch_bounds__(LOD_NT) lod_members_kernel(
 }
 
 // 8-byte asynchronous copy from global to shared memory
+static __device__ __forceinline__ void lod_cp_async_4(void * dst, const void * src) {
+#ifdef CP_ASYNC_AVAILABLE
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" : : "r"(ggml_cuda_cvta_generic_to_shared(dst)), "l"(src));
+#else
+    GGML_UNUSED_VARS(dst, src);
+    NO_DEVICE_CODE;
+#endif
+}
+
 static __device__ __forceinline__ void lod_cp_async_8(void * dst, const void * src) {
 #ifdef CP_ASYNC_AVAILABLE
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" : : "r"(ggml_cuda_cvta_generic_to_shared(dst)), "l"(src));
@@ -1735,16 +1744,20 @@ static __device__ void lod_tile_qmask(std::conditional_t<QM <= 16, uint16_t, uin
 // is opened for that query (bit i of qmask[region] for query t0 + i); result in partial slot 0 (n_split == 1)
 // needs group_union or one query head per kv head (all heads of a query then open the same regions)
 // K/V rows are copied raw (8-byte loads, coalesced) to shared memory, then converted to half tiles
-template <int D> static constexpr __host__ __device__ int lod_mtile_kt() { return D <= 128 ? 64 : 32; }
+// keys per chunk: the pipelined path (RAW) double-buffers the half tiles, so it takes 32
+template <int D, bool RAW> static constexpr __host__ __device__ int lod_mtile_kt() { return RAW || D > 128 ? 32 : 64; }
 #define LOD_M32_NT 384 // max threads of a 32-query block (12 warps: up to 6 query heads per kv head)
+#define LOD_MT_CAP 256 // opened regions per pass of the members tile
+#define LOD_MT_STATIC 3072 // static shared memory of the members tile (upper bound)
 
 template <int D, ggml_type TK, ggml_type TV>
 static size_t lod_mtile_smem(const int G, const int QM, const bool raw_rows, const int R_max) {
-    constexpr int KT = lod_mtile_kt<D>();
-    const size_t tiles = (size_t) 2*KT*(D + 8)*sizeof(half);
+    const int    KT    = raw_rows ? lod_mtile_kt<D, true>() : lod_mtile_kt<D, false>();
+    const size_t tiles = (size_t) (raw_rows ? 2 : 1)*2*KT*(D + 8)*sizeof(half);
     const size_t qs    = D <= 128 ? 0 : (size_t) G*QM*(D + 8)*sizeof(half);
     const size_t raw   = raw_rows ? (size_t) 2*KT*(lod_row_bytes<TK, D>() + lod_row_bytes<TV, D>()) : 0;
-    return tiles + qs + raw + (size_t) (R_max + 1)*(QM <= 16 ? sizeof(uint16_t) : sizeof(uint32_t));
+    const size_t qm    = ((size_t) (R_max + 2)/2*2)*(QM <= 16 ? sizeof(uint16_t) : sizeof(uint32_t));
+    return tiles + qs + raw + qm + (size_t) (3*LOD_MT_CAP + 1)*sizeof(int32_t);
 }
 
 template <int D, ggml_type TK, ggml_type TV, int QM, bool RAW>
@@ -1753,7 +1766,7 @@ static __global__ void __launch_bounds__(QM == 16 ? LOD_GMAX*WARP_SIZE : LOD_M32
         const char * __restrict__ k_old, const char * __restrict__ v_old,
         const int32_t * __restrict__ meta, const int32_t * __restrict__ dyn, float * __restrict__ dst, const lod_attn_params p) {
 #if defined(LOD_MMA) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
-    constexpr int  KT = lod_mtile_kt<D>(), LQ = D + 8, NQB = QM/16;
+    constexpr int  KT = lod_mtile_kt<D, RAW>(), LQ = D + 8, NQB = QM/16, NH = RAW ? 2 : 1;
     constexpr int  RK = lod_row_bytes<TK, D>(), RV = lod_row_bytes<TV, D>(), WK = RK/8, WV = RV/8;
     constexpr bool QREG = D <= 128;
     static_assert(QM <= 32, "mtile: qmask has 32 bits");
@@ -1768,17 +1781,20 @@ static __global__ void __launch_bounds__(QM == 16 ? LOD_GMAX*WARP_SIZE : LOD_M32
     const int R  = lod_pos(dyn, p, t0).R;
 
     extern __shared__ __align__(16) char lod_mtile_smem_buf[];
-    half * Ks = (half *) lod_mtile_smem_buf;
-    half * Vs = Ks + KT*LQ;
-    half * Qs = Vs + KT*LQ; // D > 128 only
+    half * Ks = (half *) lod_mtile_smem_buf; // NH buffers of [K KT rows | V KT rows]
+    half * Qs = Ks + NH*2*KT*LQ; // D > 128 only
     char * Kr = (char *) (Qs + (QREG ? 0 : G*QM*LQ));
     char * Vr = Kr + 2*KT*RK; // RAW: 2 buffers each
     mask_t * qmask = (mask_t *) (RAW ? Vr + 2*KT*RV : Kr); // bit i: query t0 + i opened the region
+    // opened regions of the current pass: member start, query mask, first key index (ol_pre[n] = keys of the pass)
+    int32_t  * ol_st  = (int32_t *) (qmask + (p.R_max + 2)/2*2);
+    uint32_t * ol_m   = (uint32_t *) (ol_st + LOD_MT_CAP);
+    int32_t  * ol_pre = (int32_t *) (ol_m + LOD_MT_CAP);
+    __shared__ int      s_wc[LOD_M32_NT/WARP_SIZE], s_ws[LOD_M32_NT/WARP_SIZE];
+    __shared__ int      s_ol[3]; // regions in the list, keys in the pass, first region of the next pass
+    __shared__ uint32_t s_km[4][KT];
     __shared__ int32_t  s_pos[2][KT];
-    __shared__ uint32_t s_km[2][KT];
-    __shared__ const char * s_kp[2][KT];
-    __shared__ const char * s_vp[2][KT];
-    __shared__ int      s_n[2];
+    __shared__ int      s_n[4];
 
     const int32_t * offs = meta + (int64_t) kvh*p.meta_ne0;
     const int32_t * mem  = offs + p.R_max + 1;
@@ -1801,7 +1817,7 @@ static __global__ void __launch_bounds__(QM == 16 ? LOD_GMAX*WARP_SIZE : LOD_M32
     // Q of this warp: 16 query rows of head h (D <= 128: staged in the K/V tiles, 128 rows per pass, then kept in registers)
     uint32_t qa[QREG ? D/16 : 1][4];
     if constexpr (QREG) {
-        constexpr int PW = 2*KT/16; // warps per pass
+        constexpr int PW = NH*2*KT/16; // warps per pass
         for (int w0 = 0; w0 < G*NQB; w0 += PW) {
             if (warp >= w0 && warp < w0 + PW) {
                 half * Qw = Ks + (warp - w0)*16*LQ;
@@ -1836,180 +1852,259 @@ static __global__ void __launch_bounds__(QM == 16 ? LOD_GMAX*WARP_SIZE : LOD_M32
     }
     float ma = -INFINITY, mb = -INFINITY, la = 0.0f, lb = 0.0f;
 
-    // cursor of warp 0 over the regions: region r_cur, m_cur of its members already taken;
-    // fill(bb) puts the next KT keys (position, query mask, row pointers, count) into buffer bb
-    int r_cur = 0, m_cur = 0;
-    auto fill = [&](const int bb) {
-        int filled = 0;
-        while (filled < KT && r_cur < R) {
-            const int      r   = r_cur + lane;
+    // compact(): all threads put the next opened regions (up to LOD_MT_CAP) into the list
+    // fill(pb, cs): all threads call it; threads tid < KT put the positions of the next KT keys into buffer pb
+    // (RAW: cp.async, one commit group), query masks and count into chunk slot cs & 3
+    int r_next = 0, n_keys = 0, kx = 0;
+    auto compact = [&]() {
+        int n = 0, keys = 0;
+        if (tid == 0) { s_ol[2] = R; }
+        for (int r0 = r_next; r0 < R; r0 += NT) {
+            const int      r   = r0 + tid;
             const uint32_t msk = r < R ? (uint32_t) qmask[r] : 0u;
-            const int      m0  = lane == 0 ? m_cur : 0;
-            const int      sz  = msk ? offs[r + 1] - offs[r] - m0 : 0;
+            const int      st  = msk ? offs[r] : 0;
+            const int      sz  = msk ? offs[r + 1] - st : 0;
+            const bool     f   = sz > 0;
+            const uint32_t bal = __ballot_sync(0xffffffff, f);
             int inc = sz;
 #pragma unroll
             for (int off = 1; off < WARP_SIZE; off <<= 1) {
                 const int y = __shfl_up_sync(0xffffffff, inc, off);
                 if (lane >= off) { inc += y; }
             }
-            const int exc   = inc - sz;
-            const int total = __shfl_sync(0xffffffff, inc, WARP_SIZE - 1);
-            const int room  = KT - filled;
-            for (int x = exc; x < min(inc, room); ++x) {
-                s_pos[bb][filled + x] = mem[offs[r] + m0 + x - exc];
-                s_km [bb][filled + x] = msk;
+            if (lane == WARP_SIZE - 1) { s_wc[warp] = __popc(bal); s_ws[warp] = inc; }
+            __syncthreads();
+            int rk = n + __popc(bal & ((1u << lane) - 1)), kp = keys + inc - sz, rn = n, kn = keys;
+            for (int w = 0; w < NT/WARP_SIZE; ++w) {
+                if (w < warp) { rk += s_wc[w]; kp += s_ws[w]; }
+                rn += s_wc[w];
+                kn += s_ws[w];
             }
-            if (total <= room) {
-                filled += total;
-                r_cur  += WARP_SIZE;
-                m_cur   = 0;
+            if (f && rk < LOD_MT_CAP) { ol_st[rk] = st; ol_m[rk] = msk; ol_pre[rk] = kp; }
+            if (f && rk == LOD_MT_CAP) { s_ol[2] = r; s_ol[1] = kp; }
+            __syncthreads();
+            if (rn > LOD_MT_CAP) {
+                n    = LOD_MT_CAP;
+                keys = s_ol[1];
+                break;
+            }
+            n    = rn;
+            keys = kn;
+        }
+        r_next = s_ol[2];
+        n_keys = keys;
+        kx     = 0;
+        if (tid == 0) { ol_pre[n] = keys; s_ol[0] = n; }
+        __syncthreads();
+    };
+    auto fill = [&](const int pb, const int cs) {
+        while (kx >= n_keys && r_next < R) {
+            compact();
+        }
+        const int nf = min(KT, n_keys - kx);
+        if (tid < nf) {
+            const int x = kx + tid;
+            int lo = 0, hi = s_ol[0] - 1; // last i with ol_pre[i] <= x
+            while (lo < hi) {
+                const int mid = (lo + hi + 1)/2;
+                if (ol_pre[mid] <= x) { lo = mid; } else { hi = mid - 1; }
+            }
+            const int32_t * src = mem + ol_st[lo] + x - ol_pre[lo];
+            if constexpr (RAW) {
+                lod_cp_async_4(&s_pos[pb][tid], src);
             } else {
-                const int L  = __ffs(__ballot_sync(0xffffffff, inc > room)) - 1;
-                const int eL = __shfl_sync(0xffffffff, exc, L);
-                m_cur  = (L == 0 ? m_cur : 0) + room - eL;
-                r_cur += L;
-                filled = KT;
+                s_pos[pb][tid] = *src;
             }
-        }
-        __syncwarp();
-        for (int j = lane; j < filled; j += WARP_SIZE) {
-            const int64_t pk   = s_pos[bb][j];
-            const bool    ring = W > 0 && pk >= ring_lo;
-            const int64_t rp   = ring ? pk % W : pk;
-            s_kp[bb][j] = (W > 0 && !ring ? kold : kbase) + rp*p.nbk2;
-            s_vp[bb][j] = (W > 0 && !ring ? vold : vbase) + rp*p.nbv2;
-        }
-        if (lane == 0) { s_n[bb] = filled; }
-    };
-    // RAW: the raw rows of the next chunk are copied (cp.async, 8 bytes, consecutive threads take consecutive words)
-    // while this chunk is converted and multiplied
-    auto issue = [&](const int bb) {
-        const int n = s_n[bb];
-        for (int i = tid; i < n*(WK + WV); i += NT) {
-            const bool isv = i >= n*WK;
-            const int  ii  = isv ? i - n*WK : i;
-            const int  j   = isv ? ii / WV : ii / WK, w = isv ? ii % WV : ii % WK;
-            lod_cp_async_8(isv ? Vr + bb*KT*RV + j*RV + 8*w : Kr + bb*KT*RK + j*RK + 8*w, (isv ? s_vp[bb][j] : s_kp[bb][j]) + 8*w);
-        }
-        cp_async_commit_group();
-    };
-    if constexpr (RAW) {
-        if (warp == 0) { fill(0); }
-        __syncthreads();
-        issue(0);
-    }
-    for (int b = 0;; b ^= RAW ? 1 : 0) {
-        if (warp == 0) { fill(RAW ? b ^ 1 : b); }
-        if constexpr (RAW) {
-            cp_async_wait_group<0>();
-        }
-        __syncthreads();
-        const int n_k = s_n[b];
-        if (n_k == 0) {
-            break;
+            s_km[cs & 3][tid] = ol_m[lo];
         }
         if constexpr (RAW) {
-            issue(b ^ 1);
+            cp_async_commit_group();
         }
+        if (tid == 0) { s_n[cs & 3] = nf; }
+        kx += nf;
+    };
+    // K or V row of the key at position pk
+    auto rowp = [&](const int64_t pk, const bool isv) {
+        const bool    ring = W > 0 && pk >= ring_lo;
+        const int64_t rp   = ring ? pk % W : pk;
+        return isv ? (W > 0 && !ring ? vold : vbase) + rp*p.nbv2 : (W > 0 && !ring ? kold : kbase) + rp*p.nbk2;
+    };
+    // QK, mask, online softmax and PV of one chunk of n_k keys
+    auto compute = [&](const half * Kt, const half * Vt, const int n_k, const uint32_t * km) {
+            float sc[KT/8][4];
+#pragma unroll
+            for (int j = 0; j < KT/8; ++j) {
+                sc[j][0] = sc[j][1] = sc[j][2] = sc[j][3] = 0.0f;
+            }
+#pragma unroll
+            for (int kk = 0; kk < D/16; ++kk) {
+                uint32_t a[4];
+                if constexpr (QREG) {
+#pragma unroll
+                    for (int x = 0; x < 4; ++x) { a[x] = qa[kk][x]; }
+                } else {
+                    lod_ldsm_x4<false>(a, Qw + (lane % 16)*LQ + kk*16 + (lane / 16)*8);
+                }
+#pragma unroll
+                for (int nb = 0; nb < KT/16; ++nb) {
+                    uint32_t b[4];
+                    lod_ldsm_x4<false>(b, Kt + (nb*16 + (lane / 16)*8 + lane % 8)*LQ + kk*16 + ((lane / 8) % 2)*8);
+                    lod_mma(sc[2*nb + 0], a, b[0], b[1]);
+                    lod_mma(sc[2*nb + 1], a, b[2], b[3]);
+                }
+            }
+
+            float xa = -INFINITY, xb = -INFINITY;
+            if (p.flags & LOD_F_TUNION) {
+                // all opened regions of the tile carry the same query mask
+                const uint32_t km0 = km[0];
+                const bool oka = (km0 >> ra) & 1u, okb = (km0 >> rb) & 1u;
+#pragma unroll
+                for (int j = 0; j < KT/8; ++j) {
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        const int  kj = j*8 + 2*c + (e & 1);
+                        const bool ok = kj < n_k && (e < 2 ? oka : okb);
+                        sc[j][e] = ok ? sc[j][e] : -INFINITY;
+                    }
+                    xa = fmaxf(xa, fmaxf(sc[j][0], sc[j][1]));
+                    xb = fmaxf(xb, fmaxf(sc[j][2], sc[j][3]));
+                }
+            } else {
+#pragma unroll
+                for (int j = 0; j < KT/8; ++j) {
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        const int  kj = j*8 + 2*c + (e & 1);
+                        const bool ok = kj < n_k && ((km[kj] >> (e < 2 ? ra : rb)) & 1u);
+                        sc[j][e] = ok ? sc[j][e] : -INFINITY;
+                    }
+                    xa = fmaxf(xa, fmaxf(sc[j][0], sc[j][1]));
+                    xb = fmaxf(xb, fmaxf(sc[j][2], sc[j][3]));
+                }
+            }
+#pragma unroll
+            for (int off = 1; off < 4; off <<= 1) {
+                xa = fmaxf(xa, __shfl_xor_sync(0xffffffff, xa, off));
+                xb = fmaxf(xb, __shfl_xor_sync(0xffffffff, xb, off));
+            }
+            const float na = fmaxf(ma, xa), nb_ = fmaxf(mb, xb);
+            const float fa = na  == -INFINITY ? 1.0f : expf(ma - na);
+            const float fb = nb_ == -INFINITY ? 1.0f : expf(mb - nb_);
+            ma = na;
+            mb = nb_;
+            la *= fa;
+            lb *= fb;
+            if (__any_sync(0xffffffff, fa != 1.0f || fb != 1.0f)) {
+#pragma unroll
+                for (int j = 0; j < D/8; ++j) {
+                    o[j][0] *= fa; o[j][1] *= fa;
+                    o[j][2] *= fb; o[j][3] *= fb;
+                }
+            }
+
+            uint32_t pf[KT/16][4];
+#pragma unroll
+            for (int j = 0; j < KT/8; ++j) {
+                float pv[4];
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const float m = e < 2 ? ma : mb;
+                    pv[e] = sc[j][e] == -INFINITY ? 0.0f : expf(sc[j][e] - m);
+                }
+                la += pv[0] + pv[1];
+                lb += pv[2] + pv[3];
+                const half2 h01 = __floats2half2_rn(pv[0], pv[1]);
+                const half2 h23 = __floats2half2_rn(pv[2], pv[3]);
+                pf[j/2][(j % 2)*2 + 0] = *(const uint32_t *) &h01;
+                pf[j/2][(j % 2)*2 + 1] = *(const uint32_t *) &h23;
+            }
+
+#pragma unroll
+            for (int kk = 0; kk < KT/16; ++kk) {
+#pragma unroll
+                for (int nd = 0; nd < D/16; ++nd) {
+                    uint32_t b[4];
+                    lod_ldsm_x4<true>(b, Vt + (kk*16 + lane % 16)*LQ + nd*16 + (lane / 16)*8);
+                    lod_mma(o[2*nd + 0], pf[kk], b[0], b[1]);
+                    lod_mma(o[2*nd + 1], pf[kk], b[2], b[3]);
+                }
+            }
+    };
+    // convert chunk cs (n rows, raw rows or row pointers of buffer pb) to the half tiles Kt, Vt; rows from n on are zero
+    auto convert = [&](half * Kt, half * Vt, const int n, const int cs, const int pb) {
         for (int i = tid; i < 2*KT*(D/32); i += NT) {
             const bool isv = i >= KT*(D/32);
             const int  ii  = isv ? i - KT*(D/32) : i;
             const int  j   = ii / (D/32), blk = ii % (D/32);
-            half2 * out = (half2 *) ((isv ? Vs : Ks) + j*LQ + 32*blk);
-            if (j < n_k) {
+            half2 * out = (half2 *) ((isv ? Vt : Kt) + j*LQ + 32*blk);
+            if (j < n) {
                 if (isv) {
-                    lod_load32<TV>(RAW ? Vr + b*KT*RV + j*RV : s_vp[b][j], blk, out);
+                    lod_load32<TV>(RAW ? Vr + (cs & 1)*KT*RV + j*RV : rowp(s_pos[pb][j], true), blk, out);
                 } else {
-                    lod_load32<TK>(RAW ? Kr + b*KT*RK + j*RK : s_kp[b][j], blk, out);
+                    lod_load32<TK>(RAW ? Kr + (cs & 1)*KT*RK + j*RK : rowp(s_pos[pb][j], false), blk, out);
                 }
             } else {
 #pragma unroll
                 for (int x = 0; x < 16; ++x) { out[x] = __float2half2_rn(0.0f); }
             }
         }
+    };
+    if constexpr (RAW) {
+        // raw rows of chunk cs (pointers in buffer pb) to raw buffer cs & 1: cp.async, 8 bytes, consecutive threads take
+        // consecutive words
+        auto issue = [&](const int pb, const int cs) {
+            const int n = s_n[cs & 3];
+            char * kr = Kr + (cs & 1)*KT*RK;
+            char * vr = Vr + (cs & 1)*KT*RV;
+            for (int i = tid; i < n*(WK + WV); i += NT) {
+                const bool isv = i >= n*WK;
+                const int  ii  = isv ? i - n*WK : i;
+                const int  j   = isv ? ii / WV : ii / WK, w = isv ? ii % WV : ii % WK;
+                lod_cp_async_8(isv ? vr + j*RV + 8*w : kr + j*RK + 8*w, rowp(s_pos[pb][j], isv) + 8*w);
+            }
+            cp_async_commit_group();
+        };
+        // chunk c: pointers at iteration c - 3, raw copy at c - 2, half tiles at c - 1, product at c; one barrier per chunk
+        fill(0, 0);
+        cp_async_wait_group<0>();
         __syncthreads();
-
-        float sc[KT/8][4];
-#pragma unroll
-        for (int j = 0; j < KT/8; ++j) {
-            sc[j][0] = sc[j][1] = sc[j][2] = sc[j][3] = 0.0f;
-        }
-#pragma unroll
-        for (int kk = 0; kk < D/16; ++kk) {
-            uint32_t a[4];
-            if constexpr (QREG) {
-#pragma unroll
-                for (int x = 0; x < 4; ++x) { a[x] = qa[kk][x]; }
-            } else {
-                lod_ldsm_x4<false>(a, Qw + (lane % 16)*LQ + kk*16 + (lane / 16)*8);
-            }
-#pragma unroll
-            for (int nb = 0; nb < KT/16; ++nb) {
-                uint32_t b[4];
-                lod_ldsm_x4<false>(b, Ks + (nb*16 + (lane / 16)*8 + lane % 8)*LQ + kk*16 + ((lane / 8) % 2)*8);
-                lod_mma(sc[2*nb + 0], a, b[0], b[1]);
-                lod_mma(sc[2*nb + 1], a, b[2], b[3]);
-            }
-        }
-
-        float xa = -INFINITY, xb = -INFINITY;
-#pragma unroll
-        for (int j = 0; j < KT/8; ++j) {
-#pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                const int  kj = j*8 + 2*c + (e & 1);
-                const bool ok = kj < n_k && ((s_km[b][kj] >> (e < 2 ? ra : rb)) & 1u);
-                sc[j][e] = ok ? sc[j][e] : -INFINITY;
-            }
-            xa = fmaxf(xa, fmaxf(sc[j][0], sc[j][1]));
-            xb = fmaxf(xb, fmaxf(sc[j][2], sc[j][3]));
-        }
-#pragma unroll
-        for (int off = 1; off < 4; off <<= 1) {
-            xa = fmaxf(xa, __shfl_xor_sync(0xffffffff, xa, off));
-            xb = fmaxf(xb, __shfl_xor_sync(0xffffffff, xb, off));
-        }
-        const float na = fmaxf(ma, xa), nb_ = fmaxf(mb, xb);
-        const float fa = na  == -INFINITY ? 1.0f : expf(ma - na);
-        const float fb = nb_ == -INFINITY ? 1.0f : expf(mb - nb_);
-        ma = na;
-        mb = nb_;
-        la *= fa;
-        lb *= fb;
-#pragma unroll
-        for (int j = 0; j < D/8; ++j) {
-            o[j][0] *= fa; o[j][1] *= fa;
-            o[j][2] *= fb; o[j][3] *= fb;
-        }
-
-        uint32_t pf[KT/16][4];
-#pragma unroll
-        for (int j = 0; j < KT/8; ++j) {
-            float pv[4];
-#pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                const float m = e < 2 ? ma : mb;
-                pv[e] = sc[j][e] == -INFINITY ? 0.0f : expf(sc[j][e] - m);
-            }
-            la += pv[0] + pv[1];
-            lb += pv[2] + pv[3];
-            const half2 h01 = __floats2half2_rn(pv[0], pv[1]);
-            const half2 h23 = __floats2half2_rn(pv[2], pv[3]);
-            pf[j/2][(j % 2)*2 + 0] = *(const uint32_t *) &h01;
-            pf[j/2][(j % 2)*2 + 1] = *(const uint32_t *) &h23;
-        }
-
-#pragma unroll
-        for (int kk = 0; kk < KT/16; ++kk) {
-#pragma unroll
-            for (int nd = 0; nd < D/16; ++nd) {
-                uint32_t b[4];
-                lod_ldsm_x4<true>(b, Vs + (kk*16 + lane % 16)*LQ + nd*16 + (lane / 16)*8);
-                lod_mma(o[2*nd + 0], pf[kk], b[0], b[1]);
-                lod_mma(o[2*nd + 1], pf[kk], b[2], b[3]);
-            }
-        }
+        issue(0, 0);
+        fill(1, 1);
+        cp_async_wait_group<0>();
         __syncthreads();
+        issue(1, 1);
+        fill(0, 2);
+        convert(Ks, Ks + KT*LQ, s_n[0], 0, 0);
+        cp_async_wait_group<0>();
+        __syncthreads();
+        for (int b = 0;; ++b) {
+            const int n_k = s_n[b & 3];
+            if (n_k == 0) {
+                break;
+            }
+            issue(b & 1, b + 2);
+            fill((b + 1) & 1, b + 3);
+            half * Kn = Ks + ((b + 1) & 1)*2*KT*LQ;
+            convert(Kn, Kn + KT*LQ, s_n[(b + 1) & 3], b + 1, 0);
+            const half * Kt = Ks + (b & 1)*2*KT*LQ;
+            compute(Kt, Kt + KT*LQ, n_k, s_km[b & 3]);
+            cp_async_wait_group<0>();
+            __syncthreads();
+        }
+    } else {
+        for (;;) {
+            fill(0, 0);
+            __syncthreads();
+            const int n_k = s_n[0];
+            if (n_k == 0) {
+                break;
+            }
+            convert(Ks, Ks + KT*LQ, n_k, 0, 0);
+            __syncthreads();
+            compute(Ks, Ks + KT*LQ, n_k, s_km[0]);
+            __syncthreads();
+        }
     }
 
 #pragma unroll
@@ -3355,15 +3450,16 @@ static void lod_attn_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
     bool raw = raw8 && D <= 128 && !lod_msync();
     int  QM  = D <= 128 ? lod_mq() : 16;
     size_t ms = lod_mtile_smem<D, TK, TV>(G, QM, raw, p.R_max);
-    if (QM == 32 && (G*2*WARP_SIZE > LOD_M32_NT || ms > 99*1024)) {
+    constexpr size_t ms_max = 99*1024 - LOD_MT_STATIC;
+    if (QM == 32 && (G*2*WARP_SIZE > LOD_M32_NT || ms > ms_max)) {
         QM = 16;
         ms = lod_mtile_smem<D, TK, TV>(G, QM, raw, p.R_max);
     }
-    if (raw && ms > 99*1024) {
+    if (raw && ms > ms_max) {
         raw = false;
         ms  = lod_mtile_smem<D, TK, TV>(G, QM, raw, p.R_max);
     }
-    const bool mtile = p.tiled && (raw8 || !raw) && ((p.flags & LOD_F_UNION) || G == 1) && G <= LOD_GMAX && ms <= 99*1024 && !lod_no_mtile();
+    const bool mtile = p.tiled && (raw8 || !raw) && ((p.flags & LOD_F_UNION) || G == 1) && G <= LOD_GMAX && ms <= ms_max && !lod_no_mtile();
     const bool psum  = p.flags & LOD_F_PSUM;
     lod_attn_params pt = p;
     if (!mtile) {
