@@ -2627,6 +2627,11 @@ static __global__ void __launch_bounds__(LOD_NT) lod_page_kernel(
     int32_t * g_n   = g_cn  + LOD_MAXSEG;
     if (pi.dense) {
         if (tid == 0) { *g_n = 0; }
+        if (tid < G) {
+            float * part = orow0 + (int64_t) tid*p.n_q*p.row + p.off_part + (int64_t) p.n_split*(D + 2);
+            part[0] = -INFINITY;
+            part[1] = 0.0f;
+        }
         return;
     }
     const int R     = pi.R;
