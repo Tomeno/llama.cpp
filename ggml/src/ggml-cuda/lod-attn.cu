@@ -1,5 +1,6 @@
 #include "lod-attn.cuh"
 #include "cp-async.cuh"
+#include "internal-ops.cuh"
 
 // Level-of-Detail attention: the per-(token, head) part of the GPU path of src/llama-lod.cpp.
 //
@@ -3551,6 +3552,39 @@ static bool lod_no_mtile() {
     return v;
 }
 
+// kv=host prompt ubatches: the op copies a layer's cache rows (pinned host memory) into a VRAM staging buffer on a
+// side stream, one layer ahead, so the copy overlaps the previous layer's work. Same layout as lod_kv_stage in
+// src/llama-lod.cpp; the plan is reached through the extra pointer of the staging view (src 7).
+struct lod_kv_stage {
+    uint32_t       magic;
+    int32_t        state; // 1: copy issued on the side stream
+    const void   * k_host, * v_host;
+    void         * k_dev,  * v_dev;
+    size_t         k_bytes, v_bytes;
+    lod_kv_stage * next;
+};
+#define LOD_KV_STAGE_MAGIC 0x4c4f4453u
+
+// copy st's rows after the work queued on the compute stream so far
+static void lod_stage_issue(ggml_backend_cuda_context & ctx, lod_kv_stage * st) {
+    ggml_cuda_internal_async & as = *ctx.internal_async;
+    if (!as.lod_stream) {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&as.lod_stream, cudaStreamNonBlocking));
+        CUDA_CHECK(cudaEventCreateWithFlags(&as.lod_free,  cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&as.lod_ready, cudaEventDisableTiming));
+    }
+    if (as.lod_open) {
+        CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), as.lod_ready, 0));
+    }
+    CUDA_CHECK(cudaEventRecord(as.lod_free, ctx.stream()));
+    CUDA_CHECK(cudaStreamWaitEvent(as.lod_stream, as.lod_free, 0));
+    CUDA_CHECK(cudaMemcpyAsync(st->k_dev, st->k_host, st->k_bytes, cudaMemcpyHostToDevice, as.lod_stream));
+    CUDA_CHECK(cudaMemcpyAsync(st->v_dev, st->v_host, st->v_bytes, cudaMemcpyHostToDevice, as.lod_stream));
+    CUDA_CHECK(cudaEventRecord(as.lod_ready, as.lod_stream));
+    as.lod_open   = true;
+    as.lod_staged = st;
+}
+
 template <int D, ggml_type TK, ggml_type TV>
 static void lod_attn_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const lod_attn_params & p) {
     const ggml_tensor * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * c = dst->src[3], * cv = dst->src[4];
@@ -3558,6 +3592,11 @@ static void lod_attn_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
     const int32_t * dyn  = (const int32_t *) dst->src[6]->data;
     float * out = (float *) dst->data;
     cudaStream_t stream = ctx.stream();
+    lod_kv_stage * st = dst->src[7] ? (lod_kv_stage *) dst->src[7]->extra : nullptr;
+    GGML_ASSERT((!st || st->magic == LOD_KV_STAGE_MAGIC) && "LoD gpu: bad staging plan");
+    if (st && !(ctx.internal_async->lod_open && ctx.internal_async->lod_staged == st)) {
+        lod_stage_issue(ctx, st); // not issued by the previous layer: overlap this layer's routing at least
+    }
 
     const char * k_old = dst->src[7] ? (const char *) dst->src[7]->data : nullptr;
     const char * v_old = dst->src[8] ? (const char *) dst->src[8]->data : nullptr;
@@ -3647,6 +3686,10 @@ static void lod_attn_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
         CUDA_CHECK(cudaGetLastError());
     }
 
+    if (st) {
+        CUDA_CHECK(cudaStreamWaitEvent(stream, ctx.internal_async->lod_ready, 0));
+        ctx.internal_async->lod_open = false;
+    }
     if (p.tiled) {
         constexpr size_t smem = lod_tile_smem<D>();
         CUDA_CHECK(cudaFuncSetAttribute(lod_tile_kernel<D, TK, TV>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem));
@@ -3680,6 +3723,9 @@ static void lod_attn_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
                 (const char *) q->data, (const char *) k->data, (const char *) v->data, k_old, v_old, meta, dyn, out, p);
         }
         CUDA_CHECK(cudaGetLastError());
+        if (st && st->next) {
+            lod_stage_issue(ctx, st->next); // the rest of this layer does not read k_old
+        }
         if (psum) {
             if constexpr (D % 16 == 0 && D <= 256) {
                 const char * kvp = cv ? (const char *) cv->data : nullptr;

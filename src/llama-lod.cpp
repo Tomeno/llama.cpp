@@ -279,6 +279,17 @@ void read_row(const ggml_tensor * t, int64_t i1, int64_t i2, float * out) {
 
 } // namespace
 
+// kv=host prompt: copy plan of a layer's host cache into the VRAM staging buffer
+// same layout as lod_kv_stage in ggml/src/ggml-cuda/lod-attn.cu
+struct lod_kv_stage {
+    uint32_t       magic = 0x4c4f4453u;
+    int32_t        state = 0; // 1: copy issued
+    const void   * k_host = nullptr, * v_host = nullptr;
+    void         * k_dev  = nullptr, * v_dev  = nullptr;
+    size_t         k_bytes = 0, v_bytes = 0;
+    lod_kv_stage * next = nullptr; // the next layer that uses the staging buffer
+};
+
 // GPU implementation: the per-layer state on the device, and where the layer's KV cache is
 struct lod_gpu_layer {
     bool active = false;
@@ -300,6 +311,7 @@ struct lod_gpu_layer {
     ggml_type k_type = GGML_TYPE_F16, v_type = GGML_TYPE_F16;
 
     lod_layer host; // regions on the host (no K/V copies)
+    lod_kv_stage stage;
 
     // kv=host VRAM cache of opened regions' members
     // I32 [3*R_max (+ 2*P_max), n_kv_head]: first slot, cached members, open count of each region; with pages
@@ -331,6 +343,12 @@ struct llama_lod::impl {
     ggml_backend_t sbk    = nullptr;
     ggml_gallocr_t salloc = nullptr;
     ggml_tensor * ring_idx = nullptr;  // kv=host: I32 ring slots of the ubatch's tokens
+    // kv=host prompt: one VRAM staging buffer for the old positions of all layers, filled one layer ahead by the op
+    ggml_context *        stage_ctx = nullptr;
+    ggml_backend_buffer_t stage_buf = nullptr;
+    ggml_tensor *  stage_k = nullptr, * stage_v = nullptr;
+    lod_kv_stage * stage_prev = nullptr;
+    int            stage_last_il = -1;
     std::vector<ggml_tensor *> dyn_all; // per state buffer: I32 [LOD_DYN * n_layer], the layers' dyn are views (one upload per ubatch)
     // GPU: host time of the updates (us): fetch, region update, upload, and their count
     int64_t t_fetch = 0, t_assign = 0, n_update = 0;
@@ -482,6 +500,8 @@ llama_lod::~llama_lod() {
     pimpl->wait();
     if (pimpl->salloc) { ggml_gallocr_free(pimpl->salloc); }
     if (pimpl->sbk)    { ggml_backend_free(pimpl->sbk); }
+    if (pimpl->stage_buf) { ggml_backend_buffer_free(pimpl->stage_buf); }
+    if (pimpl->stage_ctx) { ggml_free(pimpl->stage_ctx); }
     for (auto & G : pimpl->gpu_layers) {
         if (G.ak) { ggml_backend_buffer_free(G.ak); }
         if (G.av) { ggml_backend_buffer_free(G.av); }
@@ -840,6 +860,9 @@ void llama_lod::begin_ubatch(const llama_ubatch & ubatch) {
     }
     pimpl->ubatch_pos0 = pos0;
     pimpl->ubatch_n    = ubatch.n_tokens;
+    for (auto & G : pimpl->gpu_layers) {
+        G.stage.state = 0;
+    }
     if (use_gpu) {
         if (params.kv) {
             if (pos0 == 0) {
@@ -2214,9 +2237,43 @@ ggml_tensor * llama_lod::build_attn_gpu(ggml_context * ctx, ggml_tensor * q, ggm
         if (n_tok == 1) {
             kord = kr; // decode: old positions are read zero-copy from the host cache
             vord = vr;
-        } else {
+        } else if (std::getenv("LOD_NO_STAGE")) {
             kord = k;  // prompt: the scheduler copies the host cache views to VRAM, the op reads old positions there
             vord = v;
+        } else {
+            // prompt: the op copies the host cache views to the staging buffer, one layer ahead on a side stream
+            auto & I = *pimpl;
+            if (!I.stage_k) {
+                ggml_init_params ip = { 2 * ggml_tensor_overhead(), nullptr, true };
+                I.stage_ctx = ggml_init(ip);
+                I.stage_k = ggml_new_tensor_3d(I.stage_ctx, k->type, dk, n_head_kv, I.n_ctx);
+                I.stage_v = ggml_new_tensor_3d(I.stage_ctx, v->type, dv, n_head_kv, I.n_ctx);
+                I.stage_buf = ggml_backend_alloc_ctx_tensors_from_buft(I.stage_ctx, ggml_backend_buffer_get_type(G.ring_k->buffer));
+                GGML_ASSERT(I.stage_buf && "LoD: cannot allocate the kv=host staging buffer");
+            }
+            GGML_ASSERT(k->type == I.stage_k->type && v->type == I.stage_v->type && k->nb[2] == I.stage_k->nb[2] && v->nb[2] == I.stage_v->nb[2] && k->nb[2] == G.k_nb2 && v->nb[2] == G.v_nb2 && k->nb[1] == ggml_row_size(k->type, dk) && v->nb[1] == ggml_row_size(v->type, dv) &&
+                        (size_t) (k->ne[2] * G.k_nb2) <= ggml_nbytes(I.stage_k) && (size_t) (v->ne[2] * G.v_nb2) <= ggml_nbytes(I.stage_v) &&
+                        "LoD: kv=host staging needs contiguous cache rows");
+            kord = ggml_view_3d(ctx, I.stage_k, dk, n_head_kv, k->ne[2], k->nb[1], k->nb[2], 0);
+            vord = ggml_view_3d(ctx, I.stage_v, dv, n_head_kv, v->ne[2], v->nb[1], v->nb[2], 0);
+            auto & S = G.stage;
+            S = lod_kv_stage();
+            S.k_host  = k->data;
+            S.v_host  = v->data;
+            S.k_dev   = I.stage_k->data;
+            S.v_dev   = I.stage_v->data;
+            S.k_bytes = (size_t) k->ne[2] * k->nb[2];
+            S.v_bytes = (size_t) v->ne[2] * v->nb[2];
+            GGML_ASSERT(S.k_host && S.v_host && "LoD: kv=host cache is not allocated");
+            if (il <= I.stage_last_il) {
+                I.stage_prev = nullptr; // a new graph
+            }
+            if (I.stage_prev) {
+                I.stage_prev->next = &S;
+            }
+            I.stage_prev    = &S;
+            I.stage_last_il = il;
+            kord->extra = &S;
         }
     }
     // decode: the op adds the closed summaries' values itself (one read of the mean values per kv group)

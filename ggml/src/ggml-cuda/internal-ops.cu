@@ -595,6 +595,11 @@ ggml_cuda_internal_async::~ggml_cuda_internal_async() {
     if (event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(event));
     }
+    if (lod_stream != nullptr) {
+        CUDA_CHECK(cudaEventDestroy(lod_free));
+        CUDA_CHECK(cudaEventDestroy(lod_ready));
+        CUDA_CHECK(cudaStreamDestroy(lod_stream));
+    }
     for (cudaStream_t stream : streams) {
         if (stream != nullptr) {
             CUDA_CHECK(cudaStreamDestroy(stream));
@@ -603,10 +608,14 @@ ggml_cuda_internal_async::~ggml_cuda_internal_async() {
 }
 
 bool ggml_cuda_internal_async_open(const ggml_backend_cuda_context & ctx) {
-    return !ctx.internal_async->fills.empty() || !ctx.internal_async->books.empty();
+    return !ctx.internal_async->fills.empty() || !ctx.internal_async->books.empty() || ctx.internal_async->lod_open;
 }
 
 void ggml_cuda_internal_async_join(ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
+    if (node == nullptr && ctx.internal_async->lod_open) {
+        CUDA_CHECK(cudaStreamWaitEvent(ctx.stream(), ctx.internal_async->lod_ready, 0));
+        ctx.internal_async->lod_open = false;
+    }
 #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
     ggml_cuda_internal_async & as = *ctx.internal_async;
 

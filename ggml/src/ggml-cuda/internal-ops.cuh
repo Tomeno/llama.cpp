@@ -17,6 +17,13 @@ struct ggml_cuda_internal_async {
     std::vector<const ggml_tensor *> fills; // copies that did not join yet, in turn on the first streams
     std::vector<const ggml_tensor *> books; // book ops that did not join yet, on the last stream
 
+    // LoD kv=host prompt: copies of the host cache into the staging buffer, one layer ahead
+    cudaStream_t lod_stream = nullptr;
+    cudaEvent_t  lod_free   = nullptr; // the staging buffer's readers are done
+    cudaEvent_t  lod_ready  = nullptr; // the copy is done
+    bool         lod_open   = false;   // a copy did not join yet
+    const void * lod_staged = nullptr; // the plan of that copy
+
     ~ggml_cuda_internal_async();
 };
 
