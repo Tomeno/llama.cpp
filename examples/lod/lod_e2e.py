@@ -31,6 +31,7 @@ from torch.utils.checkpoint import checkpoint
 sys.path.insert(0, str(Path(__file__).parent))
 import lod_replay as R  # noqa: E402
 from lod_adapt import replay_params  # noqa: E402
+from lod_route import representatives  # noqa: E402
 
 from transformers import AutoConfig, AutoTokenizer, Qwen3_5ForCausalLM  # noqa: E402
 from transformers.modeling_utils import AttentionInterface  # noqa: E402
@@ -85,6 +86,11 @@ def lod_heads(q, K, V, layer, s):
             corr = 0.5 * s * s * P.summary_gamma * torch.einsum("bgd,rd->bgr", qd * qd, vd)
             corr = torch.where(cnt[None, None] > 1, corr, torch.zeros_like(corr))
             route = dd + c1.log()[None, None] + corr + torch.log(corr.clamp_min(0) + P.rank_err)
+            if a.reps:
+                # a region also opens when one of its members farthest from the mean matches the query
+                rep = representatives(own, k.detach(), md, h.R, a.reps)
+                rl = s * torch.einsum("bgd,rnd->bgrn", qd, k.detach()[rep.clamp_min(0)]).masked_fill((rep < 0)[None, None], -torch.inf)
+                route = torch.maximum(route, rl.amax(-1))
             route = route.masked_fill((cnt < 0.5)[None, None], -torch.inf)
             if a.open_all:
                 opened = (cnt > 0.5)[None].expand(Qn, -1).clone()
@@ -205,6 +211,7 @@ def main():
     ap.add_argument("--summary", action="store_true")
     ap.add_argument("--metric", action="store_true")
     ap.add_argument("--metric-layers", help="comma list: apply the metric only to these layers")
+    ap.add_argument("--reps", type=int, default=0, help="route also by N representative members per region")
     ap.add_argument("--pos-kl", action="store_true", help="report how the KL is spread over positions")
     ap.add_argument("--attn-err", action="store_true", help="also report the per-layer attention error against dense")
     ap.add_argument("--summary-init", help="lod_adapt.py --out file to start the summary weights from")
