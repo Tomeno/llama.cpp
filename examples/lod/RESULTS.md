@@ -753,3 +753,31 @@ Routing recall (Qwen3.5-0.8B, 4 held-out chats). A routing score trained for hea
 | 8 reps, best 2 x rc | 0.958 | 0.983 | 0.00244 | - |
 | 8 reps, best 4 x rc | 0.969 | 0.988 | 0.00226 | 0.00133 |
 | 8 reps, all regions | 0.977 | 0.991 | 0.00220 | 0.00131 |
+
+## Nanbeige per-layer error (2026-12-17)
+
+Nanbeige4.3-3B Q6_K, defaults (`LLAMA_LOD=1`), prompt path, tail of a held-out Qwen3.5-27B document-QA chat (28.8K tokens, Nanbeige chat template), scored on 26.8K positions.
+
+Noise: dense with flash attention vs without (F16 KV, 16K) gives KL mean 0.072, median 0.0012. The mean comes from ~1% of positions (73% of the mean from the top 1%), where the dense model's NLL of the next token is ~12 and top-1 flips. The same positions dominate for LoD. Use median and top-1 to rank settings on this model.
+
+| LoD on | KL mean | median | top1 |
+|---|---|---|---|
+| all layers | 0.329 | 0.00596 | 0.894 |
+| first loop (0-21) | 0.314 | 0.00389 | 0.900 |
+| second loop (22-43) | 0.030 | 0.00266 | 0.954 |
+| all, open_all (floor) | 0.103 | 0.00225 | 0.941 |
+
+Per layer (LoD on one layer, minus the same layer with open_all), median excess x1e4: layer 0 4.5, 1 5.4, 2 2.5, 3 1.8, 4 1.4, 8 1.9, 11 1.1; other first-loop layers 0.1-1.1; second loop 0-1.8. Sum: first loop 0.0027, second loop 0.0015.
+
+Replay of nb_mk4 (64K, last 64 queries, route 64): layer 0 keys collapse into a few regions of up to 13.7K keys; regions over max_region_size (1024) never open, so heavy recall is 0.68 and err 0.49 (layer 1 0.15, layer 2 0.07, layer 20 0.03). Splitting regions at 1024 keys gives err 0.05 but opens 39K keys per query; a size penalty on the assignment (resist 0.02-0.1) gives err 0.14-0.22. Layer 0 attention is broad, keep it dense.
+
+More prompt routing does not fix the early layers: `pr_layers=0-2/32` median 0.00571, all layers 32: 0.00548.
+
+| dense layers | KL mean | median | top1 | pp2048 @64K (t/s) |
+|---|---|---|---|---|
+| none | 0.329 | 0.00596 | 0.894 | 736 |
+| 0 | 0.303 | 0.00542 | 0.897 | 711 |
+| 0-1 | 0.248 | 0.00496 | 0.905 | |
+| 0-2 | 0.210 | 0.00458 | 0.912 | 692 |
+| 0-4 | 0.174 | 0.00414 | 0.919 | 666 |
+| all (dense) | | | | 375 |
