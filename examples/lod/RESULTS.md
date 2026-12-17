@@ -785,3 +785,9 @@ More prompt routing does not fix the early layers: `pr_layers=0-2/32` median 0.0
 Default since then: `dense_first=-1` (first n_attn/12 attention layers dense: 0-2 on Nanbeige, none on Qwen3.5-0.8B). With `kv=host` the dense layers keep their KV cache in VRAM. Nanbeige 126K passkey, `table_q8=1,kv=host,cache=3000`: dense_first auto: prompt 669 t/s, decode 22.0 t/s, correct; dense_first=0: 716 t/s, 27.3 t/s, correct.
 
 Summary adapter on Nanbeige (`lod_adapt.py --stages summary --route-count 64 --q-stride 32`), layers 3, 4, 8, 11, trained on 4 Qwen3.5-27B document-QA chats (Nanbeige template, 42-60K tokens), evaluated on 2 held-out chats. Attention output error vs dense: 0.0438 -> 0.0368 (-16%); per layer 3: 0.0566 -> 0.0482, 4: 0.0506 -> 0.0420, 8: 0.0428 -> 0.0368, 11: 0.0252 -> 0.0200. Heavy recall 0.998, so routing is not the problem in these layers. Not in the kernels yet, so no KL.
+
+## Dense layers with an f16 cache (2026-12-18)
+
+The GPU flash attention decode reads a q8_0 cache once per query head (vec kernel), an f16 cache once per kv group (mma kernel). Fully dense Nanbeige at 32K: q8_0 18.4 t/s, f16 28.7 t/s. `dense_f16=1` (default) gives the `dense_first` layers an f16 cache.
+
+Nanbeige 64K, kv=host, table_q8=1, cache=3000, decode t/s (repeats 2-3): dense_first auto + f16 28.3, auto + q8_0 26.4, dense_first=0 29.5. KL (tail3, 32K, prompt path): f16 mean 0.2132 / median 0.00464, q8_0 0.2104 / 0.00458 (noise). VRAM cost at 128K: +0.8 GB.

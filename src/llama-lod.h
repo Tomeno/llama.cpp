@@ -48,6 +48,9 @@ struct llama_lod_params {
     // the first N attention layers keep dense attention (with kv=host their KV stays in VRAM)
     // -1: auto, one per 12 attention layers (early layers attend broadly and LoD error there is amplified)
     int32_t dense_first        = -1;
+    // the dense attention layers keep an f16 cache when the cache type is quantized
+    // (the GPU flash attention reads an f16 cache once per kv group, a quantized one once per query head)
+    bool    dense_f16          = true;
     bool    route_norm_query   = true;  // rank regions by query direction
     bool    open_all           = false; // open every region (must equal dense attention)
     bool    tile               = true;  // gpu: prompt ubatches compute the sink + local window in query tiles (tensor cores)

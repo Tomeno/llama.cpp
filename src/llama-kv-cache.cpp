@@ -164,8 +164,10 @@ llama_kv_cache::llama_kv_cache(
     const bool is_mla = hparams.is_mla();
 
     // LoD kv=host: the LoD layers keep their cache in pinned host memory, the dense layers in VRAM
+    // LoD dense_f16: the dense attention layers keep an f16 cache
     std::vector<bool> lod_host;
-    if (const char * lod_env = std::getenv("LLAMA_LOD"); lod_env && std::strstr(lod_env, "kv=host")) {
+    std::vector<bool> lod_f16;
+    if (const char * lod_env = std::getenv("LLAMA_LOD"); offload && lod_env && std::strcmp(lod_env, "0") != 0 && std::strcmp(lod_env, "") != 0) {
         llama_lod_params lp;
         std::string err;
         if (lp.parse(lod_env, err)) {
@@ -173,7 +175,16 @@ llama_kv_cache::llama_kv_cache(
             for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
                 attn[il] = hparams.n_head_kv(il) > 0 && !hparams.is_recr(il) && !hparams.is_swa(il) && hparams.has_kv(il);
             }
-            lod_host = llama_lod_layers_on(lp, attn);
+            const std::vector<bool> on = llama_lod_layers_on(lp, attn);
+            if (std::strstr(lod_env, "kv=host")) {
+                lod_host = on;
+            }
+            if (lp.dense_f16 && std::count(on.begin(), on.end(), true) > 0) {
+                lod_f16.resize(attn.size());
+                for (size_t il = 0; il < attn.size(); ++il) {
+                    lod_f16[il] = attn[il] && !on[il];
+                }
+            }
         }
     }
 
@@ -252,8 +263,12 @@ llama_kv_cache::llama_kv_cache(
         const bool has_k = true;
         const bool has_v = !is_mla;
 
-        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
-        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
+        const bool f16_il = il < lod_f16.size() && lod_f16[il];
+        const ggml_type type_k_il = f16_il && ggml_is_quantized(type_k) ? GGML_TYPE_F16 : type_k;
+        const ggml_type type_v_il = f16_il && ggml_is_quantized(type_v) ? GGML_TYPE_F16 : type_v;
+
+        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k_il, n_embd_k_gqa, kv_size, n_stream) : nullptr;
+        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v_il, n_embd_v_gqa, kv_size, n_stream) : nullptr;
 
         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
         has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);

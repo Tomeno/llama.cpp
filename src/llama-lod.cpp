@@ -48,6 +48,7 @@ bool llama_lod_params::parse(const std::string & spec, std::string & err) {
             else if (key == "route_count")        { route_count        = std::stoi(val); }
             else if (key == "max_region_size")    { max_region_size    = std::stoi(val); }
             else if (key == "dense_first")        { dense_first        = std::stoi(val); }
+            else if (key == "dense_f16")          { dense_f16          = std::stoi(val) != 0; }
             else if (key == "exact_decode_limit") { exact_decode_limit = std::stoi(val); }
             else if (key == "route_norm_query")   { route_norm_query   = std::stoi(val) != 0; }
             else if (key == "open_all")           { open_all           = std::stoi(val) != 0; }
@@ -153,7 +154,7 @@ std::string llama_lod_params::to_string() const {
     os << "chunk_size=" << chunk_size << ",local_window=" << local_window
        << ",state_growth=" << state_growth << ",state_min_size=" << state_min_size
        << ",route_count=" << route_count << ",max_region_size=" << max_region_size << ",dense_first=" << dense_first
-       << ",exact_decode_limit=" << exact_decode_limit << ",route_norm_query=" << route_norm_query
+       << ",dense_f16=" << (dense_f16 ? 1 : 0) << ",exact_decode_limit=" << exact_decode_limit << ",route_norm_query=" << route_norm_query
        << ",open_all=" << open_all << ",tile=" << tile << ",prefill=" << (prefill_dense ? "dense" : "lod") << ",summary=" << (summary == 0 ? "mean" : summary == 1 ? "iso" : "diag")
        << ",summary_gamma=" << summary_gamma << ",summary_soft=" << summary_soft << ",summary_route=" << summary_route
        << ",route_gamma=" << route_gamma_eff() << ",route_err=" << route_err << ",pages=" << pages << ",group_union=" << group_union << ",table_q8=" << table_q8
