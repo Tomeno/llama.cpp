@@ -85,7 +85,8 @@ enabled per context with the `LLAMA_LOD` environment variable:
 
 ```bash
 LLAMA_LOD=1                                  # defaults: route_count=64, pages=128, summary=diag, summary_gamma=0.75,
-                                             # route_err=1, group_union=1, tile_union=1, prefill_route=16, prefill_pages=3
+                                             # route_err=1, group_union=1, tile_union=1, prefill_route=16, prefill_pages=3,
+                                             # dense_first=-1 (auto: first n_attn/12 attention layers dense)
 LLAMA_LOD="scale=0.125"                      # scaled-down settings
 LLAMA_LOD="local_window=1024,route_count=16" # any override
 LLAMA_LOD="open_all=1"                       # open every region: equals dense attention
@@ -125,7 +126,9 @@ corrected mass. Further keys:
 |---|---|
 | `impl=auto\|cpu\|gpu` | implementation (auto: gpu if the LoD layers' KV cache is on a GPU) |
 | `layers=a-b:c-d` | LoD only on these layers, dense attention elsewhere |
+| `dense_first=N` | the first N attention layers keep dense attention; -1 (default): n_attn/12, so 3 on Nanbeige (44), 0 on Qwen3.5-0.8B (6); with `kv=host` their KV cache stays in VRAM |
 | `rc_layers=a-b/N:c-d/M` | per-layer `route_count` (gpu) |
+| `pr_layers=a-b/N:c-d/M` | per-layer `prefill_route` (gpu) |
 | `archive=gpu\|host` | host: decode reads opened members from a pinned host copy of the archive, zero-copy over PCIe (a prototype of the CPU/GPU split; the KV cache in VRAM is still complete) |
 | `kv=gpu\|host` | host: the KV cache of the LoD layers lives in pinned host memory; a VRAM ring holds the last 4096 positions; decode reads older positions zero-copy, prompt ubatches get the cache copied by the scheduler |
 | `cache=MiB`, `cache_every=N` | gpu, `kv=host` + `group_union=1`: a VRAM cache of the members of the most often opened regions (with `pages`: of the most often opened pages) (decayed open counts per layer and KV head); refreshed from the host cache after 16, 32, ... decoded tokens, then every `cache_every` (256); decode reads cached members from VRAM, the rest zero-copy |

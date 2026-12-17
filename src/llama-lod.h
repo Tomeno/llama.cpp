@@ -45,6 +45,9 @@ struct llama_lod_params {
     int32_t route_count        = 64;     // regions opened per query
     int32_t max_region_size    = 1024;  // larger regions are never opened
     int32_t exact_decode_limit = 2048;  // dense attention up to this many tokens
+    // the first N attention layers keep dense attention (with kv=host their KV stays in VRAM)
+    // -1: auto, one per 12 attention layers (early layers attend broadly and LoD error there is amplified)
+    int32_t dense_first        = -1;
     bool    route_norm_query   = true;  // rank regions by query direction
     bool    open_all           = false; // open every region (must equal dense attention)
     bool    tile               = true;  // gpu: prompt ubatches compute the sink + local window in query tiles (tensor cores)
@@ -187,6 +190,9 @@ private:
 
 // returns nullptr when LLAMA_LOD is not set
 // layer_buft: see llama_lod::llama_lod; used when impl resolves to gpu (auto: any LoD layer has a non-host buffer type)
+// LoD layers from the LLAMA_LOD spec: attn[il] marks the attention layers with their own KV cache
+std::vector<bool> llama_lod_layers_on(const llama_lod_params & params, const std::vector<bool> & attn);
+
 std::unique_ptr<llama_lod> llama_lod_from_env(int n_layer, int n_head, int n_head_kv, int head_dim_k, int head_dim_v,
                                               int64_t n_ctx = 0, const std::vector<ggml_backend_buffer_type_t> & layer_buft = {},
               ggml_type type_k = GGML_TYPE_F16, ggml_type type_v = GGML_TYPE_F16);

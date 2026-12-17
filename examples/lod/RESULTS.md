@@ -781,3 +781,5 @@ More prompt routing does not fix the early layers: `pr_layers=0-2/32` median 0.0
 | 0-2 | 0.210 | 0.00458 | 0.912 | 692 |
 | 0-4 | 0.174 | 0.00414 | 0.919 | 666 |
 | all (dense) | | | | 375 |
+
+Default since then: `dense_first=-1` (first n_attn/12 attention layers dense: 0-2 on Nanbeige, none on Qwen3.5-0.8B). With `kv=host` the dense layers keep their KV cache in VRAM. Nanbeige 126K passkey, `table_q8=1,kv=host,cache=3000`: dense_first auto: prompt 669 t/s, decode 22.0 t/s, correct; dense_first=0: 716 t/s, 27.3 t/s, correct.

@@ -47,6 +47,7 @@ bool llama_lod_params::parse(const std::string & spec, std::string & err) {
             else if (key == "state_min_size")     { state_min_size     = std::stoi(val); }
             else if (key == "route_count")        { route_count        = std::stoi(val); }
             else if (key == "max_region_size")    { max_region_size    = std::stoi(val); }
+            else if (key == "dense_first")        { dense_first        = std::stoi(val); }
             else if (key == "exact_decode_limit") { exact_decode_limit = std::stoi(val); }
             else if (key == "route_norm_query")   { route_norm_query   = std::stoi(val) != 0; }
             else if (key == "open_all")           { open_all           = std::stoi(val) != 0; }
@@ -151,7 +152,7 @@ std::string llama_lod_params::to_string() const {
     std::ostringstream os;
     os << "chunk_size=" << chunk_size << ",local_window=" << local_window
        << ",state_growth=" << state_growth << ",state_min_size=" << state_min_size
-       << ",route_count=" << route_count << ",max_region_size=" << max_region_size
+       << ",route_count=" << route_count << ",max_region_size=" << max_region_size << ",dense_first=" << dense_first
        << ",exact_decode_limit=" << exact_decode_limit << ",route_norm_query=" << route_norm_query
        << ",open_all=" << open_all << ",tile=" << tile << ",prefill=" << (prefill_dense ? "dense" : "lod") << ",summary=" << (summary == 0 ? "mean" : summary == 1 ? "iso" : "diag")
        << ",summary_gamma=" << summary_gamma << ",summary_soft=" << summary_soft << ",summary_route=" << summary_route
@@ -399,7 +400,6 @@ llama_lod::llama_lod(const llama_lod_params & params, int n_layer, int n_head, i
             pimpl->P_max = (n_ctx / LOD_PAGE + 32 + 31) / 32 * 32;
         }
         if (params.kv) {
-            GGML_ASSERT(params.layers.empty() && "LoD: kv=host needs LoD on every attention layer");
             const int64_t need = std::max<int64_t>(params.exact_decode_limit, params.local_window + params.chunk_size) + params.chunk_size;
             pimpl->W = 1;
             while (pimpl->W < need) { pimpl->W *= 2; }
@@ -2386,6 +2386,25 @@ ggml_tensor * llama_lod::build_attn_gpu(ggml_context * ctx, ggml_tensor * q, ggm
     return ggml_reshape_2d(ctx, res, dv * H, n_q);
 }
 
+std::vector<bool> llama_lod_layers_on(const llama_lod_params & params, const std::vector<bool> & attn) {
+    const int n_attn = (int) std::count(attn.begin(), attn.end(), true);
+    const int n_dense = params.dense_first >= 0 ? params.dense_first : n_attn / 12;
+    std::vector<bool> on(attn.size(), false);
+    int i_attn = 0;
+    for (size_t il = 0; il < attn.size(); ++il) {
+        if (!attn[il]) {
+            continue;
+        }
+        bool in = params.layers.empty();
+        for (const auto & r : params.layers) {
+            in = in || ((int) il >= r.first && (int) il <= r.second);
+        }
+        on[il] = in && i_attn >= n_dense;
+        i_attn++;
+    }
+    return on;
+}
+
 std::unique_ptr<llama_lod> llama_lod_from_env(int n_layer, int n_head, int n_head_kv, int head_dim_k, int head_dim_v,
                                               int64_t n_ctx, const std::vector<ggml_backend_buffer_type_t> & layer_buft,
                                               ggml_type type_k, ggml_type type_v) {
@@ -2400,13 +2419,23 @@ std::unique_ptr<llama_lod> llama_lod_from_env(int n_layer, int n_head, int n_hea
         GGML_ABORT("invalid LLAMA_LOD");
     }
     std::vector<ggml_backend_buffer_type_t> bufts = layer_buft;
+    std::vector<bool> attn(bufts.size());
     for (size_t il = 0; il < bufts.size(); ++il) {
-        bool on = params.layers.empty();
-        for (const auto & r : params.layers) {
-            on = on || ((int) il >= r.first && (int) il <= r.second);
-        }
-        if (!on) {
+        attn[il] = bufts[il] != nullptr;
+    }
+    const std::vector<bool> on = llama_lod_layers_on(params, attn);
+    if (std::count(on.begin(), on.end(), true) == 0) {
+        LLAMA_LOG_WARN("%s: LLAMA_LOD: no layer uses LoD\n", __func__);
+        return nullptr;
+    }
+    params.layers.clear();
+    for (size_t il = 0; il < bufts.size(); ++il) {
+        if (!on[il]) {
             bufts[il] = nullptr;
+        } else if (!params.layers.empty() && params.layers.back().second == (int) il - 1) {
+            params.layers.back().second = il;
+        } else {
+            params.layers.push_back({ (int) il, (int) il });
         }
     }
     bool gpu = false;

@@ -4,6 +4,7 @@
 #include "llama-io.h"
 #include "llama-model.h"
 #include "llama-context.h"
+#include "llama-lod.h"
 
 #include <algorithm>
 #include <cassert>
@@ -162,6 +163,20 @@ llama_kv_cache::llama_kv_cache(
 
     const bool is_mla = hparams.is_mla();
 
+    // LoD kv=host: the LoD layers keep their cache in pinned host memory, the dense layers in VRAM
+    std::vector<bool> lod_host;
+    if (const char * lod_env = std::getenv("LLAMA_LOD"); lod_env && std::strstr(lod_env, "kv=host")) {
+        llama_lod_params lp;
+        std::string err;
+        if (lp.parse(lod_env, err)) {
+            std::vector<bool> attn(hparams.n_layer());
+            for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+                attn[il] = hparams.n_head_kv(il) > 0 && !hparams.is_recr(il) && !hparams.is_swa(il) && hparams.has_kv(il);
+            }
+            lod_host = llama_lod_layers_on(lp, attn);
+        }
+    }
+
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
             LLAMA_LOG_DEBUG("%s: layer %3d: does not have KV cache\n", __func__, il);
@@ -221,8 +236,7 @@ llama_kv_cache::llama_kv_cache(
 
             // LoD attention with kv=host: the cache lives in pinned host memory, the GPU keeps a window
             // (see llama-lod.h)
-            const char * lod_env = std::getenv("LLAMA_LOD");
-            if (lod_env && std::strstr(lod_env, "kv=host") && ggml_backend_dev_host_buffer_type(dev)) {
+            if (il < lod_host.size() && lod_host[il] && ggml_backend_dev_host_buffer_type(dev)) {
                 buft = ggml_backend_dev_host_buffer_type(dev);
                 dev_name = "pinned host (LoD kv=host)";
             }
