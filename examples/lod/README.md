@@ -84,11 +84,12 @@ schedule of the paper's reference engine (also for prompt tokens). It is
 enabled per context with the `LLAMA_LOD` environment variable:
 
 ```bash
-LLAMA_LOD=1                                  # paper settings
+LLAMA_LOD=1                                  # defaults: route_count=64, pages=128, summary=diag, summary_gamma=0.75,
+                                             # route_err=1, group_union=1, tile_union=1, prefill_route=16, prefill_pages=3
 LLAMA_LOD="scale=0.125"                      # scaled-down settings
 LLAMA_LOD="local_window=1024,route_count=16" # any override
 LLAMA_LOD="open_all=1"                       # open every region: equals dense attention
-LLAMA_LOD="route_count=16,summary=diag,summary_gamma=0.5,summary_route=1"  # best setting on Qwen3.5
+LLAMA_LOD="route_count=8,pages=0,summary=mean,group_union=0,tile_union=0,route_err=0,prefill_route=0,prefill_pages=0"  # paper settings
 ```
 
 There are two implementations:

@@ -42,7 +42,7 @@ struct llama_lod_params {
     int32_t local_window       = 512;   // exact local window
     float   state_growth       = 16.0f; // regions grow as state_growth * sqrt(T)
     int32_t state_min_size     = 256;   // minimum number of regions
-    int32_t route_count        = 8;     // regions opened per query
+    int32_t route_count        = 64;     // regions opened per query
     int32_t max_region_size    = 1024;  // larger regions are never opened
     int32_t exact_decode_limit = 2048;  // dense attention up to this many tokens
     bool    route_norm_query   = true;  // rank regions by query direction
@@ -54,21 +54,21 @@ struct llama_lod_params {
     // region's log-mass; add the second-order term v = scale^2 q^T Cov(k) q / 2, with Cov(k)
     // approximated per region by its diagonal (summary=2) or by its trace (summary=1, isotropic),
     // applied as summary_gamma * v / (1 + v / summary_soft) (no saturation when summary_soft = 0)
-    int32_t summary            = 0;
-    float   summary_gamma      = 1.0f;
+    int32_t summary            = 2;
+    float   summary_gamma      = 0.75f;
     float   summary_soft       = 0.0f;
     bool    summary_route      = false; // also use the corrected mass for routing
     float   route_gamma        = -1.0f; // gamma of the correction used for routing (< 0: summary_gamma)
     float   route_gamma_eff() const { return route_gamma < 0.0f ? summary_gamma : route_gamma; }
-    bool    group_union        = false; // gpu: every query head of a kv group opens the union of the group's routed regions
-    bool    tile_union         = false; // gpu prompt: a query opens the union of the routed regions of its 16-query tile
-    int32_t prefill_route      = 0;     // gpu prompt: route count of ubatches of >= 16 tokens (0: route_count)
-    float   prefill_pages      = 0.0f;  // gpu prompt, three tiers (needs pages > 0, tile_union): a query tile opens the pages within this of a row's best page logit (0: whole regions)
+    bool    group_union        = true;  // gpu: every query head of a kv group opens the union of the group's routed regions
+    bool    tile_union         = true;  // gpu prompt: a query opens the union of the routed regions of its 16-query tile
+    int32_t prefill_route      = 16;     // gpu prompt: route count of ubatches of >= 16 tokens (0: route_count)
+    float   prefill_pages      = 3.0f;  // gpu prompt, three tiers (needs pages > 0, tile_union): a query tile opens the pages within this of a row's best page logit (0: whole regions)
     bool    table_q8           = false; // gpu: mean key and key variance tables in Q8_0 (half the bytes of the region scores)
     // gpu decode, three tiers: a region of more than 16 keys is split into pages of 16 keys; every query head opens
     // its `pages` best pages of the group's routed regions, the other pages of those regions are page summaries
-    int32_t pages              = 0;
-    bool    route_err          = false; // rank regions by the expected summary error: coarse logit + log(correction + 0.5)
+    int32_t pages              = 128;
+    bool    route_err          = true;  // rank regions by the expected summary error: coarse logit + log(correction + 0.5)
     // gpu: k-means passes over all archived keys (same region count) once the coverage reaches rebalance_min
     // and grew by rebalance_grow since the last rebalance; fixes the order dependence of the streaming assignment
     int32_t rebalance          = 0;
