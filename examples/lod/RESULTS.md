@@ -704,3 +704,43 @@ End to end at 128K (lod-gen, KV in RAM, decode three-tier rc64 128 pages with a 
 The LoD kernels also read BF16, Q4_0, Q4_1, Q5_0 and IQ4_NL caches (K and V of the same type; F32, F16, Q8_0 and Q5_1 can still be mixed). CUDA copies IQ4_NL to F32 for the region update. Smoke tests only (0.8B and Nanbeige, prompt and decode, KV in VRAM and in RAM): all run, KL is in the expected range for the cache precision.
 
 The VRAM cache fill op wrote 9 op params into the 8 free slots, so its slot count came from outside the array; with many slots per layer (small rows or a large cache at short context) rows went to the wrong slots. Fixed in 7cc65d718: q4_0 with `cache=256` and q8_0 with `cache=600` now give the same KL as without the cache.
+
+## Opened regions vs speed and KL (2026-12-17)
+
+Nanbeige decode (lod-gen, `LOD_GEN_BENCH=128`), spec `summary=diag,summary_gamma=0.75,route_err=1,group_union=1,tile_union=1,prefill_route=16,prefill_pages=3` plus the setting below. All retrieval answers correct.
+
+| setting | 64K, KV in VRAM (t/s) | 128K, KV in RAM, `table_q8=1,cache=3000` (t/s) |
+|---|---|---|
+| dense | 11.1 | - |
+| route_count=16 | 34.5 | - |
+| route_count=32 | 31.5 | 23.3 |
+| route_count=64 | 30.2 | - |
+| route_count=64,pages=128 | 30.7 | 25.7 |
+| route_count=64,pages=170 | 29.1 | 24.6 |
+| route_count=128,pages=128 | 28.4 | - |
+| route_count=128,pages=170 | 27.5 | 23.3 |
+
+Qwen3.5-0.8B end-to-end KL to dense (lod_e2e.py, HF model, last 2048 positions of 4 held-out Qwen3.5-27B chats, open-all floor 0.0007):
+
+| setting | KL |
+|---|---|
+| route_count=16 | 0.00536 |
+| route_count=32 | 0.00283 |
+| route_count=32, 8 representatives per region | 0.00220 |
+| route_count=32, static summary weights (lod_adapt) | 0.00233 |
+| same, then 3 epochs end to end | 0.00217 |
+| route_count=64 | 0.00157 |
+| route_count=64, 8 representatives | 0.00131 |
+
+Qwen3.5-0.8B prompt path (llama-lod-kld, -b 2048, first ~39K tokens of chat0 / chat3; llama-bench pp2048 at depth 32K, dense 10313 t/s). `prefill_pages` needs `pages=` too, else no page tables exist and it does nothing.
+
+| setting | KL chat0 | KL chat3 | pp2048@32K (t/s) |
+|---|---|---|---|
+| prefill_route=8 | 0.00418 | 0.00511 | 9198 |
+| prefill_route=16 | 0.00250 | 0.00293 | 8286 |
+| prefill_route=16,pages=128,prefill_pages=3 | 0.00283 | 0.00321 | 9067 |
+| prefill_route=32 | 0.00172 | 0.00185 | 7155 |
+| prefill_route=32,pages=128,prefill_pages=3 | 0.00214 | 0.00218 | 7911 |
+| prefill_route=64 | 0.00134 | 0.00149 | 7013 |
+
+On the 0.8B at 32K the LoD prompt path is slower than dense flash attention in all settings; at this depth its attention is cheap.
