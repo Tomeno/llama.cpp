@@ -90,7 +90,12 @@ def lod_heads(q, K, V, layer, s):
                 # a region also opens when one of its members farthest from the mean matches the query
                 rep = representatives(own, k.detach(), md, h.R, a.reps)
                 rl = s * torch.einsum("bgd,rnd->bgrn", qd, k.detach()[rep.clamp_min(0)]).masked_fill((rep < 0)[None, None], -torch.inf)
-                route = torch.maximum(route, rl.amax(-1))
+                rr = torch.maximum(route, rl.amax(-1))
+                if a.rerank:
+                    # only the best rerank * route_count regions by the base score are checked
+                    cand = route.masked_fill((cnt < 0.5)[None, None], -torch.inf).topk(min(a.rerank * P.route_count, h.R), -1).indices
+                    rr = torch.full_like(rr, -torch.inf).scatter_(2, cand, rr.gather(2, cand))
+                route = rr
             route = route.masked_fill((cnt < 0.5)[None, None], -torch.inf)
             if a.open_all:
                 opened = (cnt > 0.5)[None].expand(Qn, -1).clone()
@@ -212,6 +217,7 @@ def main():
     ap.add_argument("--metric", action="store_true")
     ap.add_argument("--metric-layers", help="comma list: apply the metric only to these layers")
     ap.add_argument("--reps", type=int, default=0, help="route also by N representative members per region")
+    ap.add_argument("--rerank", type=int, default=0, help="with --reps: check only the best rerank * route_count regions")
     ap.add_argument("--pos-kl", action="store_true", help="report how the KL is spread over positions")
     ap.add_argument("--attn-err", action="store_true", help="also report the per-layer attention error against dense")
     ap.add_argument("--summary-init", help="lod_adapt.py --out file to start the summary weights from")

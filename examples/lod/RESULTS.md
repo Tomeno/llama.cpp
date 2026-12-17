@@ -744,3 +744,12 @@ Qwen3.5-0.8B prompt path (llama-lod-kld, -b 2048, first ~39K tokens of chat0 / c
 | prefill_route=64 | 0.00134 | 0.00149 | 7013 |
 
 On the 0.8B at 32K the LoD prompt path is slower than dense flash attention in all settings; at this depth its attention is cheap.
+
+Routing recall (Qwen3.5-0.8B, 4 held-out chats). A routing score trained for heavy-key recall from per-region statistics (lod_adapt.py `--route-target recall`, plus a max member key norm feature) does not help: heavy recall 0.9811 -> 0.9817 at route_count=32, and a rank-16 query transform overfits (0.9704). Two-stage routing does: score all regions as now, then rescore only the best m x route_count by max(base, best of 8 representative members) (lod_route.py `--rerank`, lod_e2e.py `--rerank`).
+
+| routing | heavy recall rc16 | heavy recall rc32 | KL rc32 | KL rc64 |
+|---|---|---|---|---|
+| base | 0.938 | 0.971 | 0.00283 | 0.00157 |
+| 8 reps, best 2 x rc | 0.958 | 0.983 | 0.00244 | - |
+| 8 reps, best 4 x rc | 0.969 | 0.988 | 0.00226 | 0.00133 |
+| 8 reps, all regions | 0.977 | 0.991 | 0.00220 | 0.00131 |

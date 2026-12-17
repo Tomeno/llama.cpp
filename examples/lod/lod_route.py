@@ -66,12 +66,14 @@ def main():
     ap.add_argument("--q-stride", type=int, default=4)
     ap.add_argument("--heavy", type=float, default=0.01)
     ap.add_argument("--reps", default="2,4,8")
+    ap.add_argument("--rerank", default="", help="comma list of m: rescore only the best m * route_count regions with representatives")
     a = ap.parse_args()
     dev = "cuda"
     P = replay_params(a)
     layers = [int(x) for x in a.layers.split(",")]
     reps = [int(x) for x in a.reps.split(",")] if a.reps else []
-    names = ["base", "bound"] + [f"rep{n}" for n in reps] + ["oracle-max", "oracle-mass"]
+    rr = [int(x) for x in a.rerank.split(",")] if a.rerank else []
+    names = ["base", "bound"] + [f"rep{n}" for n in reps] + [f"rr{n}x{m}" for n in reps for m in rr] + ["oracle-max", "oracle-mass"]
     acc = {n: [0.0, 0.0, 0, 0, 0.0] for n in names}   # heavy mass in opened, heavy mass, max hits, max n, opened sum
     per_layer = {}
     for dname in a.dumps:
@@ -119,6 +121,10 @@ def main():
                     rl = s * torch.einsum("bgd,rnd->bgrn", q, rk).masked_fill((rep < 0)[None, None], -torch.inf)
                     # a representative stands for a lone key: compare its logit with the base score's scale
                     scores[f"rep{n_rep}"] = torch.maximum(base, rl.amax(-1))
+                    # two stages: only the best rerank * route_count regions by the base score get the representative check
+                    for m in rr:
+                        cand = torch.zeros_like(base, dtype=torch.bool).scatter_(2, base.masked_fill(~nz[None, None], -torch.inf).topk(min(m * a.route_count, h.R), -1).indices, True)
+                        scores[f"rr{n_rep}x{m}"] = scores[f"rep{n_rep}"].masked_fill(~cand, -torch.inf)
                 for name, sc in scores.items():
                     sc = sc.masked_fill(~nz[None, None], -torch.inf)
                     top = sc.topk(min(a.route_count, h.R), -1).indices

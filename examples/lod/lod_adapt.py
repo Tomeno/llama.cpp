@@ -100,7 +100,13 @@ def prepare(P, a, dump: Path, il: int, dev):
         idx = it.own.clamp_min(0)[None, None].expand(lg.shape[0], g, -1)
         mass = torch.zeros(lg.shape[0], g, h.R, device=dev).scatter_add_(2, idx, (la - ma).exp())
         it.lmass = (mass.log() + ma).masked_fill(~it.nz[None, None], -torch.inf)
-        del lg, la, mass, idx
+        it.lmax = torch.full((lg.shape[0], g, h.R), -torch.inf, device=dev).scatter_reduce_(2, idx, la, "amax", include_self=True)
+        # dense weight of heavy archived keys (> heavy) per region: the routing recall target
+        w = torch.softmax(lg.masked_fill(~it.causal[:, None], -torch.inf), -1).masked_fill(~it.arch_m[None, None], 0)
+        it.hm = torch.zeros(lg.shape[0], g, h.R, device=dev).scatter_add_(2, idx, w * (w > a.heavy))
+        kn = it.K.norm(dim=-1).masked_fill(~it.arch_m, 0)
+        it.knmax = torch.zeros(h.R, device=dev).scatter_reduce_(0, it.own.clamp_min(0), kn, "amax", include_self=True)
+        del lg, la, mass, idx, w
         it.K, it.V = it.K.cpu().pin_memory(), it.V.cpu().pin_memory()  # only fix_routing reads them
         items.append(it)
     return items
@@ -110,7 +116,7 @@ class RouteAd(torch.nn.Module):
     def __init__(self, dk, gamma, rank):
         super().__init__()
         self.rg = torch.nn.Parameter(torch.full((dk,), gamma))
-        self.c = torch.nn.Parameter(torch.ones(4))
+        self.c = torch.nn.Parameter(torch.tensor([1.0, 1.0, 1.0, 1.0, 0.0]))
         self.kappa = torch.nn.Parameter(torch.tensor(math.log(math.exp(0.5) - 1)))  # softplus -> 0.5
         self.rank = rank
         if rank > 0:
@@ -126,6 +132,8 @@ class RouteAd(torch.nn.Module):
         kap = torch.nn.functional.softplus(self.kappa)
         sc = self.c[0] * d + self.c[1] * it.cnt.clamp_min(1).log()[None, None] + self.c[2] * corr + \
             self.c[3] * torch.log(corr.clamp_min(0) + kap)
+        # upper bound of any member logit: |q| * max member |k|
+        sc = sc + self.c[4] * s * q.norm(dim=-1, keepdim=True) * it.knmax[None, None]
         return sc.masked_fill(~it.nz[None, None], -torch.inf)
 
 
@@ -142,9 +150,16 @@ class SumAd(torch.nn.Module):
         return s * torch.einsum("bgd,rd->bgr", q, it.mean) + self.lnw * it.cnt.clamp_min(1).log()[None, None] + corr
 
 
-def route_loss(rt, it):
-    p = torch.softmax(it.lmass, -1)
-    lq = torch.log_softmax(rt.score(it), -1)
+def route_loss(rt, it, target="mass", k=16):
+    sc = rt.score(it)
+    if target == "recall":
+        # push regions with heavy keys above the k-th best region without them
+        pos = it.hm > 0
+        thr = sc.masked_fill(pos, -torch.inf).topk(k, dim=-1).values[..., -1:]
+        l = (it.hm * torch.nn.functional.softplus(thr + 1.0 - sc).masked_fill(~pos, 0)).sum(-1)
+        return (l / it.hm.sum(-1).clamp_min(1e-6)).mean()
+    p = torch.softmax(it.lmax if target == "max" else it.lmass, -1)
+    lq = torch.log_softmax(sc, -1)
     return -(p * lq.masked_fill(~it.nz[None, None], 0)).sum(-1).mean()
 
 
@@ -165,6 +180,7 @@ def fix_routing(rt, it, a):
         it.me, it.se, it.ae = me.squeeze(-1), w.sum(-1), torch.einsum("bgt,td->bgd", w, Vd)
         del Kd, Vd, lg, w
         it.n_open = float(op.sum(1).float().mean())
+        it.recall = float((it.hm * op[:, None]).sum() / it.hm.sum().clamp_min(1e-9))
 
 
 def out_err(sa, it):
@@ -191,6 +207,8 @@ def main():
     ap.add_argument("--lr", type=float, default=3e-3)
     ap.add_argument("--metric", choices=["none", "diag", "full"], default="none", help="assign keys under M^(pow/2), M = E[q q^T]")
     ap.add_argument("--metric-pow", type=float, default=1.0)
+    ap.add_argument("--route-target", choices=["mass", "max", "recall"], default="mass")
+    ap.add_argument("--heavy", type=float, default=0.01, help="dense weight above which a key counts as heavy")
     ap.add_argument("--out")
     ap.add_argument("--device", default="cuda")
     a = ap.parse_args()
@@ -249,7 +267,8 @@ def main():
             if split == "eval":
                 msg.append("per layer " + " ".join(f"{k}:{float(torch.cat(v).mean()):.4f}" for k, v in per.items()))
         no = np.mean([it.n_open for it in data["eval"]])
-        print(f"{tag:8s} " + "  ".join(msg) + f"  opened {no:.1f}", flush=True)
+        rc = np.mean([it.recall for it in data["eval"]])
+        print(f"{tag:8s} " + "  ".join(msg) + f"  opened {no:.1f}  heavy recall {rc:.4f}", flush=True)
 
     report("base", False, False)
     if "route" in stages:
@@ -258,14 +277,14 @@ def main():
             opt.zero_grad()
             tot = 0.0
             for it in data["train"]:
-                loss = route_loss(rts[(it.layer, it.kvh)], it)
+                loss = route_loss(rts[(it.layer, it.kvh)], it, a.route_target, a.route_count)
                 loss.backward()
                 tot += loss.item()
             opt.step()
             if step % 50 == 0 or step == a.steps:
                 with torch.no_grad():
-                    ev = np.mean([route_loss(rts[(it.layer, it.kvh)], it).item() for it in data["eval"]])
-                    ev0 = np.mean([route_loss(base_rt, it).item() for it in data["eval"]])
+                    ev = np.mean([route_loss(rts[(it.layer, it.kvh)], it, a.route_target, a.route_count).item() for it in data["eval"]])
+                    ev0 = np.mean([route_loss(base_rt, it, a.route_target, a.route_count).item() for it in data["eval"]])
                 print(f"route step {step:4d} train ce {tot / len(data['train']):.4f} eval ce {ev:.4f} (base {ev0:.4f})", flush=True)
         report("route", True, False)
     use_rt = "route" in stages
