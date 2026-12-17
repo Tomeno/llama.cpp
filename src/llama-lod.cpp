@@ -92,18 +92,19 @@ bool llama_lod_params::parse(const std::string & spec, std::string & err) {
                     layers.push_back({ a, b });
                 }
             }
-            else if (key == "rc_layers") {
-                rc_layers.clear();
+            else if (key == "rc_layers" || key == "pr_layers") {
+                auto & dst = key == "rc_layers" ? rc_layers : pr_layers;
+                dst.clear();
                 std::stringstream ls(val);
                 std::string r;
                 while (std::getline(ls, r, ':')) {
                     const auto slash = r.find('/');
-                    if (slash == std::string::npos) { err = "rc_layers: expected a-b/N"; return false; }
+                    if (slash == std::string::npos) { err = key + ": expected a-b/N"; return false; }
                     const std::string range = r.substr(0, slash);
                     const auto dash = range.find('-');
                     const int a = std::stoi(range.substr(0, dash));
                     const int b = dash == std::string::npos ? a : std::stoi(range.substr(dash + 1));
-                    rc_layers.push_back({ a, b, std::stoi(r.substr(slash + 1)) });
+                    dst.push_back({ a, b, std::stoi(r.substr(slash + 1)) });
                 }
             }
             else if (key == "kv") {
@@ -162,6 +163,12 @@ std::string llama_lod_params::to_string() const {
         os << ",rc_layers=";
         for (size_t i = 0; i < rc_layers.size(); ++i) {
             os << (i ? ":" : "") << rc_layers[i].a << "-" << rc_layers[i].b << "/" << rc_layers[i].rc;
+        }
+    }
+    if (!pr_layers.empty()) {
+        os << ",pr_layers=";
+        for (size_t i = 0; i < pr_layers.size(); ++i) {
+            os << (i ? ":" : "") << pr_layers[i].a << "-" << pr_layers[i].b << "/" << pr_layers[i].rc;
         }
     }
     if (!layers.empty()) {
@@ -2272,7 +2279,7 @@ ggml_tensor * llama_lod::build_attn_gpu(ggml_context * ctx, ggml_tensor * q, ggm
     // decode with group_union: the op scores the regions itself from the tables (cv goes to the partial slots)
     const bool scores = n_q == 1 && params.group_union && dk == dv && dk <= 128 && (n_split + 1) * (dv + 2) >= R_max;
     // prompt: the op routes from the tables and adds the closed summaries itself (no score tensors)
-    const int  rc_p = n_q >= 16 && params.prefill_route > 0 ? params.prefill_route : params.route_count_of(il);
+    const int  rc_p = n_q >= 16 && params.prefill_route > 0 ? params.prefill_route_of(il) : params.route_count_of(il);
     const bool psum = n_q >= 16 && params.tile && (params.group_union || n_g == 1) && params.summary != 1 &&
                       dk == dv && dk % 16 == 0 && dk <= 256 && rc_p <= 32 && std::getenv("LOD_NO_PSUM") == nullptr;
     ggml_tensor * c  = G.kc;

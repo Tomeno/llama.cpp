@@ -3995,7 +3995,8 @@ static void lod_attn_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, 
     int  QM  = D <= 128 ? lod_mq() : 16;
     size_t ms = lod_mtile_smem<D, TK, TV>(G, QM, raw, p.R_max);
     constexpr size_t ms_max = 99*1024 - LOD_MT_STATIC;
-    if (QM == 32 && (G*2*WARP_SIZE > LOD_M32_NT || ms > ms_max)) {
+    const bool psel_big = (p.flags & LOD_F_PSUM) && lod_psel_smem<D>(G, 32, p.route_count) > 99*1024;
+    if (QM == 32 && (G*2*WARP_SIZE > LOD_M32_NT || ms > ms_max || psel_big)) {
         QM = 16;
         ms = lod_mtile_smem<D, TK, TV>(G, QM, raw, p.R_max);
     }

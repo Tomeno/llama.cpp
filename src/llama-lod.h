@@ -105,6 +105,16 @@ struct llama_lod_params {
         }
         return route_count;
     }
+    // per-layer prefill_route overrides, same syntax as rc_layers
+    std::vector<rc_range> pr_layers;
+    int prefill_route_of(int il) const {
+        for (const auto & r : pr_layers) {
+            if (il >= r.a && il <= r.b) {
+                return r.rc;
+            }
+        }
+        return prefill_route;
+    }
 
     // parse "key=value,key=value"; returns false and sets err on failure
     bool parse(const std::string & spec, std::string & err);
