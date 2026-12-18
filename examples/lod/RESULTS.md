@@ -867,3 +867,94 @@ llama-bench tg decodes random tokens; with kv=host it showed tg64 21-25 t/s at 6
 With the VRAM cache, decode matches the all-VRAM speed after the first refresh. The exact kernel at 64K (nsys, per layer and token): VRAM 83 us, host without cache 440 us. First cache refresh after 4 tokens instead of 16 (then doubling up to cache_every): first window 27.0 -> 29.0 t/s; after every token 28.8.
 
 128K (132K prompt), cache=3000: 26.9 t/s over 640, windows 23.8-28.2. cache=4500 and 6000 do not fit next to the 1.9 GB prompt compute buffer.
+
+## Accuracy by domain, assistant tokens (2026-12-18)
+
+Prompt path, `LLAMA_LOD=1` vs dense, q8_0 KV, `-c 20480`, positions 8192.. scored (`--no-escape`: llama-tokenize and `-f` unescape `\'` otherwise). Texts (`runs/lod/acc/render_eval.py`, chat template of each model): agent sessions (DeepSeek-V4 and GLM-5.2 pi sessions, tool calls and results), UltraChat chats chained to 100-150K characters, wikitext. Assistant tokens: from `<|im_start|>assistant\n` through `<|im_end|>` (`score_asst.py` on the `LOD_KLD_DUMP` per-position KL).
+
+| model | text | assistant KL mean | median | top1 | other tokens KL mean |
+|---|---|---|---|---|---|
+| 0.8B | agent DeepSeek x4 | 0.0005-0.0021 | 0.000004-0.00066 | 98.3-99.5% | 0.0016-0.0025 |
+| 0.8B | agent GLM x2 | 0.0010-0.0014 | 0.00004-0.0005 | 98.6-99.1% | 0.0006-0.0010 |
+| 0.8B | chat x4 | 0.0011-0.0012 | 0.0007-0.0008 | 97.9-98.6% | 0.0014-0.0019 |
+| 0.8B | wikitext x2 (all tokens) | 0.0017-0.0021 | 0.0010-0.0011 | 97.8% | |
+| Nanbeige | agent DeepSeek x4 | 0.0010-0.0032 | 0.000001-0.0006 | 98.1-99.4% | 0.16-0.49 |
+| Nanbeige | agent GLM x2 | 0.0020 | 0.00002-0.00004 | 98.6-98.9% | 0.11-0.23 |
+| Nanbeige | chat x4 | 0.0032-0.0040 | 0.0016-0.0023 | 97.3-97.9% | 0.015-0.034 |
+| Nanbeige | wikitext x2 (all tokens) | 0.19-0.34 | 0.006-0.007 | 88.7-90.6% | |
+
+Nanbeige's large KL is on text it would not write (tool results, user turns, wikitext); on its own replies LoD is as close to dense as on the 0.8B.
+
+## Open traces: which archived keys are read (2026-12-18)
+
+`open_trace=FILE` counts, per key and KV head, the queries that read the key exactly (prompt and decode kernels); `examples/lod/lod_open_trace.py` reports pages (16 members of a region in member order).
+
+- 0.8B, 16K prompts of five domains + 1024 decoded tokens: 3-7% of keys are never opened in the prompt; a decoded token reads about 8% of the pages, 1024 tokens touch 75%. Prompt counts predict decode reads poorly (the 50% of pages least opened in the prompt get 36-59% of decode reads).
+- Nanbeige, 92K agent prompt, kv=host cache=3000 + 1024 decoded tokens: 56% of pages are not read in 1024 tokens; 90% of reads land in 17.8% of keys; the newest 20% of keys get 59% of reads, the oldest 40% get 10%.
+
+About 89K page reads per token (41 layers x 8 heads x ~270), ~9K of them in the oldest 40% of keys: SSD eviction does not fit (a cold read every token), a lower-precision RAM tier for old keys does.
+
+## KV cache types with LoD (2026-12-18)
+
+`lod-kld` with `LOD_KLD_CTK`/`LOD_KLD_CTV` (cache types of the LoD context; the dense reference stays q8_0). KL mean over all scored tokens, one text per domain:
+
+| model | KV | agent | chat | wikitext | docqa |
+|---|---|---|---|---|---|
+| 0.8B | dense q5_1 | 0.0020 | 0.0026 | 0.0026 | 0.0031 |
+| 0.8B | dense q5_0 | 0.0023 | 0.0030 | 0.0031 | 0.0037 |
+| 0.8B | dense q4_1 | 0.0062 | 0.0078 | 0.0083 | 0.0097 |
+| 0.8B | dense q4_0 | 0.0074 | 0.0095 | 0.0100 | 0.0118 |
+| 0.8B | LoD q8_0 | 0.0022 | 0.0013 | 0.0017 | 0.0025 |
+| 0.8B | LoD q5_1 | 0.0034 | 0.0031 | 0.0035 | 0.0048 |
+| 0.8B | LoD q5_0 | 0.0042 | 0.0034 | 0.0041 | 0.0056 |
+| 0.8B | LoD q4_1 | 0.0076 | 0.0087 | 0.0092 | 0.0113 |
+| 0.8B | LoD q4_0 | 0.0089 | 0.0097 | 0.0108 | 0.0132 |
+| 0.8B | LoD iq4_nl | 0.0075 | 0.0087 | | 0.0135 |
+| Nanbeige | dense q5_1 | 0.0149 | 0.0123 | 0.255 | 0.323 |
+| Nanbeige | dense q5_0 | 0.0175 | 0.0145 | 0.284 | 0.355 |
+| Nanbeige | dense q4_1 | 0.0329 | 0.0407 | 0.442 | 0.578 |
+| Nanbeige | dense q4_0 | 0.0349 | 0.0493 | 0.478 | 0.625 |
+| Nanbeige | LoD q8_0 | 0.0107 | 0.0076 | 0.192 | 0.252 |
+| Nanbeige | LoD q5_1 | 0.0178 | 0.0129 | 0.254 | 0.348 |
+| Nanbeige | LoD q5_0 | 0.0152 | 0.0143 | 0.292 | 0.377 |
+| Nanbeige | LoD q4_1 | 0.0344 | 0.0300 | 0.396 | 0.526 |
+| Nanbeige | LoD q4_0 | 0.0335 | 0.0407 | 0.440 | 0.555 |
+| Nanbeige | LoD iq4_nl | 0.0300 | 0.0287 | 0.402 | 0.521 |
+
+4-bit KV costs 3-5x the LoD error. On Nanbeige, LoD at q8_0 is closer to dense than dense at q5_x, and LoD adds about nothing on top of a quantized cache.
+
+## Page-relative KV quantization and region-stat compression, offline (2026-12-18)
+
+`runs/lod/acc/quant_sweep.py` on the 0.8B dump of a 59K chat (6 attention layers, 128 queries from the last 2048 positions, Hadamard-rotated like llama.cpp) with the real LoD regions of the same text (`open_trace`). Error: dense attention output |o_q - o| / |o|. Only keys in full LoD pages (16 members) are coded; the others (62% of keys are in full pages at 59K: partial pages and the recent tail) stay q8_0 in every row, so bits/value counts them at 8.5.
+
+| scheme | bits/value | error |
+|---|---|---|
+| q8_0 | 8.50 | 0.0031 |
+| q5_1 / q5_0 | 6.95 / 6.64 | 0.0057 / 0.0062 |
+| q4_1 / q4_0 | 6.33 / 6.02 | 0.0095 / 0.0101 |
+| 3-bit block-32 | 5.40 | 0.0193 |
+| q4_0 levels fitted per layer (Lloyd) | 6.02 | 0.0122 |
+| transform coding (KLT, bits by variance, score-weighted for K), 4 / 3 bits | 5.71 / 5.09 | 0.080 / 0.091 |
+| minus block-of-16-positions mean (f16), q4_0 | 6.64 | 0.0074 |
+| minus k-means-16 mean (f16), q4_0 | 6.64 | 0.0068 |
+| minus LoD page mean (f16), q4_0 | 6.64 | 0.0070 |
+| minus LoD page mean (q8_0), q4_0 / 3-bit / 2-bit | 6.35 / 5.73 / 5.11 | 0.0070 / 0.0121 / 0.0235 |
+| minus LoD page mean (q8_0), per-page per-dimension scale, 4 / 3 bits | 6.66 / 6.04 | 0.0067 / 0.0121 |
+| minus LoD page mean (q8_0), transform coding 4 / 3 / 2 bits | 6.04 / 5.42 / 4.80 | 0.0086 / 0.0132 / 0.0214 |
+
+Subtracting a local mean saves about 0.3-0.5 bits per value at the same error, and the grouping hardly matters (consecutive positions do almost as well as LoD pages: the gain is the removed channel offset). Transform coding is the best below 4 bits but only with the mean removed (heavy tails otherwise). No quantizer change gets 3-bit keys near q4_0. Not worth a kernel yet.
+
+Region statistics (stats part of the same script): LoD-like attention (top-64 regions exact by summary logit, gamma 0.75, the rest from summaries) with compressed statistics vs fp32 sums. LoD's own error vs dense here is 0.0153.
+
+| statistics | bytes/region (dk=256) | added error |
+|---|---|---|
+| fp32 sums (key, squared key, value) | 3072 | 0 |
+| f16 mean, variance, value mean | 1536 | 0.00001 |
+| same, f16 running means (Welford, members in order) | 1536 | 0.00003 |
+| bf16 | 1536 | 0.00009 |
+| q8_0 means + f16 variance | 1056 | 0.00024 |
+| q8_0 means + 8-bit log variance | 800 | 0.00026 |
+| q8_0 means + 4-bit log variance | 672 | 0.0026 |
+| q8_0 means, no variance | 544 | 0.0111 |
+
+Implemented the f16 row: the host keeps per region the mean key, key variance and mean value in f16 (Welford update; was fp32 sums of keys, squared keys and values), and the same for the last page of a paged region. KL vs the fp32 build: prompt path 0.8B chat 0.001281 / 0.001295, Nanbeige chat 0.007969 / 0.007647, Nanbeige kv=host 0.007823 / 0.008339; decode (0.8B, 4 texts) 0.000470 / 0.000438, 0.000416 / 0.000441, 0.000453 / 0.000481, 0.000471 / 0.000472 (noise). Nanbeige 128K, kv=host, cache=1500: peak RSS 18.6 -> 17.1 GB, pp 641 / 666, tg 23.3 / 22.1 t/s. At 256K the region state goes from about 4.1 to 2.1 GB.

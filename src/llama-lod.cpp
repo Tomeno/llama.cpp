@@ -199,15 +199,15 @@ namespace {
 #define LOD_DYN  32 // ints of a layer's dyn
 
 struct lod_head {
-    std::vector<float>   ksum;    // [R, dk]
-    std::vector<float>   ksq;     // [R, dk] sums of squared keys
-    std::vector<float>   kvar;    // [R, dk] per-dimension key variance, refreshed after each update (CPU path only)
-    std::vector<float>   vsum;    // [R, dv]
+    std::vector<ggml_fp16_t> kmu; // [R, dk] mean key
+    std::vector<ggml_fp16_t> kvr; // [R, dk] per-dimension key variance
+    std::vector<ggml_fp16_t> vmu; // [R, dv] mean value
+    std::vector<float>   kvar;    // [R, dk] float copy of kvr, refreshed after each update (CPU path only)
     std::vector<float>   count;   // [R]
     std::vector<std::vector<int32_t>> members; // region -> positions
 
     // pages: a region with more than LOD_PAGE members is split, in member order, into pages of LOD_PAGE members
-    std::vector<float> lk, lq, lv;              // [R, dk/dk/dv] sums of the last page of a paged region
+    std::vector<ggml_fp16_t> lk, lq, lv;        // [R, dk/dk/dv] mean key, key variance, mean value of the last page of a paged region
     std::vector<std::vector<int32_t>> pages;    // region -> page ids (empty: one page, or no room in the page table)
     std::vector<char> nopage;                   // the page table was full when the region needed a page
     int32_t n_pages = 0;
@@ -216,20 +216,43 @@ struct lod_head {
     int n_regions() const { return (int) count.size(); }
 };
 
-// mean key, mean value, key variance of n keys from their sums
-static void lod_page_row(const float * ks, const float * kq, const float * vs, float n, int dk, int dv, std::vector<float> & out) {
+// add a key and value to f16 mean / variance / mean rows (Welford); n: count after the add (n = 1 resets the rows)
+static void lod_moments_add(ggml_fp16_t * mu, ggml_fp16_t * var, ggml_fp16_t * vm, const float * k, const float * v, float n, int dk, int dv) {
+    const float w = 1.0f / n;
+    for (int d = 0; d < dk; ++d) {
+        const float m0 = ggml_fp16_to_fp32(mu[d]);
+        const float m1 = m0 + (k[d] - m0) * w;
+        const float s  = ggml_fp16_to_fp32(var[d]);
+        mu[d]  = ggml_fp32_to_fp16(m1);
+        var[d] = ggml_fp32_to_fp16(std::min(std::max(0.0f, s + ((k[d] - m0) * (k[d] - m1) - s) * w), 65504.0f));
+    }
+    for (int d = 0; d < dv; ++d) {
+        const float m0 = ggml_fp16_to_fp32(vm[d]);
+        vm[d] = ggml_fp32_to_fp16(m0 + (v[d] - m0) * w);
+    }
+}
+
+// f16 mean / variance / mean rows of n keys and values from their sums
+static void lod_moments_set(ggml_fp16_t * mu, ggml_fp16_t * var, ggml_fp16_t * vm, const float * ks, const float * kq, const float * vs, float n, int dk, int dv) {
+    const float inv = n > 0.0f ? 1.0f / n : 0.0f;
+    for (int d = 0; d < dk; ++d) {
+        const float m = ks[d] * inv;
+        mu[d]  = ggml_fp32_to_fp16(m);
+        var[d] = ggml_fp32_to_fp16(std::min(std::max(0.0f, kq[d] * inv - m * m), 65504.0f));
+    }
+    for (int d = 0; d < dv; ++d) {
+        vm[d] = ggml_fp32_to_fp16(vs[d] * inv);
+    }
+}
+
+// page table row: mean key, mean value, key variance
+static void lod_page_row(const ggml_fp16_t * mu, const ggml_fp16_t * var, const ggml_fp16_t * vm, int dk, int dv, std::vector<float> & out) {
     const size_t o = out.size();
     out.resize(o + 2 * dk + dv);
     float * x = out.data() + o;
-    const float inv = 1.0f / n;
-    for (int d = 0; d < dk; ++d) {
-        const float mu = ks[d] * inv;
-        x[d] = mu;
-        x[dk + dv + d] = std::max(0.0f, kq[d] * inv - mu * mu);
-    }
-    for (int d = 0; d < dv; ++d) {
-        x[dk + d] = vs[d] * inv;
-    }
+    ggml_fp16_to_fp32_row(mu, x, dk);
+    ggml_fp16_to_fp32_row(vm, x + dk, dv);
+    ggml_fp16_to_fp32_row(var, x + dk + dv, dk);
 }
 
 struct lod_layer {
@@ -713,11 +736,11 @@ static void append_state(const llama_lod_params & P, int dk, int dv, lod_head & 
                          std::vector<int32_t> * dirty = nullptr, int32_t p_max = 0,
                          std::vector<int32_t> * pdirty = nullptr, std::vector<float> * prows = nullptr,
                          const std::function<void(int64_t, float *, float *)> * old_kv = nullptr) {
-    // sums of the last page of a region (key, squared key, value): kept in h.lk/lq/lv, or with old_kv rebuilt from
-    // the page's members when the update first touches the region (old_kv reads positions before p0)
-    std::unordered_map<int, std::vector<float>> lsum;
+    // moments of the last page of a region (mean key, key variance, mean value): kept in h.lk/lq/lv, or with old_kv
+    // rebuilt from the page's members when the update first touches the region (old_kv reads positions before p0)
+    std::unordered_map<int, std::vector<ggml_fp16_t>> lsum;
     std::vector<float> kt(dk), vt(dv);
-    auto last = [&](int r) -> float * {
+    auto last = [&](int r) -> ggml_fp16_t * {
         if (!old_kv) {
             return nullptr;
         }
@@ -740,22 +763,25 @@ static void append_state(const llama_lod_params & P, int dk, int dv, lod_head & 
             for (int d = 0; d < dk; ++d) { x[d] += k[d]; x[dk + d] += k[d] * k[d]; }
             for (int d = 0; d < dv; ++d) { x[2 * dk + d] += v[d]; }
         }
-        return lsum.emplace(r, std::move(x)).first->second.data();
+        std::vector<ggml_fp16_t> m((size_t) 2 * dk + dv);
+        const float n = (float) (mem.size() - (h.pages[r].size() - 1) * LOD_PAGE);
+        lod_moments_set(m.data(), m.data() + dk, m.data() + 2 * dk, x.data(), x.data() + dk, x.data() + 2 * dk, n, dk, dv);
+        return lsum.emplace(r, std::move(m)).first->second.data();
     };
-    auto lk = [&](int r) { float * x = last(r); return x ? x : h.lk.data() + (size_t) r * dk; };
-    auto lq = [&](int r) { float * x = last(r); return x ? x + dk : h.lq.data() + (size_t) r * dk; };
-    auto lv = [&](int r) { float * x = last(r); return x ? x + 2 * dk : h.lv.data() + (size_t) r * dv; };
+    auto lk = [&](int r) { ggml_fp16_t * x = last(r); return x ? x : h.lk.data() + (size_t) r * dk; };
+    auto lq = [&](int r) { ggml_fp16_t * x = last(r); return x ? x + dk : h.lq.data() + (size_t) r * dk; };
+    auto lv = [&](int r) { ggml_fp16_t * x = last(r); return x ? x + 2 * dk : h.lv.data() + (size_t) r * dv; };
     auto new_region = [&](int64_t p) {
         if (dirty) {
             dirty->push_back(h.n_regions());
         }
         // reserve for r_cap regions (pages are only touched when used), else grow by 1/4: doubling leaves up to
         // half of these large arrays unused
-        if (h.ksum.size() + dk > h.ksum.capacity()) {
+        if (h.kmu.size() + dk > h.kmu.capacity()) {
             const size_t n = (size_t) h.r_cap > h.count.size() ? (size_t) h.r_cap : h.count.size() + h.count.size() / 4 + 64;
-            h.ksum.reserve(n * dk);
-            h.ksq.reserve(n * dk);
-            h.vsum.reserve(n * dv);
+            h.kmu.reserve(n * dk);
+            h.kvr.reserve(n * dk);
+            h.vmu.reserve(n * dv);
             if (p_max > 0 && !old_kv) {
                 h.lk.reserve(n * dk);
                 h.lq.reserve(n * dk);
@@ -763,19 +789,21 @@ static void append_state(const llama_lod_params & P, int dk, int dv, lod_head & 
             }
         }
         const float * k = key(p);
-        h.ksum.insert(h.ksum.end(), k, k + dk);
-        for (int d = 0; d < dk; ++d) {
-            h.ksq.push_back(k[d] * k[d]);
-        }
         const float * v = val(p);
-        h.vsum.insert(h.vsum.end(), v, v + dv);
+        for (int d = 0; d < dk; ++d) {
+            h.kmu.push_back(ggml_fp32_to_fp16(k[d]));
+            h.kvr.push_back(ggml_fp32_to_fp16(0.0f));
+        }
+        for (int d = 0; d < dv; ++d) {
+            h.vmu.push_back(ggml_fp32_to_fp16(v[d]));
+        }
         h.count.push_back(1.0f);
         h.members.push_back({ (int32_t) p });
         if (p_max > 0) {
             if (!old_kv) {
-                h.lk.resize(h.ksum.size(), 0.0f);
-                h.lq.resize(h.ksum.size(), 0.0f);
-                h.lv.resize(h.vsum.size(), 0.0f);
+                h.lk.resize(h.kmu.size());
+                h.lq.resize(h.kmu.size());
+                h.lv.resize(h.vmu.size());
             }
             h.pages.emplace_back();
             h.nopage.push_back(0);
@@ -812,25 +840,22 @@ static void append_state(const llama_lod_params & P, int dk, int dv, lod_head & 
     }
     const int R0 = h.n_regions();
     // best existing region of every new key (hint: computed on the GPU, see llama_lod::update_gpu)
-    // the direction of region r is ksum_r / rms(ksum_r)
+    // the direction of region r is mean_r / rms(mean_r)
     std::vector<float> best0(n);
     std::vector<int>   arg0(n);
+    std::vector<float> ks(dk);
     if (hint) {
-        std::vector<float> irms(R0, -1.0f);
         for (int64_t i = 0; i < n; ++i) {
             const int r = std::min(std::max(0, (int) hint[i * hint_stride]), R0 - 1);
-            const float * ks = h.ksum.data() + (size_t) r * dk;
-            if (irms[r] < 0.0f) {
-                irms[r] = 1.0f / rms(ks, dk);
-            }
-            best0[i] = fast_dot(dir.data() + i * dk, ks, dk) * irms[r] / dk;
+            ggml_fp16_to_fp32_row(h.kmu.data() + (size_t) r * dk, ks.data(), dk);
+            best0[i] = fast_dot(dir.data() + i * dk, ks.data(), dk) / rms(ks.data(), dk) / dk;
             arg0[i]  = r;
         }
     } else {
         std::vector<float> cdir((size_t) R0 * dk);
         for (int r = 0; r < R0; ++r) {
-            const float * ks = h.ksum.data() + (size_t) r * dk;
-            const float inv = 1.0f / rms(ks, dk);
+            ggml_fp16_to_fp32_row(h.kmu.data() + (size_t) r * dk, ks.data(), dk);
+            const float inv = 1.0f / rms(ks.data(), dk);
             for (int d = 0; d < dk; ++d) {
                 cdir[(size_t) r * dk + d] = ks[d] * inv;
             }
@@ -922,35 +947,21 @@ static void append_state(const llama_lod_params & P, int dk, int dv, lod_head & 
                     // the first page is the region so far
                     pg.push_back(h.n_pages++);
                     pdirty->push_back(pg.back());
-                    lod_page_row(h.ksum.data() + (size_t) r * dk, h.ksq.data() + (size_t) r * dk, h.vsum.data() + (size_t) r * dv,
-                                 h.count[r], dk, dv, *prows);
+                    lod_page_row(h.kmu.data() + (size_t) r * dk, h.kvr.data() + (size_t) r * dk, h.vmu.data() + (size_t) r * dv, dk, dv, *prows);
                 } else {
                     // the last page is full
                     pdirty->push_back(pg.back());
-                    lod_page_row(lk(r), lq(r), lv(r), (float) LOD_PAGE, dk, dv, *prows);
+                    lod_page_row(lk(r), lq(r), lv(r), dk, dv, *prows);
                 }
-                // the new page is empty (a rebuilt page now starts at member m)
-                if (need == 1 || !old_kv) {
-                    std::fill_n(lk(r), dk, 0.0f);
-                    std::fill_n(lq(r), dk, 0.0f);
-                    std::fill_n(lv(r), dv, 0.0f);
-                }
+                // the new page starts with this key (count 1 below resets its moments)
                 pg.push_back(h.n_pages++);
             }
             if (!pg.empty()) {
-                float * a = lk(r);
-                float * b = lq(r);
-                float * c = lv(r);
-                for (int d = 0; d < dk; ++d) { a[d] += k[d]; b[d] += k[d] * k[d]; }
-                for (int d = 0; d < dv; ++d) { c[d] += v[d]; }
+                lod_moments_add(lk(r), lq(r), lv(r), k, v, (float) (m - (pg.size() - 1) * LOD_PAGE + 1), dk, dv);
                 plast.push_back(r);
             }
         }
-        float * ks = h.ksum.data() + (size_t) r * dk;
-        float * kq = h.ksq.data()  + (size_t) r * dk;
-        float * vs = h.vsum.data() + (size_t) r * dv;
-        for (int d = 0; d < dk; ++d) { ks[d] += k[d]; kq[d] += k[d] * k[d]; }
-        for (int d = 0; d < dv; ++d) { vs[d] += v[d]; }
+        lod_moments_add(h.kmu.data() + (size_t) r * dk, h.kvr.data() + (size_t) r * dk, h.vmu.data() + (size_t) r * dv, k, v, h.count[r] + 1.0f, dk, dv);
         h.count[r] += 1.0f;
         h.members[r].push_back((int32_t) (p0 + i));
         if (dirty) {
@@ -967,22 +978,15 @@ static void append_state(const llama_lod_params & P, int dk, int dv, lod_head & 
         if (h.pages[r].empty()) {
             continue;
         }
-        const size_t m = h.members[r].size();
         pdirty->push_back(h.pages[r].back());
-        lod_page_row(lk(r), lq(r), lv(r), (float) (m - (h.pages[r].size() - 1) * LOD_PAGE), dk, dv, *prows);
+        lod_page_row(lk(r), lq(r), lv(r), dk, dv, *prows);
     }
 }
 
 static void refresh_kvar(lod_head & hs, int dk) {
     const int R = hs.n_regions();
     hs.kvar.resize((size_t) R * dk);
-    for (int r = 0; r < R; ++r) {
-        const float inv = 1.0f / hs.count[r];
-        for (int d = 0; d < dk; ++d) {
-            const float mu = hs.ksum[(size_t) r * dk + d] * inv;
-            hs.kvar[(size_t) r * dk + d] = std::max(0.0f, hs.ksq[(size_t) r * dk + d] * inv - mu * mu);
-        }
-    }
+    ggml_fp16_to_fp32_row(hs.kvr.data(), hs.kvar.data(), (int64_t) R * dk);
 }
 
 void llama_lod::begin_ubatch(const llama_ubatch & ubatch) {
@@ -1143,27 +1147,21 @@ static void lod_upload_head(const lod_gpu_layer & G, int h, const lod_head & hs,
                 }
                 ggml_backend_tensor_set(t, tq.data(), (size_t) h * t->nb[2], nb);
             };
-            for (int r = 0; r < R; ++r) {
-                const float inv = 1.0f / hs.count[r];
-                for (int d = 0; d < dk; ++d) { f32[(size_t) r * dk + d] = hs.ksum[(size_t) r * dk + d] * inv; }
-            }
+            ggml_fp16_to_fp32_row(hs.kmu.data(), f32.data(), (int64_t) R * dk);
             set_table(G.kc, f32.data());
             f32.assign((size_t) R_max * dv, 0.0f);
             f16.resize(f32.size());
             for (int r = 0; r < R; ++r) {
-                const float inv = 1.0f / hs.count[r];
-                for (int d = 0; d < dv; ++d) { f32[(size_t) d * R_max + r] = hs.vsum[(size_t) r * dv + d] * inv; }
+                for (int d = 0; d < dv; ++d) { f32[(size_t) d * R_max + r] = ggml_fp16_to_fp32(hs.vmu[(size_t) r * dv + d]); }
             }
             ggml_fp32_to_fp16_row(f32.data(), f16.data(), (int64_t) R_max * dv);
             ggml_backend_tensor_set(G.vct, f16.data(), (size_t) h * G.vct->nb[2], (size_t) R_max * dv * sizeof(ggml_fp16_t));
             if (G.kvar) {
                 f32.resize((size_t) R * dk);
                 for (int r = 0; r < R; ++r) {
-                    const float inv = 1.0f / hs.count[r];
                     for (int d = 0; d < dk; ++d) {
-                        const float mu = hs.ksum[(size_t) r * dk + d] * inv;
                         const float w = G.vscale.empty() ? 1.0f : G.vscale[(size_t) h * dk + d];
-                        f32[(size_t) r * dk + d] = std::min(w * std::max(0.0f, hs.ksq[(size_t) r * dk + d] * inv - mu * mu), 65504.0f);
+                        f32[(size_t) r * dk + d] = std::min(w * ggml_fp16_to_fp32(hs.kvr[(size_t) r * dk + d]), 65504.0f);
                     }
                 }
                 set_table(G.kvar, f32.data());
@@ -1362,9 +1360,7 @@ void llama_lod::rebalance_gpu() {
         // rebuild the regions from the assignment and upload them
         lod_parallel_for(nkv, [&](size_t h) {
             lod_head & hs = G.host.heads[h];
-            hs.ksum.assign((size_t) R * dk, 0.0f);
-            hs.ksq.assign((size_t) R * dk, 0.0f);
-            hs.vsum.assign((size_t) R * dv, 0.0f);
+            std::vector<float> ksum((size_t) R * dk, 0.0f), ksq((size_t) R * dk, 0.0f), vsum((size_t) R * dv, 0.0f);
             hs.count.assign(R, 0.0f);
             for (auto & m : hs.members) { m.clear(); }
             hs.members.resize(R);
@@ -1372,16 +1368,21 @@ void llama_lod::rebalance_gpu() {
                 const int r = own[h * cov + i];
                 const float * k = kf.data() + ((size_t) i * nkv + h) * dk;
                 const float * v = vf.data() + ((size_t) i * nkv + h) * dv;
-                float * ks = hs.ksum.data() + (size_t) r * dk;
-                float * kq = hs.ksq.data()  + (size_t) r * dk;
-                float * vs = hs.vsum.data() + (size_t) r * dv;
+                float * ks = ksum.data() + (size_t) r * dk;
+                float * kq = ksq.data()  + (size_t) r * dk;
+                float * vs = vsum.data() + (size_t) r * dv;
                 for (int e = 0; e < dk; ++e) { ks[e] += k[e]; kq[e] += k[e] * k[e]; }
                 for (int e = 0; e < dv; ++e) { vs[e] += v[e]; }
                 hs.count[r] += 1.0f;
                 hs.members[r].push_back((int32_t) (i + 1));
             }
+            hs.kmu.resize((size_t) R * dk);
+            hs.kvr.resize((size_t) R * dk);
+            hs.vmu.resize((size_t) R * dv);
             for (int r = 0; r < R; ++r) {
                 GGML_ASSERT(hs.count[r] > 0.0f && "LoD: rebalance left an empty region");
+                lod_moments_set(hs.kmu.data() + (size_t) r * dk, hs.kvr.data() + (size_t) r * dk, hs.vmu.data() + (size_t) r * dv,
+                                ksum.data() + (size_t) r * dk, ksq.data() + (size_t) r * dk, vsum.data() + (size_t) r * dv, hs.count[r], dk, dv);
             }
             lod_upload_head(G, (int) h, hs, R_max, dk, dv, pimpl->n_ctx);
         });
@@ -1613,15 +1614,12 @@ void llama_lod::update_gpu() {
             out.resize(dirty[j].size() * 3 * dk);
             for (size_t i = 0; i < dirty[j].size(); ++i) {
                 const int r = dirty[j][i];
-                const float inv = 1.0f / hs.count[r];
                 ggml_fp16_t * o = out.data() + i * 3 * dk;
                 for (int d = 0; d < dk; ++d) {
-                    const float mu = hs.ksum[(size_t) r * dk + d] * inv;
-                    const float w   = G.vscale.empty() ? 1.0f : G.vscale[(size_t) h * dk + d];
-                    const float var = w * std::max(0.0f, hs.ksq[(size_t) r * dk + d] * inv - mu * mu);
-                    o[d]          = ggml_fp32_to_fp16(mu);
-                    o[dk + d]     = ggml_fp32_to_fp16(hs.vsum[(size_t) r * dv + d] * inv);
-                    o[2 * dk + d] = ggml_fp32_to_fp16(std::min(var, 65504.0f));
+                    const float w = G.vscale.empty() ? 1.0f : G.vscale[(size_t) h * dk + d];
+                    o[d]          = hs.kmu[(size_t) r * dk + d];
+                    o[dk + d]     = hs.vmu[(size_t) r * dv + d];
+                    o[2 * dk + d] = G.vscale.empty() ? hs.kvr[(size_t) r * dk + d] : ggml_fp32_to_fp16(std::min(w * ggml_fp16_to_fp32(hs.kvr[(size_t) r * dk + d]), 65504.0f));
                 }
             }
             lod_upload_head(G, h, hs, R_max, dk, dv, pimpl->n_ctx, false);
@@ -1862,7 +1860,7 @@ static void lod_attn_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
     const int64_t n    = lod.pimpl->ubatch_n;
     GGML_ASSERT(q->ne[2] == n);
 
-    std::vector<float> qv(dk), acc(dv), coarse, route, mean_v(dv), q2;
+    std::vector<float> qv(dk), acc(dv), coarse, route, mean_v(dv), kmean(dk), q2;
     std::vector<int> order;
     std::vector<char> opened;
 
@@ -1930,7 +1928,8 @@ static void lod_attn_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
             const float q2_mean = P.summary == 1 ? dot(qv.data(), qv.data(), dk) / dk : 0.0f;
             for (int r = 0; r < R; ++r) {
                 const float logn = std::log(hs.count[r]);
-                const float d = dot(qv.data(), hs.ksum.data() + (size_t) r * dk, dk) / hs.count[r] * scale;
+                ggml_fp16_to_fp32_row(hs.kmu.data() + (size_t) r * dk, kmean.data(), dk);
+                const float d = dot(qv.data(), kmean.data(), dk) * scale;
                 float corr = 0.0f;
                 if (P.summary != 0 && hs.count[r] > 1.0f) {
                     const float * kv = hs.kvar.data() + (size_t) r * dk;
@@ -1983,9 +1982,7 @@ static void lod_attn_op(ggml_tensor * dst, int ith, int nth, void * userdata) {
                     n_exact += hs.members[r].size();
                     if (tracing) { open_list.push_back(r); reg_m.push_back(rm); reg_s.push_back(rs); }
                 } else {
-                    const float inv = 1.0f / hs.count[r];
-                    const float * vs = hs.vsum.data() + (size_t) r * dv;
-                    for (int d = 0; d < dv; ++d) { mean_v[d] = vs[d] * inv; }
+                    ggml_fp16_to_fp32_row(hs.vmu.data() + (size_t) r * dv, mean_v.data(), dv);
                     add(coarse[r], mean_v.data());
                     if (tracing) { lse_add(closed_m, closed_s, coarse[r]); }
                     n_coarse += 1;
