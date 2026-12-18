@@ -113,6 +113,10 @@ struct llama_lod_params {
     // T > 0: after each single-token ubatch, the rounded rows of keys read exactly since the last one get their
     // original values back (promoted); a key not read for T decoded tokens is rounded again (a hot set with a window)
     int32_t     kv_old_promote = 0;
+    // share of the K/V rows older than the ring (after kv_old_skip) that are rounded through kv_old_type for good,
+    // least read first (exact reads per query since the key was written); re-ranked every kv_imp_every positions
+    float       kv_imp         = 0.0f;
+    int32_t     kv_imp_every   = 64;
     // layers using LoD (the others keep dense attention), e.g. "layers=0-9:20-21"; empty: all
     std::vector<std::pair<int, int>> layers;
     // per-layer route_count overrides, e.g. "rc_layers=0-21/32:22-43/8" (gpu implementation)
@@ -179,6 +183,7 @@ struct llama_lod {
     void flush();
     void round_old(int64_t p0, int64_t p1); // kv_old: round host K/V rows of positions [p0, p1) through kv_old_type
     void promote_hot();                     // kv_old_promote: restore the rows of keys read since the last call
+    void round_cold(int64_t pos0);          // kv_imp: round the least read rows up to the kv_imp share
     // around a load of the KV cache from a saved state with n_pos positions: rebuilds the state if the loaded cache differs
     void state_load_begin();
     void state_load_end(int64_t n_pos);

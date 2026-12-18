@@ -1002,3 +1002,24 @@ Emulation of a cold tier that promotes keys on use: the rounded rows' original v
 | q4_0, T = 1024 | 0.2426 / 0.00707 | 4012 | 0.66 | 0.00465 / 0.00311 | 149 | 0.60 |
 
 The first read of a key at q4_0 costs nothing measurable; the loss came from keys read again and again (an answer rereads its passage). With T = 64 the answers are back at the q8_0 level. The cost: Nanbeige promotes ~31K rows (~2K 16-key pages, ~8.6 MB of q8_0 K+V) per token, and a third of the old rows is hot at any time.
+
+### Permanent tiers by read rate (`kv_imp=P`), and 5-bit
+
+`kv_imp=P`: every `kv_imp_every` (64) positions, the old rows (after the first 64, older than the ring) are ranked by exact reads per query since the key was written, and the least read are rounded through `kv_old_type` for good until a share P of them is rounded. Same 0.8B 59K document-QA decode test as above (all tokens / assistant tokens; baseline 0.00433 / 0.00266):
+
+| tier | all KL | answer KL |
+|---|---|---|
+| q4_0, least read 50% | 0.00478 | 0.00445 |
+| q4_0, oldest 50% | 0.00486 | 0.00533 |
+| q4_0, least read 80% | 0.00490 | 0.00536 |
+| q4_0, oldest 80% | 0.00516 | 0.00578 |
+| q4_0, all old rows | 0.00576 | 0.00622 |
+| q5_0, least read 80% | 0.00447 | 0.00335 |
+| q5_0, all old rows | 0.00456 | 0.00397 |
+| q5_1, all old rows | 0.00431 | 0.00337 |
+
+Read rate beats age, but the keys an answer needs were cold before the answer, so no permanent 4-bit choice comes near the q4_0 + promotion result (0.00275). Permanent 5-bit costs +26-49% on the answers here (one chat, ~1055 answer tokens).
+
+### Low-rank score correction for quantized keys (offline)
+
+`runs/lod/acc/score_corr.py`: per layer and KV head, U = top-r eigenvectors of the query second moment (other chat); each key keeps c = U^T (k - k_q) in f16 and the score adds (U^T q).c. 0.8B chat dump, K quantized, V q8_0, dense attention error: the top 8 / 32 eigenvectors hold only 50% / 68% of the (post-RoPE) query energy, so the correction removes 8-28% of the error. q4_0 + r=16 (5.5 bits) 0.0250 vs q5_0 (5.5 bits) 0.0158: not worth it on post-RoPE keys.

@@ -86,6 +86,8 @@ bool llama_lod_params::parse(const std::string & spec, std::string & err) {
             else if (key == "kv_old_type")        { kv_old_type        = val; }
             else if (key == "kv_old_skip")        { kv_old_skip        = std::max(0, std::stoi(val)); }
             else if (key == "kv_old_promote")     { kv_old_promote     = std::stoi(val); }
+            else if (key == "kv_imp")             { kv_imp             = std::stof(val); }
+            else if (key == "kv_imp_every")       { kv_imp_every       = std::max(1, std::stoi(val)); }
             else if (key == "route_gamma")        { route_gamma        = std::stof(val); }
             else if (key == "rebalance")          { rebalance          = std::max(0, std::stoi(val)); }
             else if (key == "rebalance_min")      { rebalance_min      = std::max(1, std::stoi(val)); }
@@ -364,6 +366,7 @@ struct lod_gpu_layer {
     std::vector<char>    kv_orig[2]; // kv_old_promote: K/V rows before rounding
     std::vector<int32_t> ot_prev;    // kv_old_promote: otrace at the last call
     std::vector<int32_t> last;       // kv_old_promote: [n_ctx, n_kv_head] decoded token of the last exact read (-1: none)
+    std::vector<uint8_t> cold;       // kv_imp: [n_ctx, n_kv_head] row rounded for good
     std::vector<std::vector<float>>                score;  // per kv head: decayed open count of each region
     std::vector<std::vector<float>>                pscore; // per kv head: decayed open count of each page
     struct cslot { int r, n, s; }; // region, cached members, first slot
@@ -384,6 +387,7 @@ struct llama_lod::impl {
     int64_t n_old     = 0;              // kv_old: positions < n_old are rounded through kv_old_type
     int64_t n_promoted = 0, n_promote_calls = 0; // kv_old_promote: restored key rows, decoded tokens
     int64_t n_hot = 0;                  // kv_old_promote: rounded rows that are hot now
+    int64_t imp_pos = 0;                // kv_imp: position of the last ranking
     double  hot_sum = 0.0;              // kv_old_promote: sum of n_hot over decoded tokens
     int64_t slots     = 0;              // VRAM cache: slots per kv head and layer
     int64_t slot_b    = 0;              // VRAM cache: bytes of a slot (K row + V row of one head)
@@ -499,7 +503,7 @@ llama_lod::llama_lod(const llama_lod_params & params, int n_layer, int n_head, i
                 G.pscore.assign(n_head_kv, std::vector<float>(pimpl->P_max, 0.0f));
                 G.cached.assign(n_head_kv, {});
             }
-            if (!params.open_trace.empty() || params.kv_old_promote) {
+            if (!params.open_trace.empty() || params.kv_old_promote || params.kv_imp > 0.0f) {
                 G.otrace = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_head_kv, n_ctx);
             }
             if (params.kv) {
@@ -1083,6 +1087,10 @@ void llama_lod::begin_ubatch(const llama_ubatch & ubatch) {
             pimpl->n_written = pos0 + ubatch.n_tokens;
             if (params.kv_old_promote && ubatch.n_tokens == 1) {
                 promote_hot();
+            }
+            if (params.kv_imp > 0.0f && pos0 - pimpl->imp_pos >= params.kv_imp_every) {
+                round_cold(pos0);
+                pimpl->imp_pos = pos0;
             }
             if (params.kv_old > 0.0f) {
                 pimpl->n_old = std::max<int64_t>(std::min(pimpl->n_old, pos0), params.kv_old_skip);
@@ -2569,6 +2577,68 @@ void llama_lod::promote_hot() {
         G.ot_prev.swap(cnt);
     }
     pimpl->hot_sum += (double) pimpl->n_hot;
+}
+
+void llama_lod::round_cold(int64_t pos0) {
+    ggml_type t2 = GGML_TYPE_COUNT;
+    for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
+        const char * name = ggml_type_name((ggml_type) t);
+        if (name && params.kv_old_type == name) {
+            t2 = (ggml_type) t;
+        }
+    }
+    GGML_ASSERT(t2 != GGML_TYPE_COUNT);
+    const int64_t p0 = params.kv_old_skip;
+    const int64_t p1 = std::min(pos0 - pimpl->W, pimpl->n_stored);
+    if (p1 <= p0) {
+        return;
+    }
+    lod_parallel_for(pimpl->gpu_layers.size(), [&](size_t il) {
+        auto & G = pimpl->gpu_layers[il];
+        if (!G.active || !G.k_src || !G.otrace) {
+            return;
+        }
+        std::vector<int32_t> cnt(ggml_nelements(G.otrace));
+        ggml_backend_tensor_get(G.otrace, cnt.data(), 0, ggml_nbytes(G.otrace));
+        G.cold.resize(cnt.size(), 0);
+        std::vector<float> f;
+        std::vector<char> q;
+        for (int h = 0; h < n_head_kv; ++h) {
+            // read rate of each old row: exact reads per query since the key was written
+            std::vector<std::pair<float, int64_t>> cand;
+            int64_t n_cold = 0;
+            for (int64_t p = p0; p < p1; ++p) {
+                const size_t i = (size_t) p * n_head_kv + h;
+                if (G.cold[i]) {
+                    n_cold++;
+                } else {
+                    cand.push_back({ (float) cnt[i] / (float) (pos0 - p), p });
+                }
+            }
+            const int64_t want = (int64_t) (params.kv_imp * (p1 - p0)) - n_cold;
+            if (want <= 0) {
+                continue;
+            }
+            std::partial_sort(cand.begin(), cand.begin() + std::min<int64_t>(want, cand.size()), cand.end());
+            for (int64_t j = 0; j < std::min<int64_t>(want, cand.size()); ++j) {
+                const int64_t p = cand[j].second;
+                G.cold[(size_t) p * n_head_kv + h] = 1;
+                for (int kv = 0; kv < 2; ++kv) {
+                    const ggml_type t = kv == 0 ? G.k_type : G.v_type;
+                    const size_t nb1 = kv == 0 ? G.k_nb1 : G.v_nb1;
+                    const size_t nb2 = kv == 0 ? G.k_nb2 : G.v_nb2;
+                    const int64_t d = kv == 0 ? dk : dv;
+                    char * row = (char *) (kv == 0 ? G.k_src : G.v_src)->data + (kv == 0 ? G.k_offs : G.v_offs) + p * nb2 + h * nb1;
+                    f.resize(d);
+                    q.resize(ggml_row_size(t2, d));
+                    ggml_get_type_traits(t)->to_float(row, f.data(), d);
+                    ggml_get_type_traits_cpu(t2)->from_float(f.data(), q.data(), d);
+                    ggml_get_type_traits(t2)->to_float(q.data(), f.data(), d);
+                    ggml_get_type_traits_cpu(t)->from_float(f.data(), row, d);
+                }
+            }
+        }
+    });
 }
 
 void llama_lod::flush() {
