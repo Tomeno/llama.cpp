@@ -1,4 +1,6 @@
 #include "rwkv7.cuh"
+#include "common.cuh"
+#include "common-reduce.cuh"
 
 // fused element-wise parts of an RWKV7 layer (GGML_OP_RWKV7) and their backward passes (GGML_OP_RWKV7_BACK);
 // the CPU kernels in ggml-cpu/ops.cpp are the reference

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-context.cuh"
 
 // Level-of-Detail attention, the per-query part (see src/llama-lod.cpp, internal op "ggml_internal_lod_attn"):
 // routing (top-K regions by coarse score), exact attention over the sink, the local window and the opened

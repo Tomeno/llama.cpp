@@ -1,4 +1,9 @@
 #include "lod-attn.cuh"
+#include "common.cuh"
+#include "common-arch.cuh"
+#include "common-reduce.cuh"
+#include "common-float.cuh"
+#include "common-math.cuh"
 #include "cp-async.cuh"
 #include "internal-ops.cuh"
 
