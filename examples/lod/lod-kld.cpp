@@ -211,15 +211,13 @@ int main(int argc, char ** argv) {
                 return 1;
             }
         }
-        int out = 0;
         for (int i = 0; i < n; ++i) {
             const int pos = i0 + i;
             if (pos < start) {
                 continue;
             }
-            a.compute(llama_get_logits_ith(ctx_dense, out), n_vocab);
-            b.compute(llama_get_logits_ith(ctx_lod,   out), n_vocab);
-            ++out;
+            a.compute(llama_get_logits_ith(ctx_dense, i), n_vocab);
+            b.compute(llama_get_logits_ith(ctx_lod,   i), n_vocab);
             double kl = 0;
             for (int v = 0; v < n_vocab; ++v) {
                 kl += std::exp(a.lp[v]) * (a.lp[v] - b.lp[v]);
