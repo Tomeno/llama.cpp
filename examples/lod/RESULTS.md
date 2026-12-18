@@ -814,3 +814,9 @@ KL, prompt path, 32K, held-out chats. The adapter does not help in the real path
 | | + summary_file | 0.00299 | 0.00149 |
 
 The per-layer output error the trainer minimizes (-16% on Nanbeige) does not carry over to KL.
+
+## Rejected: psel + psum fusion (2026-12-18)
+
+Idea: psel scores every region for routing, psum scores them again for the closed summaries. A fused psel summed the mean values of all regions flash-style while routing (running max moved only by more than 10, so the subtracted terms match bit for bit), then subtracted the regions the 32-query tile opens. Numerically equivalent: closed mass error vs total summary mass max 3.5e-6, mean 2e-7 (Nanbeige 10K).
+
+Upper bound from skipping psum's scoring: pp2048 @ 64K 737 -> 872 t/s. Measured: 659 t/s (slower). With 384 threads (6 query heads x 32 queries) the kernel is capped at 168 registers; the 64-register value accumulator goes to local memory (ncu: 4.4 GB DRAM writes per call, L2 read sectors 33M -> 193M). 16-query tiles fit in registers but halve occupancy and double the table reads.
