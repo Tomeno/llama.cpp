@@ -792,6 +792,8 @@ The GPU flash attention decode reads a q8_0 cache once per query head (vec kerne
 
 Nanbeige 64K, kv=host, table_q8=1, cache=3000, decode t/s (repeats 2-3): dense_first auto + f16 28.3, auto + q8_0 26.4, dense_first=0 29.5. KL (tail3, 32K, prompt path): f16 mean 0.2132 / median 0.00464, q8_0 0.2104 / 0.00458 (noise). VRAM cost at 128K: +0.8 GB.
 
+Nanbeige 128K passkey, kv=host, table_q8=1, cache=3000: f16 pp 676 / tg 24.5 t/s, `dense_f16=0` 664 / 22.0, `dense_first=0` 716 / 27.3; all correct.
+
 ## Static summary adapter in the kernels (2026-12-18)
 
 `summary_file=` scales the key variance tables per (layer, kv head, dim) on the host, so every kernel path uses it (routing too, through `route_err`). The ln(n) weight is left at 1: fixing it in training changes the eval error from 0.0368 to 0.0369 (Nanbeige layers 3,4,8,11).
@@ -833,3 +835,21 @@ R = state_growth * sqrt(n) regions per kv head; routing and summary cost per que
 | 6 | 0.00253 / 0.00136 | 0.2797 / 0.00708 / 0.894 | |
 
 The 0.8B does not see the coarser regions, Nanbeige loses 29% median KL at 8. Decode speed is unchanged. Default stays 16.
+
+## KV cache cut and state load (2026-12-18)
+
+A cut of the cache end (`llama_memory_seq_rm`, e.g. a server that reuses a prompt prefix) or a state load used to leave the regions stale. Now:
+
+- if the regions cover only kept positions (cut after the archived part, or a load whose covered K rows hash the same), they stay; kv=host reloads the ring from the host cache;
+- else the regions are rebuilt from the kept positions, with the same steps as a prompt in 2048-token ubatches (at the load itself for a state load, so the next ubatch does not pay it). Cost at 64K: about 10 s on Nanbeige.
+
+kv=host: prompt ubatches that fit the ring no longer store into the host cache from the graph (F32 rows to the CPU, quantized there); flush() copies the ring rows. The CPU and CUDA q8_0 quantizers differ in a few bytes per 2048 rows, so before this a key changed slightly when it left the ring, and a rebuild could not match.
+
+`lod-kld` with `LOD_KLD_ROLLBACK=8192` (real tokens to 8192, other tokens after them, cut back to 8192) vs `LOD_KLD_START=8192`, Nanbeige tail3 16K:
+
+| spec | normal | rollback, 8192 other tokens (rebuild) | rollback, 300 other tokens (no rebuild) |
+|---|---|---|---|
+| default | 0.281462 / 0.004208 | same bits | same bits |
+| kv=host,table_q8=1,cache=1000 | 0.287948 / 0.004507 | same bits | same bits |
+
+The kv=host store change moved Nanbeige KL from 0.2929 / 0.00440 to 0.2879 / 0.00451 (noise for this model); the 0.8B is unchanged (0.002613 / 0.001587). llama-bench at 64K, kv=host: pp2048 682, tg32 31.0 t/s (the depth state is loaded before each repeat and keeps its regions).
