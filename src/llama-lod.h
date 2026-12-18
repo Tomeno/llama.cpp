@@ -85,6 +85,9 @@ struct llama_lod_params {
     // route trace for paging/cache simulation (examples/lod/lod_cache_sim.py): every LoD query
     // whose position is a multiple of trace_every writes one record to the file named by trace
     std::string trace;
+    // gpu: per key position and kv head, count the queries that read the key exactly (prompt and decode);
+    // written with the region members to this file when the context is freed (examples/lod/lod_open_trace.py)
+    std::string open_trace;
     // trained per-dimension weights of the key variance in the closed summaries (examples/lod/lod_adapt.py --out-bin)
     std::string summary_file;
     bool        summary_pages = true; // the weights also apply to the page summaries
@@ -176,6 +179,7 @@ struct llama_lod {
 
 private:
     void reset_state();
+    void write_open_trace() const;
     void replay_to(int64_t pos0); // rebuilds the regions from the cache rows before pos0, as a prompt in 2048-token ubatches would
     bool needs_rebuild(int64_t pos0) const;
     void refresh_cache();

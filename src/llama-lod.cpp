@@ -60,6 +60,7 @@ bool llama_lod_params::parse(const std::string & spec, std::string & err) {
             else if (key == "stats")              { stats              = std::stoi(val) != 0; }
             else if (key == "trace")              { trace              = val; }
             else if (key == "summary_file")       { summary_file       = val; }
+            else if (key == "open_trace")         { open_trace         = val; }
             else if (key == "summary_pages")      { summary_pages      = std::stoi(val) != 0; }
             else if (key == "trace_every")        { trace_every        = std::max(1, std::stoi(val)); }
             else if (key == "trace_near")         { trace_near         = std::max(0, std::stoi(val)); }
@@ -331,6 +332,7 @@ struct lod_gpu_layer {
     // slot + 1 and open count of each page
     ggml_tensor * ctab  = nullptr;
     ggml_tensor * arena = nullptr; // I8 [n_kv_head * slots * slot_bytes]: K row + V row per slot
+    ggml_tensor * otrace = nullptr; // I32 [n_kv_head, n_ctx]: exact reads of each key (open_trace)
     std::vector<std::vector<float>>                score;  // per kv head: decayed open count of each region
     std::vector<std::vector<float>>                pscore; // per kv head: decayed open count of each page
     struct cslot { int r, n, s; }; // region, cached members, first slot
@@ -462,6 +464,9 @@ llama_lod::llama_lod(const llama_lod_params & params, int n_layer, int n_head, i
                 G.pscore.assign(n_head_kv, std::vector<float>(pimpl->P_max, 0.0f));
                 G.cached.assign(n_head_kv, {});
             }
+            if (!params.open_trace.empty()) {
+                G.otrace = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_head_kv, n_ctx);
+            }
             if (params.kv) {
                 G.ring_k = ggml_new_tensor_2d(ctx, type_k, (int64_t) dk * n_head_kv, pimpl->W);
                 G.ring_v = ggml_new_tensor_2d(ctx, type_v, (int64_t) dv * n_head_kv, pimpl->W);
@@ -541,8 +546,49 @@ llama_lod::llama_lod(const llama_lod_params & params, int n_layer, int n_head, i
     }
 }
 
+// "LODO", version 1, n_layer, n_head_kv, n_ctx, LOD_PAGE; then per traced layer: layer, n_pos, the counts
+// [n_ctx, n_head_kv], and per kv head: region count, then per region: member count and the positions in member order
+void llama_lod::write_open_trace() const {
+    FILE * f = std::fopen(params.open_trace.c_str(), "wb");
+    if (!f) {
+        LLAMA_LOG_ERROR("%s: LoD: cannot open %s\n", __func__, params.open_trace.c_str());
+        return;
+    }
+    int32_t hdr[6] = { 0x4f444f4c, 1, n_layer, n_head_kv, 0, LOD_PAGE };
+    for (const auto & G : pimpl->gpu_layers) {
+        if (G.otrace) { hdr[4] = (int32_t) G.otrace->ne[1]; break; }
+    }
+    std::fwrite(hdr, sizeof(hdr), 1, f);
+    std::vector<int32_t> cnt;
+    for (int il = 0; il < n_layer; ++il) {
+        const auto & G = pimpl->gpu_layers[il];
+        if (!G.otrace) {
+            continue;
+        }
+        const int32_t lh[2] = { il, (int32_t) G.host.n_pos };
+        std::fwrite(lh, sizeof(lh), 1, f);
+        cnt.resize(ggml_nelements(G.otrace));
+        ggml_backend_tensor_get(G.otrace, cnt.data(), 0, ggml_nbytes(G.otrace));
+        std::fwrite(cnt.data(), sizeof(int32_t), cnt.size(), f);
+        for (const auto & hs : G.host.heads) {
+            const int32_t R = hs.n_regions();
+            std::fwrite(&R, sizeof(R), 1, f);
+            for (const auto & m : hs.members) {
+                const int32_t n = (int32_t) m.size();
+                std::fwrite(&n, sizeof(n), 1, f);
+                std::fwrite(m.data(), sizeof(int32_t), m.size(), f);
+            }
+        }
+    }
+    std::fclose(f);
+    LLAMA_LOG_INFO("%s: LoD: open trace written to %s\n", __func__, params.open_trace.c_str());
+}
+
 llama_lod::~llama_lod() {
     pimpl->wait();
+    if (!params.open_trace.empty()) {
+        write_open_trace();
+    }
     if (pimpl->salloc) { ggml_gallocr_free(pimpl->salloc); }
     if (pimpl->sbk)    { ggml_backend_free(pimpl->sbk); }
     if (pimpl->stage_buf) { ggml_backend_buffer_free(pimpl->stage_buf); }
@@ -1705,6 +1751,10 @@ void llama_lod::update_gpu() {
         }
         const uint64_t vct = (uint64_t) (uintptr_t) G.vct->data;
         std::memcpy(dyn + 16, &vct, sizeof(vct));
+        if (G.otrace) {
+            const uint64_t ot = (uint64_t) (uintptr_t) G.otrace->data;
+            std::memcpy(dyn + 30, &ot, sizeof(ot));
+        }
         if (G.ctab) {
             const uint64_t ct = (uint64_t) (uintptr_t) G.ctab->data, ar = (uint64_t) (uintptr_t) G.arena->data;
             std::memcpy(dyn + 10, &ct, sizeof(ct));

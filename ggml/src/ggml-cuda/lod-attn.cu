@@ -796,6 +796,9 @@ static __global__ void __launch_bounds__(LOD_X_NT) lod_gexact_kernel(
     __shared__ float w_m[LOD_X_NW][LOD_GMAX], w_s[LOD_X_NW][LOD_GMAX];
     __shared__ float w_acc[LOD_X_NW][D];
 
+    unsigned long long otp;
+    memcpy(&otp, dyn + 30, sizeof(otp));
+    int32_t * otr = (int32_t *) otp; // open trace: exact reads per (key position, kv head)
     unsigned long long ctp, arp;
     memcpy(&ctp, dyn + 10, sizeof(ctp));
     memcpy(&arp, dyn + 12, sizeof(arp));
@@ -866,6 +869,12 @@ static __global__ void __launch_bounds__(LOD_X_NT) lod_gexact_kernel(
                 if (jr < s_cn[cur]) {
                     slot[j] = s_cs[cur] + jr;
                 }
+            }
+        }
+        if (otr && lane == 0) {
+#pragma unroll
+            for (int j = 0; j < LOD_GILP; ++j) {
+                if (arch[j]) { atomicAdd(otr + ps[j]*p.n_kv_head + kvh, 1); }
             }
         }
         float kr[LOD_GILP][DL], vr[LOD_GILP][DL];
@@ -1070,6 +1079,9 @@ static __global__ void __launch_bounds__(LOD_X_NT) lod_gexact_mma_kernel(
     __shared__ const char * s_kp[LOD_X_NW][KT];
     __shared__ const char * s_vp[LOD_X_NW][KT];
 
+    unsigned long long otp;
+    memcpy(&otp, dyn + 30, sizeof(otp));
+    int32_t * otr = (int32_t *) otp; // open trace: exact reads per (key position, kv head)
     unsigned long long ctp, arp;
     memcpy(&ctp, dyn + 10, sizeof(ctp));
     memcpy(&arp, dyn + 12, sizeof(arp));
@@ -1140,6 +1152,7 @@ static __global__ void __launch_bounds__(LOD_X_NT) lod_gexact_mma_kernel(
                     pj = mem[s_ids[cur] + jr];
                     arch = true;
                     if (jr < s_cn[cur]) { sl = s_cs[cur] + jr; }
+                    if (otr) { atomicAdd(otr + pj*p.n_kv_head + kvh, 1); }
                 }
                 if (sl >= 0) {
                     krow = arena + (int64_t) sl*slot_b;
@@ -1840,6 +1853,9 @@ static __global__ void __launch_bounds__(QM == 16 ? LOD_GMAX*WARP_SIZE : LOD_M32
     const int q0 = (warp % NQB)*16; // first query of the warp in the block
     const int nt = min(QM, p.n_q - t0);
     const int R  = lod_pos(dyn, p, t0).R;
+    unsigned long long otp;
+    memcpy(&otp, dyn + 30, sizeof(otp));
+    int32_t * otr = (int32_t *) otp; // open trace: exact reads per (key position, kv head)
 
     extern __shared__ __align__(16) char lod_mtile_smem_buf[];
     half * Ks = (half *) lod_mtile_smem_buf; // NH buffers of [K KT rows | V KT rows]
@@ -1990,6 +2006,7 @@ static __global__ void __launch_bounds__(QM == 16 ? LOD_GMAX*WARP_SIZE : LOD_M32
                 if (ol_pre[mid] <= x) { lo = mid; } else { hi = mid - 1; }
             }
             const int32_t * src = mem + ol_st[lo] + x - ol_pre[lo];
+            if (otr) { atomicAdd(otr + (int64_t) *src*p.n_kv_head + kvh, __popc((uint32_t) ol_m[lo])); }
             if constexpr (RAW) {
                 lod_cp_async_4(&s_pos[pb][tid], src);
             } else {

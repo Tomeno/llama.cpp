@@ -33,6 +33,7 @@
 #include <algorithm>
 #include <clocale>
 #include <cmath>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -106,9 +107,25 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
-    // LoD context, sharing the model
+    // LoD context, sharing the model; LOD_KLD_CTK / LOD_KLD_CTV give it other cache types than the dense one
     set_env("LLAMA_LOD", spec.c_str());
-    llama_context * ctx_lod = llama_init_from_model(model, common_context_params_to_llama(params));
+    auto cparams_lod = common_context_params_to_llama(params);
+    for (const char * name : { "LOD_KLD_CTK", "LOD_KLD_CTV" }) {
+        const char * s = std::getenv(name);
+        if (!s) {
+            continue;
+        }
+        int t = 0;
+        while (t < GGML_TYPE_COUNT && (!ggml_get_type_traits((ggml_type) t)->type_name || std::strcmp(ggml_type_name((ggml_type) t), s) != 0)) {
+            t++;
+        }
+        if (t == GGML_TYPE_COUNT) {
+            LOG_ERR("unknown cache type %s\n", s);
+            return 1;
+        }
+        (std::strcmp(name, "LOD_KLD_CTK") == 0 ? cparams_lod.type_k : cparams_lod.type_v) = (ggml_type) t;
+    }
+    llama_context * ctx_lod = llama_init_from_model(model, cparams_lod);
     set_env("LLAMA_LOD", saved.empty() ? nullptr : saved.c_str());
     if (!ctx_lod) {
         LOG_ERR("failed to create the LoD context\n");
