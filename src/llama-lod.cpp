@@ -373,6 +373,11 @@ struct llama_lod::impl {
 
     int64_t ubatch_pos0 = 0;
     int64_t ubatch_n    = 0;
+    int64_t next_pos    = 0; // position after the last ubatch
+    bool    replay      = false; // rebuilding the state after a rollback: the ring does not hold the rows
+    bool    loaded      = false; // the KV cache was loaded from a saved state: the host cache holds all rows
+    bool    changed     = false; // the loaded cache differs in the positions the regions cover
+    uint64_t load_hash  = 0;     // hash of the covered K rows before the load
 
     // prefill=dense: the region update of a prompt ubatch runs on this thread while the GPU computes
     std::thread updater;
@@ -942,22 +947,18 @@ void llama_lod::begin_ubatch(const llama_ubatch & ubatch) {
     for (uint32_t i = 1; i < ubatch.n_tokens; ++i) {
         GGML_ASSERT(ubatch.pos[i] == pos0 + (int64_t) i && "LoD: positions must be consecutive");
     }
-    if (pos0 == 0) {
-        for (auto & L : pimpl->layers) {
-            L = lod_layer();
-            L.heads.resize(n_head_kv);
-        }
-        for (auto & G : pimpl->gpu_layers) {
-            G.host = lod_layer();
-            G.host.heads.resize(n_head_kv);
-            for (auto & hs : G.host.heads) { hs.r_cap = pimpl->R_max; }
-            if (G.ctab) {
-                ggml_backend_tensor_memset(G.ctab, 0, 0, ggml_nbytes(G.ctab));
-                for (auto & v : G.score)  { v.clear(); }
-                for (auto & v : G.cached) { v.clear(); }
-                for (auto & v : G.pscore) { std::fill(v.begin(), v.end(), 0.0f); }
-            }
-        }
+    GGML_ASSERT((pos0 <= pimpl->next_pos || pimpl->loaded) && "LoD: positions must continue the cache");
+    // the cache was cut back (e.g. a server reusing a prompt prefix) or loaded
+    // the regions stay valid if they cover only kept positions, else rebuild them from the kept positions
+    const bool loaded   = pimpl->loaded;
+    const bool cut      = pos0 > 0 && (pos0 < pimpl->next_pos || loaded);
+    const bool rollback = cut && needs_rebuild(pos0);
+    pimpl->loaded  = false;
+    pimpl->changed = false;
+    GGML_ASSERT((!rollback || use_gpu) && "LoD: impl=cpu does not support KV cache edits");
+    pimpl->next_pos = pos0 + ubatch.n_tokens;
+    if (pos0 == 0 || rollback) {
+        reset_state();
     }
     pimpl->ubatch_pos0 = pos0;
     pimpl->ubatch_n    = ubatch.n_tokens;
@@ -969,13 +970,39 @@ void llama_lod::begin_ubatch(const llama_ubatch & ubatch) {
             if (pos0 == 0) {
                 pimpl->n_written = pimpl->n_stored = 0;
             }
+            if (loaded) {
+                pimpl->n_written = pimpl->n_stored = pos0;
+            }
             pimpl->n_written = std::min(pimpl->n_written, pos0);
             pimpl->n_stored  = std::min(pimpl->n_stored,  pos0);
+            if (cut) {
+                if (!loaded) {
+                    flush();
+                }
+                // the ring may hold rows of the removed positions: reload the last W kept rows from the host cache
+                const int64_t a = std::max<int64_t>(0, pos0 - pimpl->W);
+                for (auto & G : pimpl->gpu_layers) {
+                    if (!G.ring_k || !G.k_src) {
+                        continue;
+                    }
+                    for (int kv = 0; kv < 2; ++kv) {
+                        ggml_tensor * ring = kv == 0 ? G.ring_k : G.ring_v;
+                        const uint8_t * src = (const uint8_t *) (kv == 0 ? G.k_src : G.v_src)->data + (kv == 0 ? G.k_offs : G.v_offs);
+                        const size_t nb2 = kv == 0 ? G.k_nb2 : G.v_nb2;
+                        GGML_ASSERT(ring->nb[1] == nb2);
+                        for (int64_t p = a; p < pos0; ) {
+                            const int64_t len = std::min(pos0 - p, pimpl->W - p % pimpl->W);
+                            ggml_backend_tensor_set(ring, src + p * nb2, (size_t) (p % pimpl->W) * nb2, (size_t) len * nb2);
+                            p += len;
+                        }
+                    }
+                }
+            }
             // the region update and multi-token ubatches read the host cache
             if (ubatch.n_tokens > 1 || pos0 - pimpl->n_stored >= params.chunk_size) {
                 flush();
             }
-            if (ubatch.n_tokens > 1) {
+            if (ubatch.n_tokens > 1 && ubatch.n_tokens + params.chunk_size > pimpl->W) {
                 pimpl->n_stored = pos0 + ubatch.n_tokens; // stored by the graph
             }
             pimpl->n_written = pos0 + ubatch.n_tokens;
@@ -988,6 +1015,11 @@ void llama_lod::begin_ubatch(const llama_ubatch & ubatch) {
                 idx[i] = (int32_t) ((pos0 + i) % pimpl->W);
             }
             ggml_backend_tensor_set(pimpl->ring_idx, idx.data(), 0, n * sizeof(int32_t));
+        }
+        if (rollback) {
+            replay_to(pos0);
+            pimpl->ubatch_pos0 = pos0;
+            pimpl->ubatch_n    = ubatch.n_tokens;
         }
         if (params.prefill_dense && ubatch.n_tokens >= 16) {
             // this ubatch uses dense attention: nothing reads the regions until the next ubatch starts
@@ -1417,7 +1449,7 @@ void llama_lod::update_gpu() {
             ggml_cgraph * gf = ggml_new_graph_custom(sctx, n_nodes, false);
             std::vector<ggml_tensor *> ins(n_layer, nullptr), outs(n_layer, nullptr);
             // kv=host: the new keys are still in the VRAM ring
-            const bool from_ring = pimpl->W > 0 && pos0 - first <= pimpl->W && !pimpl->async_update; // async: the next ubatch writes the ring
+            const bool from_ring = pimpl->W > 0 && pos0 - first <= pimpl->W && !pimpl->async_update && !pimpl->replay; // async: the next ubatch writes the ring
             ggml_tensor * ring_rows = nullptr;
             if (from_ring) {
                 ring_rows = ggml_new_tensor_1d(sctx, GGML_TYPE_I32, cnt);
@@ -2235,7 +2267,103 @@ void llama_lod::refresh_cache() {
 }
 
 bool llama_lod::skip_store(int il, int64_t n_tokens) const {
-    return use_gpu && params.kv && n_tokens == 1 && il < (int) pimpl->gpu_layers.size() && pimpl->gpu_layers[il].active;
+    // the ring must keep the ubatch's rows until the next flush (a decode flushes after chunk_size tokens)
+    return use_gpu && params.kv && n_tokens + params.chunk_size <= pimpl->W &&
+           il < (int) pimpl->gpu_layers.size() && pimpl->gpu_layers[il].active;
+}
+
+// hash of the K rows [0, coverage] of the first LoD layer, 0 if there are none
+static uint64_t lod_cover_hash(const llama_lod::impl & I) {
+    for (const auto & G : I.gpu_layers) {
+        if (!G.active || !G.k_src || G.host.coverage < 0) {
+            continue;
+        }
+        const size_t n = (size_t) (G.host.coverage + 1) * G.k_nb2;
+        std::vector<uint8_t> buf;
+        const uint8_t * p;
+        if (ggml_backend_buffer_is_host(G.k_src->buffer)) {
+            p = (const uint8_t *) G.k_src->data + G.k_offs;
+        } else {
+            buf.resize(n);
+            ggml_backend_tensor_get(G.k_src, buf.data(), G.k_offs, n);
+            p = buf.data();
+        }
+        uint64_t h = 1469598103934665603ull ^ n;
+        for (size_t i = 0; i + 8 <= n; i += 8) {
+            uint64_t w;
+            std::memcpy(&w, p + i, 8);
+            h = (h ^ w) * 1099511628211ull;
+            h ^= h >> 29;
+        }
+        return h;
+    }
+    return 0;
+}
+
+void llama_lod::state_load_begin() {
+    flush();
+    pimpl->load_hash = lod_cover_hash(*pimpl);
+}
+
+void llama_lod::state_load_end(int64_t n_pos) {
+    pimpl->loaded  = true;
+    pimpl->changed = pimpl->changed || lod_cover_hash(*pimpl) != pimpl->load_hash;
+    if (use_gpu && n_pos > 0 && needs_rebuild(n_pos)) {
+        // rebuild now: the load is the slow step, not the next ubatch
+        reset_state();
+        replay_to(n_pos);
+        pimpl->changed  = false;
+        pimpl->next_pos = n_pos;
+    }
+}
+
+bool llama_lod::needs_rebuild(int64_t pos0) const {
+    if (pimpl->changed || !use_gpu) {
+        return true;
+    }
+    int64_t coverage = -1;
+    for (const auto & G : pimpl->gpu_layers) {
+        if (G.active) {
+            coverage = std::max(coverage, G.host.coverage);
+        }
+    }
+    // a removed position is in the regions, or the regions lag far behind the cache (e.g. after a load)
+    return pos0 <= coverage || pos0 - coverage > 2 * 2048 + params.local_window + params.chunk_size;
+}
+
+void llama_lod::reset_state() {
+    pimpl->wait();
+    pimpl->rebalanced_cov = 0;
+    for (auto & L : pimpl->layers) {
+        L = lod_layer();
+        L.heads.resize(n_head_kv);
+    }
+    for (auto & G : pimpl->gpu_layers) {
+        G.host = lod_layer();
+        G.host.heads.resize(n_head_kv);
+        for (auto & hs : G.host.heads) { hs.r_cap = pimpl->R_max; }
+        if (G.ctab) {
+            ggml_backend_tensor_memset(G.ctab, 0, 0, ggml_nbytes(G.ctab));
+            for (auto & v : G.score)  { v.clear(); }
+            for (auto & v : G.cached) { v.clear(); }
+            for (auto & v : G.pscore) { std::fill(v.begin(), v.end(), 0.0f); }
+        }
+    }
+}
+
+void llama_lod::replay_to(int64_t pos0) {
+    LLAMA_LOG_INFO("%s: LoD: the KV cache changed, rebuilding the state from %lld positions\n", __func__, (long long) pos0);
+    pimpl->replay = true;
+    for (int64_t p = 2048; p < pos0; p += 2048) {
+        pimpl->ubatch_pos0 = p;
+        pimpl->ubatch_n    = 1;
+        update_gpu();
+    }
+    pimpl->replay = false;
+    if (pimpl->slots > 0) {
+        pimpl->cache_pos = pos0;
+        pimpl->n_refresh = 0;
+    }
 }
 
 void llama_lod::flush() {

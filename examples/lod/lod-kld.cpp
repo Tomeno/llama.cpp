@@ -14,6 +14,10 @@
 //                  i.e. where LoD starts to differ from dense attention)
 //   LOD_KLD_EVERY  print running results every this many tokens (default 1024)
 //   LOD_KLD_DUMP   write "pos kl nll_dense nll_lod top1_same" for every scored position to this file
+//   LOD_KLD_ROLLBACK  position P (a multiple of the ubatch): the LoD context first runs the real tokens up to P,
+//                  then other tokens after them, then cuts its cache back to P and goes on with the real tokens
+//                  (tests that LoD rebuilds its state after a cache edit; scoring starts at P or later)
+//   LOD_KLD_JUNK   number of other tokens for LOD_KLD_ROLLBACK (default: up to the context size)
 //   LOD_KLD_DENSE_NOFA  if set, the dense context runs without flash attention;
 //                  with LOD_KLD_SPEC=0 this measures the numeric noise between the
 //                  two attention implementations as a baseline
@@ -142,6 +146,34 @@ int main(int argc, char ** argv) {
     LOG("lod-kld: %d tokens, scoring positions %d..%d, LoD spec '%s'\n", n_tok, start, n_tok - 2, spec.c_str());
 
     const int n_batch = (int) llama_n_ubatch(ctx_dense);
+    const int rb = std::getenv("LOD_KLD_ROLLBACK") ? std::atoi(std::getenv("LOD_KLD_ROLLBACK")) : -1;
+    if (rb > 0) {
+        if (rb % n_batch != 0 || rb >= n_tok - 1) {
+            LOG_ERR("LOD_KLD_ROLLBACK must be a multiple of the ubatch and below the token count\n");
+            return 1;
+        }
+        // the real prefix, then the following real tokens in reverse order, then back to rb
+        const char * junk_env = std::getenv("LOD_KLD_JUNK");
+        const int junk = std::min({ n_ctx - rb, n_tok - rb, junk_env ? std::atoi(junk_env) : n_ctx });
+        for (int i0 = 0; i0 < rb + junk; i0 += n_batch) {
+            const int n = std::min(n_batch, rb + junk - i0);
+            common_batch batch(ctx_lod);
+            for (int i = 0; i < n; ++i) {
+                const int pos = i0 + i;
+                batch.add(pos < rb ? tokens[pos] : tokens[rb + junk - 1 - (pos - rb)], pos, 0, false);
+            }
+            if (llama_process(ctx_lod, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                LOG_ERR("decode failed at %d\n", i0);
+                return 1;
+            }
+        }
+        if (!llama_memory_seq_rm(llama_get_memory(ctx_lod), 0, rb, -1)) {
+            LOG_ERR("cannot cut the LoD cache back to %d\n", rb);
+            return 1;
+        }
+        start = std::max(start, rb);
+        LOG("lod-kld: LoD context cut back from %d to %d tokens\n", rb + junk, rb);
+    }
     running total;
     log_softmax a, b;
     int next_report = start + every;
@@ -150,6 +182,9 @@ int main(int argc, char ** argv) {
     for (int i0 = 0; i0 < n_tok - 1; i0 += n_batch) {
         const int n = std::min(n_batch, n_tok - 1 - i0);
         for (llama_context * ctx : { ctx_dense, ctx_lod }) {
+            if (ctx == ctx_lod && i0 < rb) {
+                continue;
+            }
             common_batch batch(ctx);
             for (int i = 0; i < n; ++i) {
                 batch.add(tokens[i0 + i], i0 + i, 0, i0 + i >= start);

@@ -19,8 +19,9 @@
 //     to persistent tensors, cuBLAS matmuls score the region means, and the CUDA internal op
 //     ggml_internal_lod_attn does routing + exact attention (F16, Q8_0 or F32 KV cache)
 // Common limits:
-//   - one sequence per context, positions 0, 1, 2, ... in order, and no KV
-//     cache edits (the state resets whenever a ubatch starts at position 0)
+//   - one sequence per context, positions 0, 1, 2, ... in order; the state resets whenever a ubatch
+//     starts at position 0. GPU: a cut of the cache end (seq_rm) or a state load rebuilds the regions
+//     from the kept positions when needed; impl=cpu does not support KV cache edits
 //   - requires flash attention (non-transposed V cache)
 //
 // Enabled with the LLAMA_LOD environment variable when a context is created:
@@ -159,18 +160,24 @@ struct llama_lod {
     // whether layer il uses LoD (see llama_lod_params::layers)
     bool applies(int il) const;
 
-    // kv=host: single-token ubatches skip the store into the host KV cache; their K/V go only to the VRAM ring,
-    // and flush() copies the ring rows to the host cache later
+    // kv=host: ubatches that fit the VRAM ring skip the store into the host KV cache; their K/V go only to the ring,
+    // and flush() copies the ring rows to the host cache later (the host rows are then the same bytes as the ring rows)
     bool skip_store(int il, int64_t n_tokens) const;
 
     // kv=host: copy the ring rows of positions not yet in the host KV cache there (call before reading the cache)
     void flush();
+    // around a load of the KV cache from a saved state with n_pos positions: rebuilds the state if the loaded cache differs
+    void state_load_begin();
+    void state_load_end(int64_t n_pos);
 
     // called by llama_context before the graph of each ubatch is built (GPU: after the backends are synchronized);
     // the GPU implementation updates and uploads the region state here
     void begin_ubatch(const llama_ubatch & ubatch);
 
 private:
+    void reset_state();
+    void replay_to(int64_t pos0); // rebuilds the regions from the cache rows before pos0, as a prompt in 2048-token ubatches would
+    bool needs_rebuild(int64_t pos0) const;
     void refresh_cache();
     void refresh_cache_pages(int il, int h, int32_t * slot, std::vector<int32_t> & fl);
 public:

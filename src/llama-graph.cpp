@@ -1312,8 +1312,12 @@ void llm_graph_input_attn_cross::set_input(const llama_ubatch * ubatch) {
 }
 
 void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
-    mctx->get_attn()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
-    mctx->get_attn()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
+    if (inp_attn->self_k_idxs && inp_attn->self_k_idxs->buffer) {
+        mctx->get_attn()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);
+    }
+    if (inp_attn->self_v_idxs && inp_attn->self_v_idxs->buffer) {
+        mctx->get_attn()->set_input_v_idxs(inp_attn->self_v_idxs, ubatch);
+    }
 
     // kv_rows and the mask stay unallocated if all attention layers have their own (e.g. qwen4exp QSA)
     mctx->get_attn()->set_input_attn_mask(inp_attn->self_attn_mask, ubatch, cparams.causal_attn);
@@ -3572,7 +3576,7 @@ ggml_tensor * llm_graph_context::build_attn(
         k = k_cur;
         v = v_cur;
     } else {
-        // LoD kv=host: a single token goes only to the VRAM ring (no CPU split for the host cache store)
+        // LoD kv=host: a ubatch that fits the VRAM ring goes only there (no CPU split for the host cache store)
         if (!(cparams.lod && static_cast<llama_lod *>(cparams.lod)->skip_store(il, n_tokens))) {
             const auto & k_idxs = inp->get_k_idxs();
             const auto & v_idxs = inp->get_v_idxs();
@@ -3872,7 +3876,7 @@ static ggml_tensor * build_attn_iswa_impl(
         GGML_ASSERT(mctx_cur->get_n_kv() == gctx.n_tokens);
     }
 
-    // LoD kv=host: a single token goes only to the VRAM ring (no CPU split for the host cache store)
+    // LoD kv=host: a ubatch that fits the VRAM ring goes only there (no CPU split for the host cache store)
     const bool store_kv = (!use_kv_cur || hparams.n_layer_kv_from_start >= 0) &&
         !(cparams.lod && !is_swa && static_cast<llama_lod *>(cparams.lod)->skip_store(il, gctx.n_tokens));
 

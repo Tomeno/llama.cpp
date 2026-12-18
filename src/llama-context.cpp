@@ -4664,7 +4664,13 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
     if (memory) {
         LLAMA_LOG_DEBUG("%s: - reading memory module\n", __func__);
 
+        if (lod) {
+            lod->state_load_begin();
+        }
         memory->state_read(io);
+        if (lod) {
+            lod->state_load_end(memory->seq_pos_max(0) + 1);
+        }
     }
 
     return io.n_bytes();
@@ -4682,8 +4688,14 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
 }
 
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    if (lod) {
+        lod->state_load_begin();
+    }
     if (memory) {
         memory->state_read(io, seq_id, flags);
+    }
+    if (lod && memory) {
+        lod->state_load_end(memory->seq_pos_max(seq_id) + 1);
     }
 
     return io.n_bytes();
