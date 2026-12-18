@@ -59,6 +59,8 @@ bool llama_lod_params::parse(const std::string & spec, std::string & err) {
             }
             else if (key == "stats")              { stats              = std::stoi(val) != 0; }
             else if (key == "trace")              { trace              = val; }
+            else if (key == "summary_file")       { summary_file       = val; }
+            else if (key == "summary_pages")      { summary_pages      = std::stoi(val) != 0; }
             else if (key == "trace_every")        { trace_every        = std::max(1, std::stoi(val)); }
             else if (key == "trace_near")         { trace_near         = std::max(0, std::stoi(val)); }
             else if (key == "summary") {
@@ -154,7 +156,7 @@ std::string llama_lod_params::to_string() const {
     os << "chunk_size=" << chunk_size << ",local_window=" << local_window
        << ",state_growth=" << state_growth << ",state_min_size=" << state_min_size
        << ",route_count=" << route_count << ",max_region_size=" << max_region_size << ",dense_first=" << dense_first
-       << ",dense_f16=" << (dense_f16 ? 1 : 0) << ",exact_decode_limit=" << exact_decode_limit << ",route_norm_query=" << route_norm_query
+       << ",dense_f16=" << (dense_f16 ? 1 : 0) << (summary_file.empty() ? std::string() : ",summary_file=" + summary_file + ",summary_pages=" + std::to_string(summary_pages ? 1 : 0)) << ",exact_decode_limit=" << exact_decode_limit << ",route_norm_query=" << route_norm_query
        << ",open_all=" << open_all << ",tile=" << tile << ",prefill=" << (prefill_dense ? "dense" : "lod") << ",summary=" << (summary == 0 ? "mean" : summary == 1 ? "iso" : "diag")
        << ",summary_gamma=" << summary_gamma << ",summary_soft=" << summary_soft << ",summary_route=" << summary_route
        << ",route_gamma=" << route_gamma_eff() << ",route_err=" << route_err << ",pages=" << pages << ",group_union=" << group_union << ",table_q8=" << table_q8
@@ -310,6 +312,7 @@ struct lod_gpu_layer {
     ggml_tensor * pk = nullptr, * pv = nullptr, * pvar = nullptr; // pages: like kc, kvar with P_max rows; pv: F16 [dv, P_max, n_kv_head] mean values
     ggml_tensor * dyn  = nullptr; // I32 [12] pos0, coverage, R, ready, host pointers of K and V (or 0), ring size W (or 0)
     ggml_tensor * ring_k = nullptr, * ring_v = nullptr; // kv=host: [n_embd_kv_gqa, W] of the cache types
+    std::vector<float> vscale; // [dk, n_kv_head] weights of the key variance (summary_file), empty: 1
 
     // archive=host: pinned host copies of the archived K/V rows (same row layout as the cache)
     ggml_backend_buffer_type_t host_buft = nullptr;
@@ -481,6 +484,34 @@ llama_lod::llama_lod(const llama_lod_params & params, int n_layer, int n_head, i
             if (pimpl->sbk) {
                 pimpl->salloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(pimpl->sbk));
             }
+        }
+        if (!params.summary_file.empty()) {
+            // "LODS", version 1, dk, count, then count x (layer, kv head, dk weights)
+            FILE * f = std::fopen(params.summary_file.c_str(), "rb");
+            GGML_ASSERT(f && "LoD: cannot open summary_file");
+            char magic[4];
+            int32_t hdr[3];
+            GGML_ASSERT(std::fread(magic, 1, 4, f) == 4 && std::memcmp(magic, "LODS", 4) == 0 && "LoD: summary_file: bad magic");
+            GGML_ASSERT(std::fread(hdr, sizeof(int32_t), 3, f) == 3 && hdr[0] == 1 && hdr[1] == dk && "LoD: summary_file: bad version or head size");
+            const float g = params.summary_gamma > 0.0f ? params.summary_gamma : 1.0f;
+            int n_used = 0;
+            std::vector<float> w(dk);
+            for (int i = 0; i < hdr[2]; ++i) {
+                int32_t lh[2];
+                GGML_ASSERT(std::fread(lh, sizeof(int32_t), 2, f) == 2 && std::fread(w.data(), sizeof(float), dk, f) == (size_t) dk && "LoD: summary_file: truncated");
+                if (lh[0] < 0 || lh[0] >= n_layer || lh[1] < 0 || lh[1] >= n_head_kv || !pimpl->gpu_layers[lh[0]].active) {
+                    continue;
+                }
+                auto & G = pimpl->gpu_layers[lh[0]];
+                G.vscale.resize((size_t) dk * n_head_kv, 1.0f);
+                for (int d = 0; d < dk; ++d) {
+                    // the kernels multiply the variance by summary_gamma
+                    G.vscale[(size_t) lh[1] * dk + d] = w[d] / g;
+                }
+                n_used++;
+            }
+            std::fclose(f);
+            LLAMA_LOG_INFO("%s: LoD: %d of %d summary weight sets from %s\n", __func__, n_used, hdr[2], params.summary_file.c_str());
         }
         LLAMA_LOG_INFO("%s: LoD gpu: R_max = %lld, state %.1f MiB%s\n", __func__, (long long) pimpl->R_max, total / 1048576.0,
                        params.kv ? (", kv=host, ring " + std::to_string(pimpl->W)).c_str() : "");
@@ -1053,7 +1084,8 @@ static void lod_upload_head(const lod_gpu_layer & G, int h, const lod_head & hs,
                     const float inv = 1.0f / hs.count[r];
                     for (int d = 0; d < dk; ++d) {
                         const float mu = hs.ksum[(size_t) r * dk + d] * inv;
-                        f32[(size_t) r * dk + d] = std::min(std::max(0.0f, hs.ksq[(size_t) r * dk + d] * inv - mu * mu), 65504.0f);
+                        const float w = G.vscale.empty() ? 1.0f : G.vscale[(size_t) h * dk + d];
+                        f32[(size_t) r * dk + d] = std::min(w * std::max(0.0f, hs.ksq[(size_t) r * dk + d] * inv - mu * mu), 65504.0f);
                     }
                 }
                 set_table(G.kvar, f32.data());
@@ -1488,6 +1520,13 @@ void llama_lod::update_gpu() {
                 [&](int64_t p) { return vb + ((size_t) (p - first) * nkv + h) * dv; },
                 use_hint ? hint[il].data() + (size_t) h * cnt : nullptr, 1, &dirty[j], (int32_t) pimpl->P_max, &pdirty[j], &prows[j],
                 old_kv ? &old_kv : nullptr);
+            if (!G.vscale.empty() && params.summary_pages) {
+                for (size_t o = 0; o + 2 * dk + dv <= prows[j].size(); o += 2 * dk + dv) {
+                    for (int d = 0; d < dk; ++d) {
+                        prows[j][o + dk + dv + d] *= G.vscale[(size_t) h * dk + d];
+                    }
+                }
+            }
             if (!scatter) {
                 lod_upload_head(G, h, hs, R_max, dk, dv, pimpl->n_ctx);
                 return;
@@ -1500,7 +1539,8 @@ void llama_lod::update_gpu() {
                 ggml_fp16_t * o = out.data() + i * 3 * dk;
                 for (int d = 0; d < dk; ++d) {
                     const float mu = hs.ksum[(size_t) r * dk + d] * inv;
-                    const float var = std::max(0.0f, hs.ksq[(size_t) r * dk + d] * inv - mu * mu);
+                    const float w   = G.vscale.empty() ? 1.0f : G.vscale[(size_t) h * dk + d];
+                    const float var = w * std::max(0.0f, hs.ksq[(size_t) r * dk + d] * inv - mu * mu);
                     o[d]          = ggml_fp32_to_fp16(mu);
                     o[dk + d]     = ggml_fp32_to_fp16(hs.vsum[(size_t) r * dv + d] * inv);
                     o[2 * dk + d] = ggml_fp32_to_fp16(std::min(var, 65504.0f));

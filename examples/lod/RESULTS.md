@@ -791,3 +791,26 @@ Summary adapter on Nanbeige (`lod_adapt.py --stages summary --route-count 64 --q
 The GPU flash attention decode reads a q8_0 cache once per query head (vec kernel), an f16 cache once per kv group (mma kernel). Fully dense Nanbeige at 32K: q8_0 18.4 t/s, f16 28.7 t/s. `dense_f16=1` (default) gives the `dense_first` layers an f16 cache.
 
 Nanbeige 64K, kv=host, table_q8=1, cache=3000, decode t/s (repeats 2-3): dense_first auto + f16 28.3, auto + q8_0 26.4, dense_first=0 29.5. KL (tail3, 32K, prompt path): f16 mean 0.2132 / median 0.00464, q8_0 0.2104 / 0.00458 (noise). VRAM cost at 128K: +0.8 GB.
+
+## Static summary adapter in the kernels (2026-12-18)
+
+`summary_file=` scales the key variance tables per (layer, kv head, dim) on the host, so every kernel path uses it (routing too, through `route_err`). The ln(n) weight is left at 1: fixing it in training changes the eval error from 0.0368 to 0.0369 (Nanbeige layers 3,4,8,11).
+
+KL, prompt path, 32K, held-out chats. The adapter does not help in the real path:
+
+| model, chat | spec | KL mean | median |
+|---|---|---|---|
+| Nanbeige, chat 3 | default | 0.2132 | 0.00464 |
+| | + summary_file (layers 3,4,8,11) | 0.2196 | 0.00478 |
+| | + summary_file, summary_pages=0 | 0.2188 | 0.00480 |
+| 0.8B, chat 0 | default | 0.00229 | 0.00135 |
+| | + summary_file (static, all 6 layers) | 0.00243 | 0.00141 |
+| | + summary_file, summary_pages=0 | 0.00247 | 0.00144 |
+| | route_err=0 | 0.00262 | 0.00146 |
+| | route_err=0 + summary_file | 0.00276 | 0.00154 |
+| | route 16, no pages (two-tier) | 0.00209 | 0.00131 |
+| | route 16, no pages + summary_file | 0.00219 | 0.00136 |
+| 0.8B, chat 3 | default | 0.00298 | 0.00146 |
+| | + summary_file | 0.00299 | 0.00149 |
+
+The per-layer output error the trainer minimizes (-16% on Nanbeige) does not carry over to KL.

@@ -137,6 +137,16 @@ class RouteAd(torch.nn.Module):
         return sc.masked_fill(~it.nz[None, None], -torch.inf)
 
 
+def write_summary_bin(path, gvecs):
+    """gvecs: {(layer, kv head): [dk] array}. Format of src/llama-lod.cpp summary_file."""
+    import struct
+    dk = len(next(iter(gvecs.values())))
+    with open(path, "wb") as f:
+        f.write(b"LODS" + struct.pack("<3i", 1, dk, len(gvecs)))
+        for (il, h), g in sorted(gvecs.items()):
+            f.write(struct.pack("<2i", int(il), int(h)) + np.asarray(g, dtype="<f4").tobytes())
+
+
 class SumAd(torch.nn.Module):
     def __init__(self, dk, gamma):
         super().__init__()
@@ -209,7 +219,9 @@ def main():
     ap.add_argument("--metric-pow", type=float, default=1.0)
     ap.add_argument("--route-target", choices=["mass", "max", "recall"], default="mass")
     ap.add_argument("--heavy", type=float, default=0.01, help="dense weight above which a key counts as heavy")
+    ap.add_argument("--fix-lnw", action="store_true", help="keep the ln(n) weight at 1 (train only gvec)")
     ap.add_argument("--out")
+    ap.add_argument("--out-bin", help="write the summary weights for LLAMA_LOD summary_file=")
     ap.add_argument("--device", default="cuda")
     a = ap.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -291,7 +303,10 @@ def main():
     if "summary" in stages:
         for it in allit:
             fix_routing(rts[(it.layer, it.kvh)] if use_rt else base_rt, it, a)
-        opt = torch.optim.Adam([p for m in sas.values() for p in m.parameters()], lr=a.lr)
+        if a.fix_lnw:
+            for m in sas.values():
+                m.lnw.requires_grad_(False)
+        opt = torch.optim.Adam([p for m in sas.values() for p in m.parameters() if p.requires_grad], lr=a.lr)
         for step in range(1, a.steps + 1):
             opt.zero_grad()
             for it in data["train"]:
@@ -306,6 +321,8 @@ def main():
     if a.out:
         torch.save({"route": {f"{k[0]}.{k[1]}": m.state_dict() for k, m in rts.items()},
                     "summary": {f"{k[0]}.{k[1]}": m.state_dict() for k, m in sas.items()}}, a.out)
+    if a.out_bin and "summary" in stages:
+        write_summary_bin(a.out_bin, {k: m.gvec.detach().float().cpu().numpy() for k, m in sas.items()})
 
 
 if __name__ == "__main__":

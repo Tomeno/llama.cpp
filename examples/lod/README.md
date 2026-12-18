@@ -128,6 +128,8 @@ corrected mass. Further keys:
 | `layers=a-b:c-d` | LoD only on these layers, dense attention elsewhere |
 | `dense_first=N` | the first N attention layers keep dense attention; -1 (default): n_attn/12, so 3 on Nanbeige (44), 0 on Qwen3.5-0.8B (6); with `kv=host` their KV cache stays in VRAM |
 | `dense_f16=0/1` | 1: the dense attention layers keep an f16 cache when the cache type is quantized (GPU flash attention decode reads a quantized cache once per query head) |
+| `summary_file=path` | per (layer, kv head, dim) weights of the key variance in the closed summaries, written by `lod_adapt.py --out-bin` |
+| `summary_pages=0/1` | 1: the summary_file weights also apply to the page summaries |
 | `rc_layers=a-b/N:c-d/M` | per-layer `route_count` (gpu) |
 | `pr_layers=a-b/N:c-d/M` | per-layer `prefill_route` (gpu) |
 | `archive=gpu\|host` | host: decode reads opened members from a pinned host copy of the archive, zero-copy over PCIe (a prototype of the CPU/GPU split; the KV cache in VRAM is still complete) |

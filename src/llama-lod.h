@@ -84,6 +84,9 @@ struct llama_lod_params {
     // route trace for paging/cache simulation (examples/lod/lod_cache_sim.py): every LoD query
     // whose position is a multiple of trace_every writes one record to the file named by trace
     std::string trace;
+    // trained per-dimension weights of the key variance in the closed summaries (examples/lod/lod_adapt.py --out-bin)
+    std::string summary_file;
+    bool        summary_pages = true; // the weights also apply to the page summaries
     int32_t     trace_every    = 1;
     int32_t     trace_near     = 8;     // also log the regions ranked just after the routed ones
     int32_t     impl           = -1;    // -1 auto, 0 cpu reference, 1 gpu
