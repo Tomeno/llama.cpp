@@ -1032,7 +1032,7 @@ void llama_lod::begin_ubatch(const llama_ubatch & ubatch) {
             if (ubatch.n_tokens > 1) {
                 pimpl->cache_pos = pos0 + ubatch.n_tokens;
                 pimpl->n_refresh = 0;
-            } else if (pos0 - pimpl->cache_pos >= std::min<int64_t>(params.cache_every, (int64_t) 16 << std::min(pimpl->n_refresh, 8))) {
+            } else if (pos0 - pimpl->cache_pos >= std::min<int64_t>(params.cache_every, (int64_t) 4 << std::min(pimpl->n_refresh, 10))) {
                 refresh_cache();
                 pimpl->cache_pos = pos0;
                 pimpl->n_refresh++;

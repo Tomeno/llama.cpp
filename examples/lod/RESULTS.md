@@ -853,3 +853,17 @@ kv=host: prompt ubatches that fit the ring no longer store into the host cache f
 | kv=host,table_q8=1,cache=1000 | 0.287948 / 0.004507 | same bits | same bits |
 
 The kv=host store change moved Nanbeige KL from 0.2929 / 0.00440 to 0.2879 / 0.00451 (noise for this model); the 0.8B is unchanged (0.002613 / 0.001587). llama-bench at 64K, kv=host: pp2048 682, tg32 31.0 t/s (the depth state is loaded before each repeat and keeps its regions).
+
+## Decode with the KV cache in host RAM over long replies (2026-12-18)
+
+llama-bench tg decodes random tokens; with kv=host it showed tg64 21-25 t/s at 64K (VRAM 29.9). Real text (`llama-lod-gen`, LOD_GEN_BENCH=640, greedy, `tg_win` = t/s of every 64 tokens), Nanbeige 64K passkey:
+
+| KV cache | t/s over 640 | first 64 | later windows |
+|---|---|---|---|
+| VRAM (`LLAMA_LOD=1`) | 32.1 | 31.2 | 30.7-33.5 |
+| host, cache=0 | 22.4 | 21.3 | 21.0-24.6 |
+| host, cache=3000 | 31.5 | 27.0 | 30.7-33.6 |
+
+With the VRAM cache, decode matches the all-VRAM speed after the first refresh. The exact kernel at 64K (nsys, per layer and token): VRAM 83 us, host without cache 440 us. First cache refresh after 4 tokens instead of 16 (then doubling up to cache_every): first window 27.0 -> 29.0 t/s; after every token 28.8.
+
+128K (132K prompt), cache=3000: 26.9 t/s over 640, windows 23.8-28.2. cache=4500 and 6000 do not fit next to the 1.9 GB prompt compute buffer.

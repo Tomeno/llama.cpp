@@ -191,8 +191,10 @@ int main(int argc, char ** argv) {
             const auto t2 = std::chrono::steady_clock::now();
             double tg_tps = NAN;
             std::vector<llama_token> bench_toks;
+            std::vector<double> tg_win; // tokens/s of every 64 bench tokens
             if (n_bench > 0 && pos + n_bench <= n_ctx) {
                 const auto t3 = std::chrono::steady_clock::now();
+                auto tw = t3;
                 for (int step = 0; step < n_bench; ++step) {
                     const float * logits = llama_get_logits_ith(ctx, -1);
                     int best = 0;
@@ -206,6 +208,11 @@ int main(int argc, char ** argv) {
                         LOG_ERR("decode failed\n");
                         return 1;
                     }
+                    if ((step + 1) % 64 == 0) {
+                        const auto now = std::chrono::steady_clock::now();
+                        tg_win.push_back(64.0 / std::chrono::duration<double>(now - tw).count());
+                        tw = now;
+                    }
                 }
                 tg_tps = n_bench / std::chrono::duration<double>(std::chrono::steady_clock::now() - t3).count();
             }
@@ -218,7 +225,7 @@ int main(int argc, char ** argv) {
                 { "answer", answer }, { "output", out }, { "correct", correct }, { "lp_answer", lp_answer },
                 { "t_prompt", std::chrono::duration<double>(t1 - t0).count() },
                 { "t_gen", std::chrono::duration<double>(t2 - t1).count() },
-                { "tg_tps", tg_tps }, { "bench_tokens", bench_toks },
+                { "tg_tps", tg_tps }, { "tg_win", tg_win }, { "bench_tokens", bench_toks },
             };
             for (auto it = task.begin(); it != task.end(); ++it) {
                 if (it.key() != "prompt" && !rec.contains(it.key())) {

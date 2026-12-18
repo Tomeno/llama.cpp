@@ -99,7 +99,7 @@ struct llama_lod_params {
     // reads older positions zero-copy
     int32_t     kv             = 0;
     // gpu, kv=host with group_union: MiB of VRAM that cache the members of the most often opened regions
-    // (refreshed from the host cache every cache_every decoded tokens; 0: off)
+    // (refreshed from the host cache after 4, 8, 16, ... decoded tokens, then every cache_every; 0: off)
     int32_t     cache          = 0;
     int32_t     cache_every    = 256;
     // layers using LoD (the others keep dense attention), e.g. "layers=0-9:20-21"; empty: all
