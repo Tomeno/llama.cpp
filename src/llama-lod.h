@@ -105,6 +105,11 @@ struct llama_lod_params {
     // (refreshed from the host cache after 4, 8, 16, ... decoded tokens, then every cache_every; 0: off)
     int32_t     cache          = 0;
     int32_t     cache_every    = 256;
+    // kv=host, accuracy test of a low-precision tier: K/V rows older than the ring and below this share of the
+    // context are rounded through kv_old_type in the host cache
+    float       kv_old         = 0.0f;
+    std::string kv_old_type    = "q4_0";
+    int32_t     kv_old_skip    = 0; // the first positions stay at the cache type
     // layers using LoD (the others keep dense attention), e.g. "layers=0-9:20-21"; empty: all
     std::vector<std::pair<int, int>> layers;
     // per-layer route_count overrides, e.g. "rc_layers=0-21/32:22-43/8" (gpu implementation)
@@ -169,6 +174,7 @@ struct llama_lod {
 
     // kv=host: copy the ring rows of positions not yet in the host KV cache there (call before reading the cache)
     void flush();
+    void round_old(int64_t p0, int64_t p1); // kv_old: round host K/V rows of positions [p0, p1) through kv_old_type
     // around a load of the KV cache from a saved state with n_pos positions: rebuilds the state if the loaded cache differs
     void state_load_begin();
     void state_load_end(int64_t n_pos);

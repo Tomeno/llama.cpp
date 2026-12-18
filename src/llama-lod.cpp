@@ -82,6 +82,9 @@ bool llama_lod_params::parse(const std::string & spec, std::string & err) {
             else if (key == "prefill_pages")      { prefill_pages      = std::stof(val); }
             else if (key == "cache")              { cache              = std::stoi(val); }
             else if (key == "cache_every")        { cache_every        = std::max(1, std::stoi(val)); }
+            else if (key == "kv_old")             { kv_old             = std::stof(val); }
+            else if (key == "kv_old_type")        { kv_old_type        = val; }
+            else if (key == "kv_old_skip")        { kv_old_skip        = std::max(0, std::stoi(val)); }
             else if (key == "route_gamma")        { route_gamma        = std::stof(val); }
             else if (key == "rebalance")          { rebalance          = std::max(0, std::stoi(val)); }
             else if (key == "rebalance_min")      { rebalance_min      = std::max(1, std::stoi(val)); }
@@ -163,7 +166,8 @@ std::string llama_lod_params::to_string() const {
        << ",route_gamma=" << route_gamma_eff() << ",route_err=" << route_err << ",pages=" << pages << ",group_union=" << group_union << ",table_q8=" << table_q8
        << ",tile_union=" << tile_union << ",prefill_route=" << prefill_route << ",prefill_pages=" << prefill_pages
        << ",rebalance=" << rebalance << ",rebalance_min=" << rebalance_min << ",rebalance_grow=" << rebalance_grow
-       << ",impl=" << (impl < 0 ? "auto" : impl == 0 ? "cpu" : "gpu") << ",archive=" << (archive ? "host" : "gpu") << ",kv=" << (kv ? "host" : "gpu") << ",cache=" << cache;
+       << ",impl=" << (impl < 0 ? "auto" : impl == 0 ? "cpu" : "gpu") << ",archive=" << (archive ? "host" : "gpu") << ",kv=" << (kv ? "host" : "gpu") << ",cache=" << cache
+       << (kv_old > 0.0f ? ",kv_old=" + std::to_string(kv_old) + ",kv_old_type=" + kv_old_type : std::string());
     if (!rc_layers.empty()) {
         os << ",rc_layers=";
         for (size_t i = 0; i < rc_layers.size(); ++i) {
@@ -373,6 +377,7 @@ struct llama_lod::impl {
     int64_t W     = 0;                  // kv=host: ring size
     int64_t n_written = 0;              // kv=host: positions < n_written are in the ring or the host cache
     int64_t n_stored  = 0;              // kv=host: positions < n_stored are in the host cache
+    int64_t n_old     = 0;              // kv_old: positions < n_old are rounded through kv_old_type
     int64_t slots     = 0;              // VRAM cache: slots per kv head and layer
     int64_t slot_b    = 0;              // VRAM cache: bytes of a slot (K row + V row of one head)
     int64_t cache_pos = 0;              // VRAM cache: position of the last refresh
@@ -1056,6 +1061,14 @@ void llama_lod::begin_ubatch(const llama_ubatch & ubatch) {
                 pimpl->n_stored = pos0 + ubatch.n_tokens; // stored by the graph
             }
             pimpl->n_written = pos0 + ubatch.n_tokens;
+            if (params.kv_old > 0.0f) {
+                pimpl->n_old = std::max<int64_t>(std::min(pimpl->n_old, pos0), params.kv_old_skip);
+                const int64_t e = std::min({ (int64_t) (params.kv_old * pos0), pimpl->n_stored, pos0 - pimpl->W });
+                if (e > pimpl->n_old) {
+                    round_old(pimpl->n_old, e);
+                    pimpl->n_old = e;
+                }
+            }
         }
         if (pimpl->ring_idx) {
             const int64_t n = ubatch.n_tokens;
@@ -2411,6 +2424,37 @@ void llama_lod::replay_to(int64_t pos0) {
         pimpl->cache_pos = pos0;
         pimpl->n_refresh = 0;
     }
+}
+
+void llama_lod::round_old(int64_t p0, int64_t p1) {
+    ggml_type t2 = GGML_TYPE_COUNT;
+    for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
+        const char * name = ggml_type_name((ggml_type) t);
+        if (name && params.kv_old_type == name) {
+            t2 = (ggml_type) t;
+        }
+    }
+    GGML_ASSERT(t2 != GGML_TYPE_COUNT && ggml_get_type_traits_cpu(t2)->from_float && "LoD: kv_old_type: unknown type");
+    lod_parallel_for(pimpl->gpu_layers.size(), [&](size_t il) {
+        auto & G = pimpl->gpu_layers[il];
+        if (!G.active || !G.k_src) {
+            return;
+        }
+        std::vector<float> f;
+        std::vector<char> q;
+        for (int kv = 0; kv < 2; ++kv) {
+            const ggml_type t = kv == 0 ? G.k_type : G.v_type;
+            const size_t nb2 = kv == 0 ? G.k_nb2 : G.v_nb2;
+            char * data = (char *) (kv == 0 ? G.k_src : G.v_src)->data + (kv == 0 ? G.k_offs : G.v_offs) + p0 * nb2;
+            const int64_t n_el = (p1 - p0) * (int64_t) n_head_kv * (kv == 0 ? dk : dv);
+            f.resize(n_el);
+            q.resize(ggml_row_size(t2, n_el));
+            ggml_get_type_traits(t)->to_float(data, f.data(), n_el);
+            ggml_get_type_traits_cpu(t2)->from_float(f.data(), q.data(), n_el);
+            ggml_get_type_traits(t2)->to_float(q.data(), f.data(), n_el);
+            ggml_get_type_traits_cpu(t)->from_float(f.data(), data, n_el);
+        }
+    });
 }
 
 void llama_lod::flush() {
