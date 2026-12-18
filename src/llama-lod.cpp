@@ -85,6 +85,7 @@ bool llama_lod_params::parse(const std::string & spec, std::string & err) {
             else if (key == "kv_old")             { kv_old             = std::stof(val); }
             else if (key == "kv_old_type")        { kv_old_type        = val; }
             else if (key == "kv_old_skip")        { kv_old_skip        = std::max(0, std::stoi(val)); }
+            else if (key == "kv_old_promote")     { kv_old_promote     = std::stoi(val); }
             else if (key == "route_gamma")        { route_gamma        = std::stof(val); }
             else if (key == "rebalance")          { rebalance          = std::max(0, std::stoi(val)); }
             else if (key == "rebalance_min")      { rebalance_min      = std::max(1, std::stoi(val)); }
@@ -360,6 +361,9 @@ struct lod_gpu_layer {
     ggml_tensor * ctab  = nullptr;
     ggml_tensor * arena = nullptr; // I8 [n_kv_head * slots * slot_bytes]: K row + V row per slot
     ggml_tensor * otrace = nullptr; // I32 [n_kv_head, n_ctx]: exact reads of each key (open_trace)
+    std::vector<char>    kv_orig[2]; // kv_old_promote: K/V rows before rounding
+    std::vector<int32_t> ot_prev;    // kv_old_promote: otrace at the last call
+    std::vector<int32_t> last;       // kv_old_promote: [n_ctx, n_kv_head] decoded token of the last exact read (-1: none)
     std::vector<std::vector<float>>                score;  // per kv head: decayed open count of each region
     std::vector<std::vector<float>>                pscore; // per kv head: decayed open count of each page
     struct cslot { int r, n, s; }; // region, cached members, first slot
@@ -378,6 +382,9 @@ struct llama_lod::impl {
     int64_t n_written = 0;              // kv=host: positions < n_written are in the ring or the host cache
     int64_t n_stored  = 0;              // kv=host: positions < n_stored are in the host cache
     int64_t n_old     = 0;              // kv_old: positions < n_old are rounded through kv_old_type
+    int64_t n_promoted = 0, n_promote_calls = 0; // kv_old_promote: restored key rows, decoded tokens
+    int64_t n_hot = 0;                  // kv_old_promote: rounded rows that are hot now
+    double  hot_sum = 0.0;              // kv_old_promote: sum of n_hot over decoded tokens
     int64_t slots     = 0;              // VRAM cache: slots per kv head and layer
     int64_t slot_b    = 0;              // VRAM cache: bytes of a slot (K row + V row of one head)
     int64_t cache_pos = 0;              // VRAM cache: position of the last refresh
@@ -492,7 +499,7 @@ llama_lod::llama_lod(const llama_lod_params & params, int n_layer, int n_head, i
                 G.pscore.assign(n_head_kv, std::vector<float>(pimpl->P_max, 0.0f));
                 G.cached.assign(n_head_kv, {});
             }
-            if (!params.open_trace.empty()) {
+            if (!params.open_trace.empty() || params.kv_old_promote) {
                 G.otrace = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_head_kv, n_ctx);
             }
             if (params.kv) {
@@ -616,6 +623,19 @@ llama_lod::~llama_lod() {
     pimpl->wait();
     if (!params.open_trace.empty()) {
         write_open_trace();
+    }
+    if (params.kv_old_promote) {
+        int64_t n_rows = 0;
+        for (const auto & G : pimpl->gpu_layers) {
+            if (!G.last.empty()) {
+                n_rows += (pimpl->n_old - params.kv_old_skip) * n_head_kv;
+            }
+        }
+        // the common logger may be stopped when the context is freed
+        fprintf(stderr, "%s: LoD kv_old_promote: %lld key rows restored over %lld decoded tokens (%.1f per token), hot share of the rounded rows: mean %.4f, end %.4f\n",
+                       __func__, (long long) pimpl->n_promoted, (long long) pimpl->n_promote_calls,
+                       (double) pimpl->n_promoted / std::max<int64_t>(1, pimpl->n_promote_calls),
+                       pimpl->hot_sum / std::max<int64_t>(1, pimpl->n_promote_calls) / std::max<int64_t>(1, n_rows), (double) pimpl->n_hot / std::max<int64_t>(1, n_rows));
     }
     if (pimpl->salloc) { ggml_gallocr_free(pimpl->salloc); }
     if (pimpl->sbk)    { ggml_backend_free(pimpl->sbk); }
@@ -1061,6 +1081,9 @@ void llama_lod::begin_ubatch(const llama_ubatch & ubatch) {
                 pimpl->n_stored = pos0 + ubatch.n_tokens; // stored by the graph
             }
             pimpl->n_written = pos0 + ubatch.n_tokens;
+            if (params.kv_old_promote && ubatch.n_tokens == 1) {
+                promote_hot();
+            }
             if (params.kv_old > 0.0f) {
                 pimpl->n_old = std::max<int64_t>(std::min(pimpl->n_old, pos0), params.kv_old_skip);
                 const int64_t e = std::min({ (int64_t) (params.kv_old * pos0), pimpl->n_stored, pos0 - pimpl->W });
@@ -2435,6 +2458,8 @@ void llama_lod::round_old(int64_t p0, int64_t p1) {
         }
     }
     GGML_ASSERT(t2 != GGML_TYPE_COUNT && ggml_get_type_traits_cpu(t2)->from_float && "LoD: kv_old_type: unknown type");
+    // hot rows that age into the rounded range stay as they are
+    std::vector<int64_t> n_skip(pimpl->gpu_layers.size(), 0);
     lod_parallel_for(pimpl->gpu_layers.size(), [&](size_t il) {
         auto & G = pimpl->gpu_layers[il];
         if (!G.active || !G.k_src) {
@@ -2444,17 +2469,106 @@ void llama_lod::round_old(int64_t p0, int64_t p1) {
         std::vector<char> q;
         for (int kv = 0; kv < 2; ++kv) {
             const ggml_type t = kv == 0 ? G.k_type : G.v_type;
+            const size_t nb1 = kv == 0 ? G.k_nb1 : G.v_nb1;
             const size_t nb2 = kv == 0 ? G.k_nb2 : G.v_nb2;
-            char * data = (char *) (kv == 0 ? G.k_src : G.v_src)->data + (kv == 0 ? G.k_offs : G.v_offs) + p0 * nb2;
-            const int64_t n_el = (p1 - p0) * (int64_t) n_head_kv * (kv == 0 ? dk : dv);
-            f.resize(n_el);
-            q.resize(ggml_row_size(t2, n_el));
-            ggml_get_type_traits(t)->to_float(data, f.data(), n_el);
-            ggml_get_type_traits_cpu(t2)->from_float(f.data(), q.data(), n_el);
-            ggml_get_type_traits(t2)->to_float(q.data(), f.data(), n_el);
-            ggml_get_type_traits_cpu(t)->from_float(f.data(), data, n_el);
+            const int64_t d = kv == 0 ? dk : dv;
+            char * base = (char *) (kv == 0 ? G.k_src : G.v_src)->data + (kv == 0 ? G.k_offs : G.v_offs);
+            if (params.kv_old_promote) {
+                auto & o = G.kv_orig[kv];
+                o.resize((size_t) pimpl->n_ctx * nb2);
+                std::memcpy(o.data() + p0 * nb2, base + p0 * nb2, (size_t) (p1 - p0) * nb2);
+            }
+            f.resize(d);
+            q.resize(ggml_row_size(t2, d));
+            for (int64_t p = p0; p < p1; ++p) {
+                for (int h = 0; h < n_head_kv; ++h) {
+                    if (!G.last.empty() && G.last[p * n_head_kv + h] >= 0) {
+                        n_skip[il] += kv == 0;
+                        continue;
+                    }
+                    char * row = base + p * nb2 + h * nb1;
+                    ggml_get_type_traits(t)->to_float(row, f.data(), d);
+                    ggml_get_type_traits_cpu(t2)->from_float(f.data(), q.data(), d);
+                    ggml_get_type_traits(t2)->to_float(q.data(), f.data(), d);
+                    ggml_get_type_traits_cpu(t)->from_float(f.data(), row, d);
+                }
+            }
         }
     });
+    for (int64_t n : n_skip) {
+        pimpl->n_hot += n;
+    }
+}
+
+void llama_lod::promote_hot() {
+    ggml_type t2 = GGML_TYPE_COUNT;
+    for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
+        const char * name = ggml_type_name((ggml_type) t);
+        if (name && params.kv_old_type == name) {
+            t2 = (ggml_type) t;
+        }
+    }
+    GGML_ASSERT(t2 != GGML_TYPE_COUNT);
+    const int32_t tok = (int32_t) pimpl->n_promote_calls++;
+    const int32_t T = params.kv_old_promote;
+    std::vector<int32_t> cnt;
+    std::vector<float> f;
+    std::vector<char> q;
+    for (auto & G : pimpl->gpu_layers) {
+        if (!G.active || !G.k_src || !G.otrace) {
+            continue;
+        }
+        const size_t ne = ggml_nelements(G.otrace);
+        cnt.resize(ne);
+        ggml_backend_tensor_get(G.otrace, cnt.data(), 0, ggml_nbytes(G.otrace));
+        if (G.ot_prev.size() != ne) {
+            // first decoded token: reads of the prompt do not count
+            G.ot_prev = cnt;
+            G.last.assign(ne, -1);
+            continue;
+        }
+        // copy a row from the originals (restore) or round it again (demote)
+        auto set_row = [&](int64_t p, int h, bool restore) {
+            for (int kv = 0; kv < 2; ++kv) {
+                const ggml_type t = kv == 0 ? G.k_type : G.v_type;
+                const size_t nb1 = kv == 0 ? G.k_nb1 : G.v_nb1;
+                const size_t nb2 = kv == 0 ? G.k_nb2 : G.v_nb2;
+                const int64_t d = kv == 0 ? dk : dv;
+                char * row = (char *) (kv == 0 ? G.k_src : G.v_src)->data + (kv == 0 ? G.k_offs : G.v_offs) + p * nb2 + h * nb1;
+                const char * orig = G.kv_orig[kv].data() + p * nb2 + h * nb1;
+                if (restore) {
+                    std::memcpy(row, orig, nb1);
+                } else {
+                    f.resize(d);
+                    q.resize(ggml_row_size(t2, d));
+                    ggml_get_type_traits(t)->to_float(orig, f.data(), d);
+                    ggml_get_type_traits_cpu(t2)->from_float(f.data(), q.data(), d);
+                    ggml_get_type_traits(t2)->to_float(q.data(), f.data(), d);
+                    ggml_get_type_traits_cpu(t)->from_float(f.data(), row, d);
+                }
+            }
+        };
+        for (size_t i = 0; i < ne; ++i) {
+            const int64_t p = (int64_t) i / n_head_kv;
+            const bool rounded = p >= params.kv_old_skip && p < pimpl->n_old && !G.kv_orig[0].empty();
+            if (cnt[i] != G.ot_prev[i]) {
+                if (G.last[i] < 0 && rounded) {
+                    set_row(p, (int) (i % n_head_kv), true);
+                    pimpl->n_promoted++;
+                    pimpl->n_hot++;
+                }
+                G.last[i] = tok;
+            } else if (G.last[i] >= 0 && tok - G.last[i] >= T) {
+                G.last[i] = -1;
+                if (rounded) {
+                    set_row(p, (int) (i % n_head_kv), false);
+                    pimpl->n_hot--;
+                }
+            }
+        }
+        G.ot_prev.swap(cnt);
+    }
+    pimpl->hot_sum += (double) pimpl->n_hot;
 }
 
 void llama_lod::flush() {

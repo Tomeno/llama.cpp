@@ -988,3 +988,17 @@ Long document-QA chats (answers at the end), first 64 kept, all tokens / assista
 | oldest 50% q4_0 | 0.00740 / 0.00881 | 0.429 / 0.0162 |
 
 At 60K the whole text moves only ~10%, but the answers (about 1060 tokens each, so noisy) move 30-50%: retrieval reads old keys exactly. All-but-ring q4_0 would cut the Nanbeige 256K host KV from about 23.4 to 12.6 GB.
+
+### Hot keys promoted back (`kv_old_promote=T`)
+
+Emulation of a cold tier that promotes keys on use: the rounded rows' original values are kept aside; after each decoded token, the rounded rows of keys read exactly by that token get their original values back, and a key not read for T decoded tokens is rounded again. `lod-kld` with `LOD_KLD_DECODE_FROM` (positions from there on one token per batch, decode kernels). Long document-QA chats, q4_0 for all but the first 64 positions and the ring, last ~6K tokens decoded and scored. Rows are (key, KV head) pairs; hot share is of the rounded rows, averaged over the decoded tokens.
+
+| tier | Nanbeige 60K all / assistant KL | rows promoted / token | hot share | 0.8B 59K all / assistant KL | rows / token | hot share |
+|---|---|---|---|---|---|---|
+| none | 0.2460 / 0.00730 | | | 0.00433 / 0.00266 | | |
+| q4_0, no promotion | 0.2542 / 0.01167 | | | 0.00576 / 0.00622 | | |
+| q4_0, T = 64 | 0.2484 / 0.00724 | 31487 | 0.31 | 0.00456 / 0.00275 | 1042 | 0.26 |
+| q4_0, T = 256 | 0.2494 / 0.00724 | 10844 | 0.48 | 0.00460 / 0.00288 | 393 | 0.43 |
+| q4_0, T = 1024 | 0.2426 / 0.00707 | 4012 | 0.66 | 0.00465 / 0.00311 | 149 | 0.60 |
+
+The first read of a key at q4_0 costs nothing measurable; the loss came from keys read again and again (an answer rereads its passage). With T = 64 the answers are back at the q8_0 level. The cost: Nanbeige promotes ~31K rows (~2K 16-key pages, ~8.6 MB of q8_0 K+V) per token, and a third of the old rows is hot at any time.

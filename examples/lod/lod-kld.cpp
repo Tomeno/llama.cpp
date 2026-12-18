@@ -10,6 +10,7 @@
 // Environment:
 //   LOD_KLD_SPEC   LoD settings for the LoD context (default "1": paper settings)
 //   LOD_KLD_NTOK   number of tokens to evaluate (default: the context size)
+//   LOD_KLD_DECODE_FROM  positions from here on are processed one token per batch (decode kernels)
 //   LOD_KLD_START  first scored position (default: exact_decode_limit of the spec,
 //                  i.e. where LoD starts to differ from dense attention)
 //   LOD_KLD_EVERY  print running results every this many tokens (default 1024)
@@ -196,8 +197,9 @@ int main(int argc, char ** argv) {
     int next_report = start + every;
     FILE * fdump = std::getenv("LOD_KLD_DUMP") ? std::fopen(std::getenv("LOD_KLD_DUMP"), "w") : nullptr;
 
-    for (int i0 = 0; i0 < n_tok - 1; i0 += n_batch) {
-        const int n = std::min(n_batch, n_tok - 1 - i0);
+    const int dec_from = std::getenv("LOD_KLD_DECODE_FROM") ? std::atoi(std::getenv("LOD_KLD_DECODE_FROM")) : n_tok;
+    for (int i0 = 0, n = 0; i0 < n_tok - 1; i0 += n) {
+        n = i0 >= dec_from ? 1 : std::min({ n_batch, n_tok - 1 - i0, dec_from - i0 });
         for (llama_context * ctx : { ctx_dense, ctx_lod }) {
             if (ctx == ctx_lod && i0 < rb) {
                 continue;
