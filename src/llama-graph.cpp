@@ -3635,7 +3635,7 @@ ggml_tensor * llm_graph_context::build_attn(
         v = v_cur;
     } else {
         // LoD kv=host: a ubatch that fits the VRAM ring goes only there (no CPU split for the host cache store)
-        if (!(cparams.lod && static_cast<llama_lod *>(cparams.lod)->skip_store(il, n_tokens))) {
+        if (!(cparams.lod && mask == nullptr && static_cast<llama_lod *>(cparams.lod)->skip_store(il, n_tokens))) {
             const auto & k_idxs = inp->get_k_idxs();
             const auto & v_idxs = inp->get_v_idxs();
 
@@ -3653,7 +3653,8 @@ ggml_tensor * llm_graph_context::build_attn(
     const auto & kv_rows = inp->self_attn_mask.rows;
 
     ggml_tensor * cur = nullptr;
-    if (cparams.lod && !cparams.training && !cparams.state_grad && static_cast<llama_lod *>(cparams.lod)->applies(il)) {
+    // a model mask (e.g. a sparse attention selection) keeps the layer on its own path
+    if (cparams.lod && !cparams.training && !cparams.state_grad && mask == nullptr && static_cast<llama_lod *>(cparams.lod)->applies(il)) {
         // Level-of-Detail attention: replaces the dense attention of this layer
         // (a KV rotation is fine: q and k share it, and the output is rotated back below)
         GGML_ASSERT(kq_b == nullptr && sinks == nullptr &&
