@@ -958,3 +958,33 @@ Region statistics (stats part of the same script): LoD-like attention (top-64 re
 | q8_0 means, no variance | 544 | 0.0111 |
 
 Implemented the f16 row: the host keeps per region the mean key, key variance and mean value in f16 (Welford update; was fp32 sums of keys, squared keys and values), and the same for the last page of a paged region. KL vs the fp32 build: prompt path 0.8B chat 0.001281 / 0.001295, Nanbeige chat 0.007969 / 0.007647, Nanbeige kv=host 0.007823 / 0.008339; decode (0.8B, 4 texts) 0.000470 / 0.000438, 0.000416 / 0.000441, 0.000453 / 0.000481, 0.000471 / 0.000472 (noise). Nanbeige 128K, kv=host, cache=1500: peak RSS 18.6 -> 17.1 GB, pp 641 / 666, tg 23.3 / 22.1 t/s. At 256K the region state goes from about 4.1 to 2.1 GB.
+
+## Low-precision tier for old keys (`kv_old` test option, 2026-12-18)
+
+kv=host, `kv_old=F,kv_old_type=T,kv_old_skip=S`: before each ubatch, the host K/V rows of positions from S up to F x position (and older than the VRAM ring, W = 4096) are rounded through T in place (q8_0 -> T -> q8_0). This measures the accuracy of such a tier without new storage. Prompt path KL vs dense, baseline is kv=host without rounding.
+
+`-c 20480`, positions 8192.. scored (all tokens / assistant tokens):
+
+| tier | 0.8B chat | 0.8B agent | Nanbeige chat | Nanbeige agent |
+|---|---|---|---|---|
+| none | 0.00132 / 0.00127 | 0.00250 / 0.00250 | 0.0078 / 0.0039 | 0.0085 / 0.0032 |
+| oldest 40% q4_0 | 0.00201 / 0.00174 | 0.00291 / 0.00290 | 0.0105 / 0.0054 | 0.0131 / 0.0047 |
+| oldest 80% q4_0 | 0.00217 / 0.00187 | 0.00318 / 0.00318 | 0.0104 / 0.0054 | 0.0140 / 0.0048 |
+| oldest 60% q5_0 | 0.00157 / 0.00139 | 0.00275 / 0.00276 | 0.0089 / 0.0045 | 0.0108 / 0.0036 |
+| oldest 80% q4_0, first 64 kept | 0.00142 | 0.00284 | 0.0085 | 0.0102 |
+| oldest 80% q4_0, first 1024 kept | 0.00143 | 0.00316 | 0.0086 | 0.0108 |
+| all but ring q4_1, first 64 kept | 0.00145 | 0.00311 | 0.0083 | 0.0134 |
+| all but ring iq4_nl, first 64 kept | 0.00136 | 0.00308 | 0.0082 | 0.0136 |
+
+Most of the 4-bit damage is the first positions (attention sink): keeping 64 of them at q8_0 brings an 80% q4_0 tier to +8-20% KL.
+
+Long document-QA chats (answers at the end), first 64 kept, all tokens / assistant tokens:
+
+| tier | 0.8B 59K (scored 51200..) | Nanbeige 60K (scored 52224.., -ub 1024) |
+|---|---|---|
+| none | 0.00731 / 0.00666 | 0.405 / 0.0113 |
+| all but ring q4_0 | 0.00796 / 0.01003 | 0.448 / 0.0150 |
+| oldest 80% q4_0 | 0.00803 / 0.00968 | 0.444 / 0.0154 |
+| oldest 50% q4_0 | 0.00740 / 0.00881 | 0.429 / 0.0162 |
+
+At 60K the whole text moves only ~10%, but the answers (about 1060 tokens each, so noisy) move 30-50%: retrieval reads old keys exactly. All-but-ring q4_0 would cut the Nanbeige 256K host KV from about 23.4 to 12.6 GB.
