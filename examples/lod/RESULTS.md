@@ -1023,3 +1023,15 @@ Read rate beats age, but the keys an answer needs were cold before the answer, s
 ### Low-rank score correction for quantized keys (offline)
 
 `runs/lod/acc/score_corr.py`: per layer and KV head, U = top-r eigenvectors of the query second moment (other chat); each key keeps c = U^T (k - k_q) in f16 and the score adds (U^T q).c. 0.8B chat dump, K quantized, V q8_0, dense attention error: the top 8 / 32 eigenvectors hold only 50% / 68% of the (post-RoPE) query energy, so the correction removes 8-28% of the error. q4_0 + r=16 (5.5 bits) 0.0250 vs q5_0 (5.5 bits) 0.0158: not worth it on post-RoPE keys.
+
+### LOCKS-style low-rank region summaries (offline)
+
+`runs/lod/acc/locks_sim.py`: per region the mean key, a rank-r basis of the centered keys and each key's r coefficients; region logit = log-sum-exp of the reconstructed key logits, used for routing (top route_count regions exact) and for the closed regions' mass (times their mean value). 0.8B 59K chat dump, real LoD regions (`open_trace`), attention error vs exact:
+
+| regions (state_growth), opened | mean size | diag (now) | rank 4 | rank 8 | exact per-key logits |
+|---|---|---|---|---|---|
+| 16, 64 | 14.9 | 0.0153 | 0.0129 | 0.0085 | 0.0067 |
+| 32, 128 | 7.5 | 0.0110 | 0.0072 | 0.0048 | 0.0046 |
+| 64, 256 | 3.7 | 0.0072 | 0.0035 | 0.0026 | 0.0028 |
+
+Floats per region: diag 3 dk, rank r (2 + r) dk + r x size. At equal summary memory more regions with the diag summary win: 2x regions diag (1536 floats per original region) 0.0110 vs rank 4 (1596) 0.0129; 4x regions diag (3072) 0.0072 vs rank 8 (2680) 0.0085. Rank r also costs r x dk per region in routing. The gain is in routing (rank 4 routing + diag closed: 0.0127).
