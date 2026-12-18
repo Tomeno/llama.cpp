@@ -820,3 +820,16 @@ The per-layer output error the trainer minimizes (-16% on Nanbeige) does not car
 Idea: psel scores every region for routing, psum scores them again for the closed summaries. A fused psel summed the mean values of all regions flash-style while routing (running max moved only by more than 10, so the subtracted terms match bit for bit), then subtracted the regions the 32-query tile opens. Numerically equivalent: closed mass error vs total summary mass max 3.5e-6, mean 2e-7 (Nanbeige 10K).
 
 Upper bound from skipping psum's scoring: pp2048 @ 64K 737 -> 872 t/s. Measured: 659 t/s (slower). With 384 threads (6 query heads x 32 queries) the kernel is capped at 168 registers; the 64-register value accumulator goes to local memory (ncu: 4.4 GB DRAM writes per call, L2 read sectors 33M -> 193M). 16-query tiles fit in registers but halve occupancy and double the table reads.
+
+## Region count (`state_growth`, 2026-12-18)
+
+R = state_growth * sqrt(n) regions per kv head; routing and summary cost per query scale with R. Same route counts, prompt path, 32K:
+
+| state_growth | 0.8B chat0 KL mean / median | Nanbeige tail3 KL mean / median / top1 | Nanbeige pp2048 @ 64K |
+|---|---|---|---|
+| 16 (default) | 0.00229 / 0.00135 | 0.2132 / 0.00464 / 0.911 | 730 |
+| 12 | 0.00249 / 0.00137 | | 770 |
+| 8 | 0.00235 / 0.00136 | 0.2541 / 0.00597 / 0.900 | 826 |
+| 6 | 0.00253 / 0.00136 | 0.2797 / 0.00708 / 0.894 | |
+
+The 0.8B does not see the coarser regions, Nanbeige loses 29% median KL at 8. Decode speed is unchanged. Default stays 16.
