@@ -494,6 +494,37 @@ static void ggml_cuda_internal_cache_assign(ggml_backend_cuda_context & ctx, ggm
 }
 
 // few blocks: the source is read over the bus, more loads in flight do not make it faster
+// small rows (e.g. KV cache cells): one warp per row, many rows in flight to hide the latency of host reads
+static __global__ void cache_gather(
+        const int32_t * GGML_CUDA_RESTRICT fills, const char * GGML_CUDA_RESTRICT host, char * GGML_CUDA_RESTRICT dst,
+        const int n, const int64_t row_size) {
+    const int lane = threadIdx.x % WARP_SIZE;
+    const int w0   = (blockIdx.x*blockDim.x + threadIdx.x)/WARP_SIZE;
+    const int dw   = gridDim.x*blockDim.x/WARP_SIZE;
+
+    for (int k = w0; k < n; k += dw) {
+        const int32_t src_row = fills[n + k];
+        if (src_row < 0) {
+            continue;
+        }
+        const char * s = host + src_row*row_size;
+        char       * d = dst  + (int64_t) fills[k]*row_size;
+        if ((((uintptr_t) s | (uintptr_t) d | (uintptr_t) row_size) & 15) == 0) {
+            for (int64_t i = lane; i < row_size/16; i += WARP_SIZE) {
+                ((int4 *) d)[i] = ((const int4 *) s)[i];
+            }
+        } else if ((((uintptr_t) s | (uintptr_t) d | (uintptr_t) row_size) & 3) == 0) {
+            for (int64_t i = lane; i < row_size/4; i += WARP_SIZE) {
+                ((int *) d)[i] = ((const int *) s)[i];
+            }
+        } else {
+            for (int64_t i = lane; i < row_size; i += WARP_SIZE) {
+                d[i] = s[i];
+            }
+        }
+    }
+}
+
 static __global__ void cache_fill(
         const int32_t * fills_ptr, const char * host_ptr, char * dst_ptr, const int n, const int64_t row_size) {
     const int32_t * GGML_CUDA_RESTRICT fills = fills_ptr;
@@ -628,10 +659,81 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
     cache_stream_wait(as, side, ctx.stream());
     as.fills.push_back(dst);
 
+    if (rows->nb[dim] <= 4096) {
+        const int n_rows = (int) dst->ne[0];
+        const int n_blocks = std::max(1, std::min(512, (n_rows + CUDA_CACHE_BLOCK_SIZE/WARP_SIZE - 1)/(CUDA_CACHE_BLOCK_SIZE/WARP_SIZE)));
+        const ggml_cuda_kernel_launch_params gather_params(dim3(n_blocks), dim3(CUDA_CACHE_BLOCK_SIZE), 0, side);
+        ggml_cuda_kernel_launch(cache_gather, gather_params,
+            (const int32_t *) dst->data, host, (char *) rows->data, n_rows, (int64_t) rows->nb[dim]);
+        return;
+    }
+
     // the result is the list, in place
     const ggml_cuda_kernel_launch_params launch_params(dim3(CUDA_CACHE_FILL_BLOCKS), dim3(CUDA_CACHE_BLOCK_SIZE), 0, side);
     ggml_cuda_kernel_launch(cache_fill, launch_params,
         (const int32_t *) dst->data, host, (char *) rows->data, (int) dst->ne[0], (int64_t) rows->nb[dim]);
+}
+
+// ggml_internal_host_scatter: copy the rows of a tensor to rows of host memory, the inverse of ggml_internal_cache_fill
+// args: rows  any type [ne0, n], contiguous rows
+//       idxs  I64 [n]: the row of the host memory for each row, negative for none
+// params: address of the host memory (int64)
+// the result is rows, in place: a node that must see the copy takes the result
+static __global__ void host_scatter(
+        const char * GGML_CUDA_RESTRICT src, const int64_t * GGML_CUDA_RESTRICT idxs, char * GGML_CUDA_RESTRICT host,
+        const int n, const int64_t row_size) {
+    const int lane = threadIdx.x % WARP_SIZE;
+    const int w0   = (blockIdx.x*blockDim.x + threadIdx.x)/WARP_SIZE;
+    const int dw   = gridDim.x*blockDim.x/WARP_SIZE;
+
+    for (int k = w0; k < n; k += dw) {
+        const int64_t dst_row = idxs[k];
+        if (dst_row < 0) {
+            continue;
+        }
+        const char * s = src  + (int64_t) k*row_size;
+        char       * d = host + dst_row*row_size;
+        if ((((uintptr_t) s | (uintptr_t) d | (uintptr_t) row_size) & 15) == 0) {
+            for (int64_t i = lane; i < row_size/16; i += WARP_SIZE) {
+                ((int4 *) d)[i] = ((const int4 *) s)[i];
+            }
+        } else if ((((uintptr_t) s | (uintptr_t) d | (uintptr_t) row_size) & 3) == 0) {
+            for (int64_t i = lane; i < row_size/4; i += WARP_SIZE) {
+                ((int *) d)[i] = ((const int *) s)[i];
+            }
+        } else {
+            for (int64_t i = lane; i < row_size; i += WARP_SIZE) {
+                d[i] = s[i];
+            }
+        }
+    }
+}
+
+static bool ggml_cuda_internal_host_scatter_supported(const ggml_tensor * op) {
+    const ggml_tensor * rows = op->src[0];
+    const ggml_tensor * idxs = op->src[1];
+    if (rows == nullptr || idxs == nullptr || idxs->type != GGML_TYPE_I64 || !ggml_is_contiguous(idxs) ||
+            !ggml_is_contiguous_rows(rows) || ggml_nrows(rows) != ggml_nelements(idxs)) {
+        return false;
+    }
+    const char * host = ggml_cuda_internal_cache_fill_host(op);
+    return host == nullptr || ggml_cuda_internal_host_mapped(host);
+}
+
+static void ggml_cuda_internal_host_scatter(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * rows = dst->src[0];
+    const ggml_tensor * idxs = dst->src[1];
+    char * host = (char *) ggml_cuda_internal_cache_fill_host(dst);
+    GGML_ASSERT(host != nullptr);
+
+    const int n = (int) ggml_nrows(rows);
+    if (n == 0) {
+        return;
+    }
+    const int n_blocks = std::max(1, std::min(512, (n + CUDA_CACHE_BLOCK_SIZE/WARP_SIZE - 1)/(CUDA_CACHE_BLOCK_SIZE/WARP_SIZE)));
+    const ggml_cuda_kernel_launch_params launch_params(dim3(n_blocks), dim3(CUDA_CACHE_BLOCK_SIZE), 0, ctx.stream());
+    ggml_cuda_kernel_launch(host_scatter, launch_params,
+        (const char *) rows->data, (const int64_t *) idxs->data, host, n, (int64_t) rows->nb[1]);
 }
 
 // ggml_internal_cache_book: the part of ggml_internal_cache_assign that its result does not need, in place on lru:
@@ -1112,6 +1214,7 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
     { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },
     { "ggml_internal_cache_fill",   ggml_cuda_internal_cache_fill_supported,   ggml_cuda_internal_cache_fill   },
+    { "ggml_internal_host_scatter", ggml_cuda_internal_host_scatter_supported, ggml_cuda_internal_host_scatter },
     { "ggml_internal_host_call",    ggml_cuda_internal_host_call_supported,    ggml_cuda_internal_host_call    },
     { "ggml_internal_host_add",     ggml_cuda_internal_host_add_supported,     ggml_cuda_internal_host_add     },
 #endif

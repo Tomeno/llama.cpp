@@ -207,6 +207,10 @@ public:
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
 
+    // device tensors for rows gathered from a cache in host memory, nullptr if the layer keeps its cache on the device
+    ggml_tensor * get_k_rows(int32_t il) const;
+    ggml_tensor * get_v_rows(int32_t il) const;
+
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;
 
@@ -294,6 +298,11 @@ private:
 
         ggml_tensor * k_rot = nullptr;
         ggml_tensor * v_rot = nullptr;
+
+        // sparse host layers (LLAMA_KV_SPARSE_HOST): k and v are in pinned host memory, the selected rows are
+        // gathered into these device tensors [n_embd_head, n_head_kv, n_rows]
+        ggml_tensor * k_rows = nullptr;
+        ggml_tensor * v_rows = nullptr;
     };
 
     bool v_trans = true;  // the value tensor is transposed
@@ -438,6 +447,9 @@ public:
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il) const;
+
+    ggml_tensor * get_k_rows(int32_t il) const;
+    ggml_tensor * get_v_rows(int32_t il) const;
 
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;

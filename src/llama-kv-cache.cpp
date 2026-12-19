@@ -188,6 +188,21 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
+    // LLAMA_KV_SPARSE_HOST=1 (or a row count): the attention layers that read a sparse selection of cells (qwen4exp QSA)
+    // keep their cache in pinned host memory; a decode gathers the selected rows and a prompt the whole cache into
+    // device tensors that all these layers share
+    int64_t n_rows_sparse = 0;
+    ggml_tensor * k_rows_shared = nullptr;
+    ggml_tensor * v_rows_shared = nullptr;
+    if (const char * env = std::getenv("LLAMA_KV_SPARSE_HOST"); env && offload && (!name_tag || name_tag[0] == '\0') && n_stream == 1 &&
+            model.arch == LLM_ARCH_QWEN4EXP) {
+        n_rows_sparse = std::atoll(env);
+        if (n_rows_sparse == 1) {
+            n_rows_sparse = 8*2304;
+        }
+        n_rows_sparse = std::max<int64_t>(n_rows_sparse, kv_size);
+    }
+
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
             LLAMA_LOG_DEBUG("%s: layer %3d: does not have KV cache\n", __func__, il);
@@ -238,6 +253,7 @@ llama_kv_cache::llama_kv_cache(
         const char * dev_name = "CPU";
 
         ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
+        ggml_backend_buffer_type_t buft_rows = nullptr;
 
         if (offload) {
             auto * dev = model.dev_layer(il);
@@ -250,6 +266,10 @@ llama_kv_cache::llama_kv_cache(
             if (il < lod_host.size() && lod_host[il] && ggml_backend_dev_host_buffer_type(dev)) {
                 buft = ggml_backend_dev_host_buffer_type(dev);
                 dev_name = "pinned host (LoD kv=host)";
+            } else if (n_rows_sparse > 0 && hparams.dsv4_compress_ratios[il] > 0 && ggml_backend_dev_host_buffer_type(dev)) {
+                buft_rows = buft;
+                buft = ggml_backend_dev_host_buffer_type(dev);
+                dev_name = "pinned host (sparse)";
             }
         }
 
@@ -284,6 +304,22 @@ llama_kv_cache::llama_kv_cache(
         map_layer_ids[il] = layers.size();
 
         layers.push_back({ il, k, v, model.layers[il].k_cache_s, model.layers[il].v_cache_s, k_stream, v_stream, });
+
+        if (buft_rows) {
+            if (!k_rows_shared) {
+                ggml_context * ctx_rows = ctx_for_buft(buft_rows);
+                if (!ctx_rows) {
+                    throw std::runtime_error("failed to create ggml context for kv cache");
+                }
+                k_rows_shared = ggml_new_tensor_3d(ctx_rows, type_k_il, hparams.n_embd_head_k(il), hparams.n_head_kv(il), n_rows_sparse);
+                v_rows_shared = ggml_new_tensor_3d(ctx_rows, type_v_il, hparams.n_embd_head_v(il), hparams.n_head_kv(il), n_rows_sparse);
+                ggml_format_name(k_rows_shared, "cache_%sk_rows", name_tag);
+                ggml_format_name(v_rows_shared, "cache_%sv_rows", name_tag);
+            }
+            GGML_ASSERT(k_rows_shared->nb[2] == k->nb[1] && v_rows_shared->nb[2] == v->nb[1] && "sparse host layers need one row layout");
+            layers.back().k_rows = k_rows_shared;
+            layers.back().v_rows = v_rows_shared;
+        }
     }
 
     if (reuse) {
@@ -1513,6 +1549,16 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
             ggml_row_size(v->type, kv_size),                        // v->nb[2]
             ggml_row_size(v->type, kv_size*n_embd_v_gqa),           // v->nb[3]
             ggml_row_size(v->type, kv_size*n_embd_v_gqa)*sinfo.s0);
+}
+
+ggml_tensor * llama_kv_cache::get_k_rows(int32_t il) const {
+    const auto it = map_layer_ids.find(il);
+    return it == map_layer_ids.end() ? nullptr : layers[it->second].k_rows;
+}
+
+ggml_tensor * llama_kv_cache::get_v_rows(int32_t il) const {
+    const auto it = map_layer_ids.find(il);
+    return it == map_layer_ids.end() ? nullptr : layers[it->second].v_rows;
 }
 
 ggml_tensor * llama_kv_cache::get_k_scale(int32_t il) const {
@@ -3270,6 +3316,14 @@ ggml_type llama_kv_cache_context::type_v() const {
 
 ggml_tensor * llama_kv_cache_context::get_k(ggml_context * ctx, int32_t il) const {
     return kv->get_k(ctx, il, n_kv, sinfos[i_cur]);
+}
+
+ggml_tensor * llama_kv_cache_context::get_k_rows(int32_t il) const {
+    return kv->get_k_rows(il);
+}
+
+ggml_tensor * llama_kv_cache_context::get_v_rows(int32_t il) const {
+    return kv->get_v_rows(il);
 }
 
 ggml_tensor * llama_kv_cache_context::get_v(ggml_context * ctx, int32_t il) const {

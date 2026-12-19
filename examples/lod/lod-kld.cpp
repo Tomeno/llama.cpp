@@ -19,6 +19,8 @@
 //                  then other tokens after them, then cuts its cache back to P and goes on with the real tokens
 //                  (tests that LoD rebuilds its state after a cache edit; scoring starts at P or later)
 //   LOD_KLD_JUNK   number of other tokens for LOD_KLD_ROLLBACK (default: up to the context size)
+//   LOD_KLD_ENV    NAME=VALUE: an environment variable set only while the LoD context is created
+//                  (e.g. LLAMA_KV_SPARSE_HOST=1 with LOD_KLD_SPEC=0 compares a cache in host memory with the dense run)
 //   LOD_KLD_DENSE_NOFA  if set, the dense context runs without flash attention;
 //                  with LOD_KLD_SPEC=0 this measures the numeric noise between the
 //                  two attention implementations as a baseline
@@ -126,7 +128,15 @@ int main(int argc, char ** argv) {
         }
         (std::strcmp(name, "LOD_KLD_CTK") == 0 ? cparams_lod.type_k : cparams_lod.type_v) = (ggml_type) t;
     }
+    std::string env_name;
+    if (const char * s = std::getenv("LOD_KLD_ENV"); s && std::strchr(s, '=')) {
+        env_name = std::string(s, std::strchr(s, '=') - s);
+        set_env(env_name.c_str(), std::strchr(s, '=') + 1);
+    }
     llama_context * ctx_lod = llama_init_from_model(model, cparams_lod);
+    if (!env_name.empty()) {
+        set_env(env_name.c_str(), nullptr);
+    }
     set_env("LLAMA_LOD", saved.empty() ? nullptr : saved.c_str());
     if (!ctx_lod) {
         LOG_ERR("failed to create the LoD context\n");
