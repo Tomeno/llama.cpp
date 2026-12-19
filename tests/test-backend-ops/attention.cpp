@@ -2119,6 +2119,11 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_lightning_indexer(128, 4, 1000, 33, 2, 1, type_K));
         test_cases.emplace_back(new test_lightning_indexer(128, 4, 4097, 33, 1, 1, type_K));
     }
+    // token and key tails of the tensor core kernel for few heads (64 tokens, 256 keys per block)
+    for (ggml_type type_K : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, 4097, 129, 1, 1, type_K));
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, 300, 200, 2, 1, type_K));
+    }
 
     // Aligned strided views use the fast kernels; unaligned views use the fallback.
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 1, 2, 1, GGML_TYPE_F32, 16));
@@ -2132,6 +2137,10 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
 #endif
 
 void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    // Qwen4 QSA indexer prompt ubatch at 256K context: 4 heads, 64K pooled keys
+    for (ggml_type type_K : { GGML_TYPE_F32, GGML_TYPE_Q8_0 }) {
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, 65536, 2048, 1, 1, type_K));
+    }
 
     // Qwen3.8-Flash-Next pooled indexer prefill.
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_F32));
