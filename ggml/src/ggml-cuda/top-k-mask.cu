@@ -214,6 +214,7 @@ static __global__ void top_k_rows_kernel(
 template <typename T, int block_size>
 static __global__ void top_k_rows_grouped_kernel(
         const int32_t * top_k, const float * score, const int32_t * blocks, const int32_t * extra, T * dst, uint32_t * rows_of_all,
+        const int64_t ig0,
         const int64_t n_res, const int64_t ne1, const int64_t n_grp1, const int64_t ne2, const int32_t n_kv, const int n_group,
         const int64_t n_top, const int64_t n_pick, const int64_t n_blk, const int64_t n_extra,
         const int64_t sd1, const int64_t sd2, const int64_t sd3,
@@ -223,12 +224,12 @@ static __global__ void top_k_rows_grouped_kernel(
         const int64_t se0, const int64_t se1, const int64_t se2, const int64_t se3) {
     ggml_cuda_pdl_lc();
 
-    const int64_t ig = blockIdx.x;
+    const int64_t ig = ig0 + blockIdx.x;
     const int64_t g  = ig % n_grp1;
     const int64_t i2 = (ig / n_grp1) % ne2;
     const int64_t i3 = ig / (n_grp1*ne2);
 
-    uint32_t * rows_of = rows_of_all + ig*n_pick;
+    uint32_t * rows_of = rows_of_all + (int64_t) blockIdx.x*n_pick;
 
     // the list stores the cell once, the mask stores each row's visibility of it
     auto emit = [&](const int64_t e, int32_t c, const uint32_t rows) {
@@ -329,28 +330,32 @@ static void top_k_rows_grouped_cuda(ggml_backend_cuda_context & ctx, ggml_tensor
     GGML_ASSERT(dst->nb[0] == sizeof(T));
     GGML_ASSERT(n_groups <= INT_MAX);
 
-    ggml_cuda_pool_alloc<uint32_t> rows_of(ctx.pool(), n_groups*n_pick);
+    // the scratch has one word per pick and group: run the groups in chunks, so that it stays small at long contexts
+    const int64_t n_chunk = std::max<int64_t>(1, std::min<int64_t>(n_groups, (int64_t) (64u << 20)/(int64_t) (n_pick*sizeof(uint32_t))));
+    ggml_cuda_pool_alloc<uint32_t> rows_of(ctx.pool(), n_chunk*n_pick);
 
     const size_t si = sizeof(int32_t);
     const size_t sf = sizeof(float);
 
-    const dim3 block_dims(CUDA_TOP_K_MASK_BLOCK_SIZE, 1, 1);
-    const dim3 grid_dims(n_groups, 1, 1);
-    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
+    for (int64_t ig0 = 0; ig0 < n_groups; ig0 += n_chunk) {
+        const dim3 block_dims(CUDA_TOP_K_MASK_BLOCK_SIZE, 1, 1);
+        const dim3 grid_dims(std::min(n_chunk, n_groups - ig0), 1, 1);
+        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
 
-    ggml_cuda_kernel_launch(top_k_rows_grouped_kernel<T, CUDA_TOP_K_MASK_BLOCK_SIZE>, launch_params,
-            (const int32_t *) top_k->data,
-            score  ? (const float   *) score->data  : nullptr,
-            blocks ? (const int32_t *) blocks->data : nullptr,
-            extra  ? (const int32_t *) extra->data  : nullptr,
-            (T *) dst->data, rows_of.get(),
-            n_res, top_k->ne[1], n_grp1, top_k->ne[2], n_kv, n_group,
-            top_k->ne[0], n_pick, blocks ? blocks->ne[0] : 1, extra ? extra->ne[0] : 0,
-            dst->nb[1]/sizeof(T), dst->nb[2]/sizeof(T), dst->nb[3]/sizeof(T),
-            top_k->nb[0]/si, top_k->nb[1]/si, top_k->nb[2]/si, top_k->nb[3]/si,
-            score  ? score->nb[0]/sf  : 0, score ? score->nb[1]/sf : 0, score ? score->nb[2]/sf : 0, score ? score->nb[3]/sf : 0,
-            blocks ? blocks->nb[0]/si : 0, blocks ? blocks->nb[1]/si : 0,
-            extra  ? extra->nb[0]/si  : 0, extra ? extra->nb[1]/si : 0, extra ? extra->nb[2]/si : 0, extra ? extra->nb[3]/si : 0);
+        ggml_cuda_kernel_launch(top_k_rows_grouped_kernel<T, CUDA_TOP_K_MASK_BLOCK_SIZE>, launch_params,
+                (const int32_t *) top_k->data,
+                score  ? (const float   *) score->data  : nullptr,
+                blocks ? (const int32_t *) blocks->data : nullptr,
+                extra  ? (const int32_t *) extra->data  : nullptr,
+                (T *) dst->data, rows_of.get(), ig0,
+                n_res, top_k->ne[1], n_grp1, top_k->ne[2], n_kv, n_group,
+                top_k->ne[0], n_pick, blocks ? blocks->ne[0] : 1, extra ? extra->ne[0] : 0,
+                dst->nb[1]/sizeof(T), dst->nb[2]/sizeof(T), dst->nb[3]/sizeof(T),
+                top_k->nb[0]/si, top_k->nb[1]/si, top_k->nb[2]/si, top_k->nb[3]/si,
+                score  ? score->nb[0]/sf  : 0, score ? score->nb[1]/sf : 0, score ? score->nb[2]/sf : 0, score ? score->nb[3]/sf : 0,
+                blocks ? blocks->nb[0]/si : 0, blocks ? blocks->nb[1]/si : 0,
+                extra  ? extra->nb[0]/si  : 0, extra ? extra->nb[1]/si : 0, extra ? extra->nb[2]/si : 0, extra ? extra->nb[3]/si : 0);
+    }
 }
 
 template <typename T>
