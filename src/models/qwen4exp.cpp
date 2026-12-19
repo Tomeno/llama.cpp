@@ -910,6 +910,13 @@ public:
     uint32_t n_group = 0; // see sel_group
 };
 
+// the pool mask F16 [n_pool, n_rows] from the visible range of each row, I32 [2, n_rows]
+static ggml_tensor * qsa_range_mask(ggml_context * ctx, ggml_tensor * range, int64_t n_pool) {
+    ggml_tensor * args[] = { range };
+    return ggml_custom_4d(ctx, GGML_TYPE_F16, n_pool, range->ne[1], 1, 1, args, 1,
+            nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_range_mask"));
+}
+
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
     const auto * mctx_idx = mctx_hyb->get_idx();
     GGML_ASSERT(mctx_idx != nullptr);
@@ -930,14 +937,13 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     ggml_set_input(inp->tail_idxs);
 
     // the visible pools of a token are one range, so the mask is built on the device instead of uploaded
-    ggml_tensor * args[] = { inp->pool_range };
-    inp->pool_mask = ggml_custom_4d(ctx0, GGML_TYPE_F16, n_pool, n_tokens, 1, 1, args, 1,
-            nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_range_mask"));
+    // it is only computed when a layer reads the whole mask, the chunked selection builds its own parts
+    inp->pool_mask = qsa_range_mask(ctx0, inp->pool_range, n_pool);
 
     // set_input fills them all, so keep them allocated even when no op reads them
     ggml_build_forward_expand(gf, inp->pool_cells);
     ggml_build_forward_expand(gf, inp->pool_idxs);
-    ggml_build_forward_expand(gf, inp->pool_mask);
+    ggml_build_forward_expand(gf, inp->pool_range);
     ggml_build_forward_expand(gf, inp->tail_idxs);
 
     inp->n_kv  = mctx_idx->get_n_kv();
@@ -1143,12 +1149,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
     // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
     // which is the lightning indexer with every head weight set to that scale
     ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
-    ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
-    cb(score, "indexer_score", il);
 
     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
-    ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
-    cb(top_k, "indexer_top_k", il);
 
     // flash attention requires an f16 mask
     const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
@@ -1162,20 +1164,63 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
         const int64_t n_group = inp_kpool->n_group;
         const int64_t n_res   = llm_graph_input_kpool::n_sel_rows(inp_kpool->n_sel, n_group);
 
-        *sel_rows = qsa_top_k_rows(ctx0, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
-                inp_kpool->n_kv, n_res, n_group, GGML_TYPE_I32); // [n_res, n_groups]
-        cb(*sel_rows, "indexer_sel_rows", il);
+        // score the tokens in chunks of whole groups: the score and the mask of a chunk are freed before the
+        // next chunk, so they do not grow with n_pool*n_tokens
+        const int64_t max_score = 256ll*1024*1024;
+        const int64_t n_chunk   = std::max<int64_t>(n_group, max_score/(n_pool*(int64_t) sizeof(float))/n_group*n_group);
 
-        ggml_tensor * sel = qsa_top_k_rows(ctx0, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
-                inp_kpool->n_kv, n_res, n_group, type_mask); // [n_res, n_groups*n_group]
-        cb(sel, "indexer_sel", il);
+        ggml_tensor * rows_all = nullptr;
+        ggml_tensor * sel_all  = nullptr;
+        for (int64_t t0 = 0; t0 < n_tokens; t0 += n_chunk) {
+            const int64_t nt = std::min<int64_t>(n_chunk, n_tokens - t0);
+
+            ggml_tensor * q_c = nt == n_tokens ? q :
+                ggml_view_3d(ctx0, q, q->ne[0], q->ne[1], nt, q->nb[1], q->nb[2], t0*q->nb[2]);
+            ggml_tensor * w_c = nt == n_tokens ? weights :
+                ggml_view_2d(ctx0, weights, weights->ne[0], nt, weights->nb[1], t0*weights->nb[1]);
+            ggml_tensor * e_c = nt == n_tokens ? inp_kpool->tail_idxs :
+                ggml_view_2d(ctx0, inp_kpool->tail_idxs, inp_kpool->tail_idxs->ne[0], nt, inp_kpool->tail_idxs->nb[1], t0*inp_kpool->tail_idxs->nb[1]);
+            ggml_tensor * m_c = nullptr;
+            if (inp_kpool->pool_range) {
+                ggml_tensor * r_c = ggml_view_2d(ctx0, inp_kpool->pool_range, 2, nt, inp_kpool->pool_range->nb[1], t0*inp_kpool->pool_range->nb[1]);
+                m_c = qsa_range_mask(ctx0, r_c, n_pool);
+            } else {
+                m_c = ggml_view_2d(ctx0, inp_kpool->pool_mask, n_pool, nt, inp_kpool->pool_mask->nb[1], t0*inp_kpool->pool_mask->nb[1]);
+            }
+
+            ggml_tensor * score = ggml_lightning_indexer(ctx0, q_c, pooled, w_c, m_c); // [n_pool, nt]
+            cb(score, "indexer_score", il);
+
+            ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, nt], unordered
+            cb(top_k, "indexer_top_k", il);
+
+            ggml_tensor * rows_c = qsa_top_k_rows(ctx0, top_k, score, inp_kpool->pool_idxs, e_c,
+                    inp_kpool->n_kv, n_res, n_group, GGML_TYPE_I32); // [n_res, nt/n_group]
+            ggml_tensor * sel_c  = qsa_top_k_rows(ctx0, top_k, score, inp_kpool->pool_idxs, e_c,
+                    inp_kpool->n_kv, n_res, n_group, type_mask); // [n_res, nt]
+            ggml_build_forward_expand(gf, rows_c);
+            ggml_build_forward_expand(gf, sel_c);
+
+            rows_all = rows_all ? ggml_concat(ctx0, rows_all, rows_c, 1) : rows_c;
+            sel_all  = sel_all  ? ggml_concat(ctx0, sel_all,  sel_c,  1) : sel_c;
+        }
+
+        *sel_rows = rows_all; // [n_res, n_groups]
+        cb(*sel_rows, "indexer_sel_rows", il);
+        cb(sel_all, "indexer_sel", il); // [n_res, n_groups*n_group]
 
         // probed with the row-list attention: a backend without the op keeps the mask path
         res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, *sel_rows, il});
-        res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, sel,       il});
+        res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, sel_all,   il});
 
-        return sel;
+        return sel_all;
     }
+
+    ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
+    cb(score, "indexer_score", il);
+
+    ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
+    cb(top_k, "indexer_top_k", il);
 
     if (cparams.fused_top_k_mask) {
         GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
