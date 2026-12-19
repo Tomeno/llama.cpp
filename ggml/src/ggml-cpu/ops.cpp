@@ -12780,6 +12780,41 @@ static void ggml_compute_forward_internal_saxpy(
     }
 }
 
+// ggml_internal_range_mask: dst F16/F32 [ne0, n_rows], src0 I32 [2, n_rows] holds lo, hi of each row
+// dst is 0 for lo <= i < hi, -inf elsewhere
+static void ggml_compute_forward_internal_range_mask(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * range = dst->src[0];
+
+    GGML_ASSERT(range->type == GGML_TYPE_I32 && range->ne[0] == 2 && ggml_is_contiguous(range));
+    GGML_ASSERT(dst->type == GGML_TYPE_F16 || dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_nrows(dst) == ggml_nrows(range));
+
+    const int64_t ne0    = dst->ne[0];
+    const int64_t n_rows = ggml_nrows(dst);
+    const int64_t r0     = n_rows*params->ith/params->nth;
+    const int64_t r1     = n_rows*(params->ith + 1)/params->nth;
+
+    for (int64_t r = r0; r < r1; ++r) {
+        const int32_t * lh = (const int32_t *) range->data + 2*r;
+        const int64_t lo = std::clamp<int64_t>(lh[0], 0, ne0);
+        const int64_t hi = std::clamp<int64_t>(lh[1], lo, ne0);
+        char * row = (char *) dst->data + r*dst->nb[1];
+        if (dst->type == GGML_TYPE_F16) {
+            ggml_fp16_t * d = (ggml_fp16_t *) row;
+            std::fill(d,      d + lo,  GGML_CPU_FP32_TO_FP16(-INFINITY));
+            std::fill(d + lo, d + hi,  GGML_CPU_FP32_TO_FP16(0.0f));
+            std::fill(d + hi, d + ne0, GGML_CPU_FP32_TO_FP16(-INFINITY));
+        } else {
+            float * d = (float *) row;
+            std::fill(d,      d + lo,  -INFINITY);
+            std::fill(d + lo, d + hi,  0.0f);
+            std::fill(d + hi, d + ne0, -INFINITY);
+        }
+    }
+}
+
 typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
 
 static const struct {
@@ -12788,6 +12823,7 @@ static const struct {
 } ggml_internal_ops[] = {
     { "ggml_internal_saxpy",      ggml_compute_forward_internal_saxpy },
     { "ggml_internal_top_k_rows", ggml_compute_forward_top_k_rows     },
+    { "ggml_internal_range_mask", ggml_compute_forward_internal_range_mask },
 };
 
 static ggml_internal_op_fun ggml_internal_op_find(const char * id) {

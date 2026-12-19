@@ -49,6 +49,41 @@ static void ggml_cuda_internal_saxpy(ggml_backend_cuda_context & ctx, ggml_tenso
         (const float *) x->data, (const float *) y->data, (float *) dst->data, a, n);
 }
 
+// ggml_internal_range_mask: dst F16/F32 [ne0, n_rows], src0 I32 [2, n_rows] holds lo, hi of each row
+// dst is 0 for lo <= i < hi, -inf elsewhere
+template <typename T>
+static __global__ void range_mask(const int32_t * range, T * dst, const int64_t ne0, const int64_t nb1) {
+    const int64_t r  = blockIdx.y;
+    const int64_t lo = range[2*r + 0];
+    const int64_t hi = range[2*r + 1];
+    T * row = (T *) ((char *) dst + r*nb1);
+    for (int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x; i < ne0; i += (int64_t) gridDim.x*blockDim.x) {
+        row[i] = (T) (i >= lo && i < hi ? 0.0f : -INFINITY);
+    }
+}
+
+static bool ggml_cuda_internal_range_mask_supported(const ggml_tensor * op) {
+    const ggml_tensor * range = op->src[0];
+    return range != nullptr && range->type == GGML_TYPE_I32 && range->ne[0] == 2 && ggml_is_contiguous(range) &&
+        (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32) && ggml_is_contiguous_rows(op) &&
+        op->ne[2] == 1 && op->ne[3] == 1 && ggml_nrows(op) == ggml_nrows(range) && ggml_nrows(op) <= 65535;
+}
+
+static void ggml_cuda_internal_range_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * range = dst->src[0];
+    const int64_t ne0    = dst->ne[0];
+    const int64_t n_rows = ggml_nrows(dst);
+    if (ne0 == 0 || n_rows == 0) {
+        return;
+    }
+    const dim3 grid((unsigned) std::min<int64_t>((ne0 + 255)/256, 64), (unsigned) n_rows);
+    if (dst->type == GGML_TYPE_F16) {
+        range_mask<half><<<grid, 256, 0, ctx.stream()>>>((const int32_t *) range->data, (half *) dst->data, ne0, dst->nb[1]);
+    } else {
+        range_mask<float><<<grid, 256, 0, ctx.stream()>>>((const int32_t *) range->data, (float *) dst->data, ne0, dst->nb[1]);
+    }
+}
+
 // the MoE expert cache: the experts of a group of layers share its slots, with one LRU list per frequency class
 // its state is in tensors that the ops update in place:
 //   map      I32 [n_expert, n_layer]: slot of each expert, -1 if not cached
@@ -1206,6 +1241,7 @@ struct ggml_cuda_internal_op {
 static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_saxpy",        ggml_cuda_internal_saxpy_supported,        ggml_cuda_internal_saxpy        },
     { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows         },
+    { "ggml_internal_range_mask",   ggml_cuda_internal_range_mask_supported,   ggml_cuda_internal_range_mask   },
     { "ggml_internal_lod_attn",     ggml_cuda_internal_lod_attn_supported,     ggml_cuda_internal_lod_attn     },
     { "ggml_internal_lod_scatter",  ggml_cuda_internal_lod_scatter_supported,  ggml_cuda_internal_lod_scatter  },
     { "ggml_internal_lod_assign",   ggml_cuda_internal_lod_assign_supported,   ggml_cuda_internal_lod_assign   },
