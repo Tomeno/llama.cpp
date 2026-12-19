@@ -1035,3 +1035,18 @@ Read rate beats age, but the keys an answer needs were cold before the answer, s
 | 64, 256 | 3.7 | 0.0072 | 0.0035 | 0.0026 | 0.0028 |
 
 Floats per region: diag 3 dk, rank r (2 + r) dk + r x size. At equal summary memory more regions with the diag summary win: 2x regions diag (1536 floats per original region) 0.0110 vs rank 4 (1596) 0.0129; 4x regions diag (3072) 0.0072 vs rank 8 (2680) 0.0085. Rank r also costs r x dk per region in routing. The gain is in routing (rank 4 routing + diag closed: 0.0127).
+
+## Qwen4 35B-A3B: QSA KV cache in host memory (`LLAMA_KV_SPARSE_HOST=1`)
+
+Qwen4 has 10 QSA layers (2 KV heads x 256) and 30 Gated DeltaNet layers. QSA picks 512 blocks of 4 cells per token with its own indexer, so a decode reads ~2.3K cells per layer. With `LLAMA_KV_SPARSE_HOST=1` the QSA K/V live in pinned host memory: the GPU quantizes new rows and writes them there (`ggml_internal_host_scatter`), a decode gathers only the selected cells into a device buffer shared by the QSA layers, a prompt ubatch gathers the whole cache. The indexer cache stays in VRAM. Output is bit-identical to the normal path (q8_0 and f16 KV, prompt and decode KL exactly 0).
+
+Q4_K_M, `-ncmoe 28 -fa on -ctk q8_0 -ctv q8_0 -ub 2048`, RTX A4000, llama-completion on real text:
+
+| prompt | KV | prompt t/s (whole prompt) | decode t/s | VRAM |
+|---|---|---|---|---|
+| 127K | VRAM | 1553 | 45.5 | |
+| 127K | host | 1516 | 42.4 | |
+| 513K | VRAM | out of memory (KV allocation) | | |
+| 513K | host | 1074 | 35.6 | 12.2 GB |
+
+The root disk is an HDD: warm the model into page cache with one sequential read and keep mmap, or runs stall on page faults (looks CPU-bound, the GPU idles).
