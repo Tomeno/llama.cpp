@@ -1411,6 +1411,26 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
 
             k = ggml_view_4d(ctx0, k_rows, k_rows->ne[0], k_rows->ne[1], n_list, 1, k_rows->nb[1], k_rows->nb[2], ggml_nbytes(k_rows), 0);
             v = ggml_view_4d(ctx0, v_rows, v_rows->ne[0], v_rows->ne[1], n_list, 1, v_rows->nb[1], v_rows->nb[2], ggml_nbytes(v_rows), 0);
+        } else if (k_rows && kv_prefetch_il == il) {
+            // prompt: the older cells were copied ahead, the cells of this ubatch are written from k_cur / v_cur
+            // the dependency on the copy makes the writes wait for it
+            ggml_tensor * dep = ggml_scale(ctx0, ggml_cast(ctx0, ggml_view_1d(ctx0, kv_prefetch, 1, 0), GGML_TYPE_F32), 0.0f);
+            const int64_t n_kv = k->ne[2];
+            ggml_tensor * kv[2] = { nullptr, nullptr };
+            ggml_tensor * idxs[2] = { inp->get_k_idxs(), inp->get_v_idxs() };
+            ggml_tensor * curs[2] = { k_cur, v_cur };
+            ggml_tensor * dsts[2] = { k_rows, v_rows };
+            for (int i = 0; i < 2; ++i) {
+                ggml_tensor * src = ggml_reshape_2d(ctx0, curs[i], curs[i]->ne[0]*curs[i]->ne[1], curs[i]->ne[2]);
+                src = ggml_add(ctx0, src, dep);
+                ggml_tensor * dst = ggml_view_2d(ctx0, dsts[i], dsts[i]->ne[0]*dsts[i]->ne[1], n_kv, dsts[i]->nb[2], 0);
+                kv[i] = ggml_set_rows(ctx0, dst, src, idxs[i]);
+                kv[i] = ggml_reshape_4d(ctx0, kv[i], dsts[i]->ne[0], dsts[i]->ne[1], n_kv, 1);
+            }
+            k = kv[0];
+            v = kv[1];
+            kv_prefetch    = nullptr;
+            kv_prefetch_il = -1;
         } else if (k_rows) {
             // prompt: the whole cache, the lists keep their cells; the lists follow the copies
             auto [kv_k, kv_v, fills] = stage();
@@ -1422,6 +1442,37 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
 
         cur = build_attn_mha(q, k, v, sel, sel_rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
         cur = ggml_view_2d(ctx0, cur, cur->ne[0], n_tokens, cur->nb[1], 0);
+
+        // prompt: copy the cache of the next QSA layer while the layers before it run
+        if (k_rows && n_group > 1) {
+            int il_next = -1;
+            for (int j = il + 1; j < (int) hparams.n_layer(); ++j) {
+                if (!hparams.is_recr(j) && hparams.dsv4_compress_ratios[j] > 0 && mctx_cur->get_k_rows(j) == k_rows) {
+                    il_next = j;
+                    break;
+                }
+            }
+            if (il_next >= 0) {
+                ggml_build_forward_expand(gf, cur);
+                ggml_tensor * k_next = mctx_cur->get_k(ctx0, il_next);
+                ggml_tensor * v_next = mctx_cur->get_v(ctx0, il_next);
+                const int64_t n_kv = k_next->ne[2];
+                ggml_tensor * ids   = ggml_arange(ctx0, 0.0f, (float) n_kv, 1.0f);
+                ggml_tensor * fills = ggml_cast(ctx0, ggml_concat(ctx0, ggml_reshape_2d(ctx0, ids, n_kv, 1), ggml_reshape_2d(ctx0, ids, n_kv, 1), 1), GGML_TYPE_I32);
+                for (auto [rows, src] : { std::pair{ v_rows, v_next }, std::pair{ k_rows, k_next } }) {
+                    GGML_ASSERT(rows->nb[2] == src->nb[2] && rows->type == src->type);
+                    ggml_tensor * args[1] = { rows };
+                    fills = ggml_custom_inplace(ctx0, fills, args, 1, nullptr, 1, const_cast<char *>("ggml_internal_cache_fill"));
+                    const int64_t addr = (intptr_t) src->view_src->data;
+                    memcpy(&fills->op_params[GGML_INTERNAL_OP_PARAMS], &addr, sizeof(addr));
+                    fills->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 2; // the cells are the rows
+                }
+                cb(fills, "kv_host_prefetch", il_next);
+                ggml_build_forward_expand(gf, fills);
+                kv_prefetch    = fills;
+                kv_prefetch_il = il_next;
+            }
+        }
     } else {
         if (k_rows) {
             auto [kv_k, kv_v, fills] = stage();

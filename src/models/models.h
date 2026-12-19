@@ -3387,6 +3387,11 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * inp_pos,
                             int   il);
 
+        // prompt with the KV cache in host memory: the whole-cache copy of the next QSA layer, issued after the
+        // attention of the previous one so that it runs next to the layers between them
+        ggml_tensor * kv_prefetch    = nullptr;
+        int           kv_prefetch_il = -1;
+
         // dense self-attention over the cells the QSA mask keeps, or over the per-token lists of sel_rows
         ggml_tensor * build_attn_qsa(
         llm_graph_input_attn_kv * inp,
