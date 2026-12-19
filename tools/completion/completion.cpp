@@ -137,6 +137,11 @@ int llama_completion(int argc, char ** argv) {
 
     std::vector<common_chat_msg> chat_msgs;
 
+    // only the last token of a batch needs logits, so the graph does not reserve logits for the whole batch
+    if (params.n_outputs_max == 0 && !params.embedding) {
+        params.n_outputs_max = std::max(1, params.n_parallel);
+    }
+
     // load the model and apply lora adapter, if any
     LOG_INF("%s: load the model and apply lora adapter, if any\n", __func__);
 
