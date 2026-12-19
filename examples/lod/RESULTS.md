@@ -1050,3 +1050,23 @@ Q4_K_M, `-ncmoe 28 -fa on -ctk q8_0 -ctv q8_0 -ub 2048`, RTX A4000, llama-comple
 | 513K | host | 1074 | 35.6 | 12.2 GB |
 
 The root disk is an HDD: warm the model into page cache with one sequential read and keep mmap, or runs stall on page faults (looks CPU-bound, the GPU idles).
+
+### Prompt and selection speedups (2026-12-19)
+
+Same setup, KV in host memory, whole-prompt speed on real text. Each row adds one change to the row above:
+
+| change | 127K prompt | 127K decode | 513K prompt | 513K decode | VRAM peak (513K) |
+|---|---|---|---|---|---|
+| start (ub 2048) | 1516 | 42.4 | 1074 | 35.6 | 12.2 GB |
+| tensor core indexer kernel (4 heads x 128) | 1539 | 45.0 | | | |
+| ub 4096 | 1994 | | 1699 | 36.7 | 14.0 GB |
+| pool mask built on the device from per-token ranges | | | 1727 | | |
+| logits for one output, ub 8192, selection scored in 256 MB chunks | 2396 | 44.7 | 1890 | 36.8 | 13.9 GB |
+| next QSA layer's host KV copied during the layers before it, top-k in 3 reads | | | 1974 | 36.3 | 13.9 GB |
+
+- Indexer kernel: 65536 keys x 2048 tokens, 31 ms -> 5-6 ms (f32 keys), 32 ms -> ~5 ms (q8_0). Its fp16 products change the scores a little: KL 0.0030 vs the fp32 kernel (98.7% same top token). The reference model runs in bf16.
+- Output logits: `llama-completion` reserved logits for every token of a ubatch (3.9 GB at ub 4096, 248K vocab); it now reserves one per sequence. ub 16384 still runs out of memory in the cuBLAS pool.
+- Range mask and chunking: bit-identical to the full mask; chunked vs unchunked selection KL 8e-6 (top-k ties).
+- KV prefetch: bit-identical. Top-k: the same picks (checked against a lowest-column tie rule on causal, tie-heavy data, and all CUDA op tests), but a different list order: KL 0.0010 vs before, 99.3% same top token.
+- At 400K depth (ub 4096, before the last row) one ubatch took ~2.4 s: expert uploads ~0.5 s of H2D per ubatch on the main stream, MoE mmq ~0.45 s, host KV copy ~0.22 s with nothing overlapping it, top-k ~0.28 s, indexer ~0.16 s, FA ~0.15 s, row lists ~0.07 s.
+- Memory: a 513K run keeps ~8 GB of 64 GB free with the 31 GB model in page cache; anything that pushes the model out of the cache (KL runs with large logits files, builds) makes the next run read experts from the HDD. Warm with `cat` and check with `fincore` right before a run.
