@@ -1286,6 +1286,10 @@ struct cmd_params_instance {
         cparams.embeddings      = embeddings;
         cparams.op_offload      = !no_op_offload;
         cparams.swa_full        = false;
+        // the batches ask for the logits of their last token only
+        if (!embeddings) {
+            cparams.n_outputs_max = 1;
+        }
 
         return cparams;
     }
