@@ -59,6 +59,9 @@ struct llama_mmap {
 
     void unmap_fragment(size_t first, size_t last);
 
+    // unmap a fragment and drop its pages from the page cache
+    void drop_fragment(size_t first, size_t last);
+
     static const bool SUPPORTED;
 
 private:

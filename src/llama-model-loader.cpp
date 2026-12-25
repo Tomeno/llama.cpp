@@ -1616,6 +1616,7 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
             std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa,
                     lazy.for_file(idx));
             mmaps_used.emplace_back(mapping->size(), 0);
+            mmaps_copied.emplace_back();
             if (mlock_mmaps) {
                 std::unique_ptr<llama_mlock> mlock_mmap(new llama_mlock());
                 mlock_mmap->init(mapping->addr());
@@ -1920,6 +1921,7 @@ bool llama_model_loader::load_all_data(
                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
             } else {
                 ggml_backend_tensor_set(cur, data, 0, n_size);
+                mmaps_copied[weight->idx].emplace_back(weight->offs, weight->offs + n_size);
             }
         } else {
             const auto & file = files.at(weight->idx);
@@ -2054,6 +2056,20 @@ bool llama_model_loader::load_all_data(
                 if (mmap_used.second != 0) {
                     mapping->unmap_fragment(mmap_used.second, mapping->size());
                 }
+            }
+
+            // LLAMA_MMAP_DROP_COPIED=1: the tensors copied to other buffers leave the page cache, so the mmap'd CPU tensors keep their pages
+            // a later load of the model reads them from disk again
+            const char * env_drop = getenv("LLAMA_MMAP_DROP_COPIED");
+            if (env_drop != nullptr && atoi(env_drop) != 0) {
+                size_t n_drop = 0;
+                for (uint32_t idx = 0; idx < mappings.size(); idx++) {
+                    for (const auto & [first, last] : mmaps_copied.at(idx)) {
+                        mappings.at(idx)->drop_fragment(first, last);
+                        n_drop += last - first;
+                    }
+                }
+                LLAMA_LOG_INFO("%s: dropped %.2f GiB of copied tensors from the page cache\n", __func__, n_drop/1024.0/1024.0/1024.0);
             }
         }
         if (progress_callback) {

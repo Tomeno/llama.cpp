@@ -707,9 +707,11 @@ struct llama_mmap::impl {
 #ifdef _POSIX_MAPPED_FILES
     std::vector<std::pair<size_t, size_t>> mapped_fragments;
 
+    int fd = -1;
+
     impl(struct llama_file * file, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges) {
         size = file->size();
-        int fd = file->file_id();
+        fd = file->file_id();
         int flags = MAP_SHARED;
         if (numa) { prefetch = 0; }
 #ifdef __linux__
@@ -766,6 +768,18 @@ struct llama_mmap::impl {
         if (*last <= *first) {
             *last = *first;
         }
+    }
+
+    void drop_fragment(size_t first, size_t last) {
+        unmap_fragment(first, last);
+#ifdef __linux__
+        const size_t page_size = sysconf(_SC_PAGESIZE);
+        align_range(&first, &last, page_size);
+        // the file can be closed already, then the pages stay cached
+        if (last > first && posix_fadvise(fd, first, last - first, POSIX_FADV_DONTNEED) != 0) {
+            LLAMA_LOG_DEBUG("%s: posix_fadvise(.., POSIX_FADV_DONTNEED) failed\n", __func__);
+        }
+#endif
     }
 
     void unmap_fragment(size_t first, size_t last) {
@@ -868,6 +882,10 @@ struct llama_mmap::impl {
         GGML_UNUSED(last);
     }
 
+    void drop_fragment(size_t first, size_t last) {
+        unmap_fragment(first, last);
+    }
+
     ~impl() {
         if (hMapping) {
             if (addr) {
@@ -898,6 +916,10 @@ struct llama_mmap::impl {
 
         throw std::runtime_error("mmap not supported");
     }
+
+    void drop_fragment(size_t first, size_t last) {
+        unmap_fragment(first, last);
+    }
 #endif
 
     void * addr;
@@ -912,6 +934,7 @@ size_t llama_mmap::size() const { return pimpl->size; }
 void * llama_mmap::addr() const { return pimpl->addr; }
 
 void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragment(first, last); }
+void llama_mmap::drop_fragment(size_t first, size_t last) { pimpl->drop_fragment(first, last); }
 
 #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)
 const bool llama_mmap::SUPPORTED  = true;
