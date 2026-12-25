@@ -196,14 +196,14 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
-    // LLAMA_KV_SPARSE_HOST=1 (or a row count): the attention layers that read a sparse selection of cells (qwen4exp QSA)
+    // LLAMA_KV_SPARSE_HOST=1 (or a row count): the attention layers that read a sparse selection of cells (qwen4exp QSA, nemochonk)
     // keep their cache in pinned host memory; a decode gathers the selected rows and a prompt the whole cache into
     // device tensors that all these layers share
     int64_t n_rows_sparse = 0;
     ggml_tensor * k_rows_shared = nullptr;
     ggml_tensor * v_rows_shared = nullptr;
     if (const char * env = std::getenv("LLAMA_KV_SPARSE_HOST"); env && offload && (!name_tag || name_tag[0] == '\0') && n_stream == 1 &&
-            model.arch == LLM_ARCH_QWEN4EXP) {
+            (model.arch == LLM_ARCH_QWEN4EXP || (model.arch == LLM_ARCH_NEMOCHONK && n_seq_max == 1))) {
         n_rows_sparse = std::atoll(env);
         if (n_rows_sparse == 1) {
             n_rows_sparse = 8*2304;
@@ -279,7 +279,7 @@ llama_kv_cache::llama_kv_cache(
             if (il < lod_host.size() && lod_host[il] && ggml_backend_dev_host_buffer_type(dev)) {
                 buft = ggml_backend_dev_host_buffer_type(dev);
                 dev_name = "pinned host (LoD kv=host)";
-            } else if (n_rows_sparse > 0 && hparams.dsv4_compress_ratios[il] > 0 && ggml_backend_dev_host_buffer_type(dev)) {
+            } else if (n_rows_sparse > 0 && (model.arch == LLM_ARCH_NEMOCHONK || hparams.dsv4_compress_ratios[il] > 0) && ggml_backend_dev_host_buffer_type(dev)) {
                 buft_rows = buft;
                 buft = ggml_backend_dev_host_buffer_type(dev);
                 dev_name = "pinned host (sparse)";
@@ -1681,6 +1681,24 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
             ggml_row_size(v->type, kv_size),                        // v->nb[2]
             ggml_row_size(v->type, kv_size*n_embd_v_gqa),           // v->nb[3]
             ggml_row_size(v->type, kv_size*n_embd_v_gqa)*sinfo.s0);
+}
+
+bool llama_kv_cache::cells_in_order() const {
+    if (n_stream != 1) {
+        return false;
+    }
+
+    const auto & cells = v_cells[0];
+
+    llama_pos prev = 0;
+    for (uint32_t i = 0, n = cells.used_max_p1(); i < n; ++i) {
+        if (cells.is_empty(i) || cells.pos_get(i) < prev) {
+            return false;
+        }
+        prev = cells.pos_get(i);
+    }
+
+    return true;
 }
 
 ggml_tensor * llama_kv_cache::get_k_rows(int32_t il) const {
@@ -3448,6 +3466,34 @@ ggml_type llama_kv_cache_context::type_v() const {
 
 ggml_tensor * llama_kv_cache_context::get_k(ggml_context * ctx, int32_t il) const {
     return kv->get_k(ctx, il, n_kv, sinfos[i_cur]);
+}
+
+bool llama_kv_cache_context::cells_in_order() const {
+    return kv->cells_in_order();
+}
+
+void llama_kv_cache_context::set_input_cell_range(ggml_tensor * dst, const llama_ubatch * ubatch) const {
+    const auto & cells = kv->get_cells(0);
+
+    std::vector<int32_t> range(2*ubatch->n_tokens);
+    for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+        // first cell past the position of the token
+        uint32_t lo = 0;
+        uint32_t hi = cells.used_max_p1();
+        while (lo < hi) {
+            const uint32_t mid = lo + (hi - lo)/2;
+            if (cells.pos_get(mid) <= ubatch->pos[i]) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        range[2*i + 0] = 0;
+        range[2*i + 1] = lo;
+    }
+
+    GGML_ASSERT(dst->type == GGML_TYPE_I32 && ggml_nbytes(dst) == range.size()*sizeof(int32_t));
+    ggml_backend_tensor_set(dst, range.data(), 0, ggml_nbytes(dst));
 }
 
 ggml_tensor * llama_kv_cache_context::get_k_rows(int32_t il) const {

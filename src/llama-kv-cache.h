@@ -184,6 +184,10 @@ public:
 
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 
+    // true if the cache is a single stream whose used cells are the first ones, ordered by position
+    // with one sequence, the cells a causal token sees are then one range
+    bool cells_in_order() const;
+
     // The stream holding seq_id's cells.
     uint32_t get_stream(llama_seq_id seq_id) const;
 
@@ -463,6 +467,12 @@ public:
 
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
+
+    // see llama_kv_cache::cells_in_order
+    bool cells_in_order() const;
+
+    // dst I32 [2, n_tokens]: the range of cells up to the position of each token
+    void set_input_cell_range(ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;

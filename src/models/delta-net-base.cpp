@@ -717,3 +717,349 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
 
     return output;
 }
+
+// mask F16 [n_pool, n_rows] from the visible range of each row, I32 [2, n_rows]
+ggml_tensor * llm_build_delta_net_base::build_range_mask(ggml_tensor * range, int64_t n_pool) {
+    ggml_tensor * args[] = { range };
+    return ggml_custom_4d(ctx0, GGML_TYPE_F16, n_pool, range->ne[1], 1, 1, args, 1,
+            nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_range_mask"));
+}
+
+// the cells that ggml_top_k_mask keeps, as one list per group of n_group rows for ggml_flash_attn_ext_rows
+// internal op "ggml_internal_top_k_rows", see ggml_compute_forward_top_k_rows in ggml-cpu/ops.cpp
+//
+// top_k, score, blocks, extra: as in ggml_top_k_mask
+// type I32: [n_res, ceil(ne1/n_group), ne2, ne3] the cells of the picks that are live in any row of the group, in pick
+//           order, then the extra cells of each row of the group, then padding. dead picks, cells out of [0, n_kv)
+//           and the padding are -1
+// F16, F32: [n_res, ceil(ne1/n_group)*n_group, ne2, ne3] the mask of each row over its group's list: 0 where the entry
+//           is a cell of a live pick of the row or one of its own extra cells, else -inf. the rows past ne1 that
+//           complete the last group are -inf
+// a cell that is listed twice is attended twice, the picks and the extra cells of a row must not overlap
+// blocks can be null: a pick is a cell. extra can be null
+static ggml_tensor * qsa_top_k_rows(
+        ggml_context * ctx,
+         ggml_tensor * top_k,
+         ggml_tensor * score,
+         ggml_tensor * blocks,
+         ggml_tensor * extra,
+             int64_t   n_kv,
+             int64_t   n_res,
+             int64_t   n_group,
+           ggml_type   type) {
+    GGML_ASSERT(type == GGML_TYPE_I32 || type == GGML_TYPE_F16 || type == GGML_TYPE_F32);
+    GGML_ASSERT(top_k->type == GGML_TYPE_I32 && score->type == GGML_TYPE_F32);
+    GGML_ASSERT(score->ne[1] == top_k->ne[1] && score->ne[2] == top_k->ne[2] && score->ne[3] == top_k->ne[3]);
+    GGML_ASSERT(!extra || extra->type == GGML_TYPE_I32);
+    GGML_ASSERT(!extra || (extra->ne[1] == top_k->ne[1] && extra->ne[2] == top_k->ne[2] && extra->ne[3] == top_k->ne[3]));
+    GGML_ASSERT(!blocks || (blocks->type == GGML_TYPE_I32 && blocks->ne[1] == score->ne[0] && blocks->ne[2] == 1 && blocks->ne[3] == 1));
+    GGML_ASSERT(n_kv > 0 && n_kv <= INT32_MAX);
+    // a group marks its rows in the bits of one 32-bit word per pick
+    GGML_ASSERT(n_group >= 1 && n_group <= 32);
+    GGML_ASSERT(n_res >= std::min(score->ne[0], n_group*top_k->ne[0])*(blocks ? blocks->ne[0] : 1) + (extra ? n_group*extra->ne[0] : 0));
+
+    const int64_t n_grp1 = (top_k->ne[1] + n_group - 1)/n_group;
+    const int64_t ne1    = type == GGML_TYPE_I32 ? n_grp1 : n_grp1*n_group;
+
+    ggml_tensor * args[] = { top_k, score, blocks, extra };
+    ggml_tensor * res = ggml_custom_4d(ctx, type, n_res, ne1, top_k->ne[2], top_k->ne[3], args, 4,
+            nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_top_k_rows"));
+    const int32_t params[2] = { (int32_t) n_kv, (int32_t) n_group };
+    memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], params, sizeof(params));
+
+    return res;
+}
+
+// score the tokens with the lightning indexer and list the cells of their n_top best picks per group of n_group tokens
+// the visible picks of a token come from range I32 [2, n_tokens], or from mask F16 [n_pool, n_tokens] without it
+// returns the mask of each token over its group's list, sets *sel_rows to the lists, see qsa_top_k_rows
+ggml_tensor * llm_build_delta_net_base::build_sel_rows(
+        ggml_tensor *  q,
+        ggml_tensor *  keys,
+        ggml_tensor *  weights,
+        ggml_tensor *  range,
+        ggml_tensor *  mask,
+        ggml_tensor *  blocks,
+        ggml_tensor *  extra,
+        int64_t        n_top,
+        int64_t        n_kv,
+        int64_t        n_res,
+        int64_t        n_group,
+        ggml_tensor ** sel_rows,
+        int            il) {
+    const int64_t n_pool = keys->ne[2];
+
+    // flash attention requires an f16 mask
+    const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+
+    // score the tokens in chunks of whole groups: the score and the mask of a chunk are freed before the
+    // next chunk, so they do not grow with n_pool*n_tokens
+    const int64_t max_score = 256ll*1024*1024;
+    const int64_t n_chunk   = std::max<int64_t>(n_group, max_score/(n_pool*(int64_t) sizeof(float))/n_group*n_group);
+
+    ggml_tensor * rows_all = nullptr;
+    ggml_tensor * sel_all  = nullptr;
+    for (int64_t t0 = 0; t0 < n_tokens; t0 += n_chunk) {
+        const int64_t nt = std::min<int64_t>(n_chunk, n_tokens - t0);
+
+        ggml_tensor * q_c = nt == n_tokens ? q :
+            ggml_view_3d(ctx0, q, q->ne[0], q->ne[1], nt, q->nb[1], q->nb[2], t0*q->nb[2]);
+        ggml_tensor * w_c = nt == n_tokens ? weights :
+            ggml_view_2d(ctx0, weights, weights->ne[0], nt, weights->nb[1], t0*weights->nb[1]);
+        ggml_tensor * e_c = nt == n_tokens || !extra ? extra :
+            ggml_view_2d(ctx0, extra, extra->ne[0], nt, extra->nb[1], t0*extra->nb[1]);
+        ggml_tensor * m_c = nullptr;
+        if (range) {
+            ggml_tensor * r_c = ggml_view_2d(ctx0, range, 2, nt, range->nb[1], t0*range->nb[1]);
+            m_c = build_range_mask(r_c, n_pool);
+        } else {
+            m_c = ggml_view_2d(ctx0, mask, n_pool, nt, mask->nb[1], t0*mask->nb[1]);
+        }
+
+        ggml_tensor * score = ggml_lightning_indexer(ctx0, q_c, keys, w_c, m_c); // [n_pool, nt]
+        cb(score, "indexer_score", il);
+
+        ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top); // [n_top, nt], unordered
+        cb(top_k, "indexer_top_k", il);
+
+        ggml_tensor * rows_c = qsa_top_k_rows(ctx0, top_k, score, blocks, e_c,
+                n_kv, n_res, n_group, GGML_TYPE_I32); // [n_res, nt/n_group]
+        ggml_tensor * sel_c  = qsa_top_k_rows(ctx0, top_k, score, blocks, e_c,
+                n_kv, n_res, n_group, type_mask); // [n_res, nt]
+        ggml_build_forward_expand(gf, rows_c);
+        ggml_build_forward_expand(gf, sel_c);
+
+        rows_all = rows_all ? ggml_concat(ctx0, rows_all, rows_c, 1) : rows_c;
+        sel_all  = sel_all  ? ggml_concat(ctx0, sel_all,  sel_c,  1) : sel_c;
+    }
+
+    *sel_rows = rows_all; // [n_res, n_groups]
+    cb(*sel_rows, "indexer_sel_rows", il);
+    cb(sel_all, "indexer_sel", il); // [n_res, n_groups*n_group]
+
+    // probed with the row-list attention: a backend without the op keeps the mask path
+    res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, *sel_rows, il});
+    res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, sel_all,   il});
+
+    return sel_all;
+}
+
+// Dense GQA self-attention over the cells that the QSA mask keeps.
+ggml_tensor * llm_build_delta_net_base::build_attn_qsa(
+        llm_graph_input_attn_kv * inp,
+        ggml_tensor *             q_cur,
+        ggml_tensor *             k_cur,
+        ggml_tensor *             v_cur,
+        ggml_tensor *             sel,
+        ggml_tensor *             sel_rows,
+        int64_t                   n_sel,
+        float                     kq_scale,
+        int                       il) {
+    // rotate q/k/v before they reach a quantized cache, as the dense path does. the indexer
+    // has already scored with its own query in build_qsa_sel, so the selection is unaffected.
+    if (inp->self_k_rot[il]) {
+        q_cur = llama_mul_mat_hadamard(ctx0, q_cur, inp->self_k_rot[il]);
+        k_cur = llama_mul_mat_hadamard(ctx0, k_cur, inp->self_k_rot[il]);
+    }
+
+    if (inp->self_v_rot[il]) {
+        v_cur = llama_mul_mat_hadamard(ctx0, v_cur, inp->self_v_rot[il]);
+    }
+
+    // these nodes are added to the graph together so that they are not reordered
+    // by doing so, the number of splits in the graph is reduced
+    // expand k later to enable rope fusion which directly writes into k-v cache
+    ggml_build_forward_expand(gf, q_cur);
+    ggml_build_forward_expand(gf, v_cur);
+    ggml_build_forward_expand(gf, k_cur);
+
+    // finish the selection on the device before cpy_k/cpy_v so store + host gather stay in one CPU split
+    if (sel_rows) {
+        ggml_build_forward_expand(gf, sel_rows);
+        ggml_build_forward_expand(gf, sel);
+    }
+
+    const auto * mctx_cur = inp->mctx;
+
+    ggml_tensor * q = q_cur;
+    ggml_tensor * k = mctx_cur->get_k(ctx0, il);
+    ggml_tensor * v = mctx_cur->get_v(ctx0, il);
+
+    // cache in host memory (LLAMA_KV_SPARSE_HOST): the device quantizes the new rows and writes them there, the
+    // attention reads rows gathered into device tensors shared by these layers
+    ggml_tensor * k_rows = mctx_cur->get_k_rows(il);
+    ggml_tensor * v_rows = mctx_cur->get_v_rows(il);
+    ggml_tensor * stored[2] = { nullptr, nullptr };
+
+    // store to KV cache
+    if (k_rows) {
+        GGML_ASSERT(v_rows && k->view_src && v->view_src && v->nb[1] == ggml_row_size(v->type, v->ne[0]) && "sparse host layers need a non-transposed V cache");
+        ggml_tensor * idxs[2] = { inp->get_k_idxs(), inp->get_v_idxs() };
+        ggml_tensor * curs[2] = { k_cur, v_cur };
+        ggml_tensor * srcs[2] = { k, v };
+        for (int i = 0; i < 2; ++i) {
+            GGML_ASSERT(idxs[i]->type == GGML_TYPE_I64 && ggml_nelements(idxs[i]) == curs[i]->ne[2]);
+            ggml_tensor * rows = ggml_cpy(ctx0, curs[i], ggml_new_tensor_2d(ctx0, srcs[i]->type, curs[i]->ne[0]*curs[i]->ne[1], curs[i]->ne[2]));
+            GGML_ASSERT(rows->nb[1] == srcs[i]->nb[2]);
+            ggml_tensor * args[1] = { idxs[i] };
+            stored[i] = ggml_custom_inplace(ctx0, rows, args, 1, nullptr, 1, const_cast<char *>("ggml_internal_host_scatter"));
+            const int64_t addr = (intptr_t) srcs[i]->view_src->data;
+            memcpy(&stored[i]->op_params[GGML_INTERNAL_OP_PARAMS], &addr, sizeof(addr));
+            ggml_build_forward_expand(gf, stored[i]);
+        }
+    } else {
+        const auto & k_idxs = inp->get_k_idxs();
+        const auto & v_idxs = inp->get_v_idxs();
+
+        ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
+        ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
+    }
+
+    // copy cells from the host cache to rows of k_rows / v_rows: dst_f [n] the rows, src_f [n] the cells (negative: none)
+    // returns the list, which follows both copies and the store
+    auto gather = [&](ggml_tensor * dst_f, ggml_tensor * src_f) {
+        const int64_t n = ggml_nelements(dst_f);
+        GGML_ASSERT(n <= k_rows->ne[2]);
+        ggml_tensor * fills = ggml_cast(ctx0, ggml_concat(ctx0, ggml_reshape_2d(ctx0, dst_f, n, 1), ggml_reshape_2d(ctx0, src_f, n, 1), 1), GGML_TYPE_I32);
+        // V then K, in place on the list: the V copy takes the stored rows, the K copy the V result
+        for (auto [rows, src] : { std::pair{ v_rows, v }, std::pair{ k_rows, k } }) {
+            GGML_ASSERT(rows->nb[2] == src->nb[2] && rows->type == src->type);
+            ggml_tensor * args[3] = { rows, stored[0], stored[1] };
+            fills = ggml_custom_inplace(ctx0, fills, args, rows == v_rows ? 3 : 1, nullptr, 1, const_cast<char *>("ggml_internal_cache_fill"));
+            const int64_t addr = (intptr_t) src->view_src->data;
+            memcpy(&fills->op_params[GGML_INTERNAL_OP_PARAMS], &addr, sizeof(addr));
+            fills->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 2; // the cells are the rows
+        }
+        cb(fills, "kv_host_fills", il);
+        return fills;
+    };
+
+    // the whole cache, row = cell: the kv rows lists and masks stay valid
+    auto stage = [&]() {
+        const int64_t n_kv = k->ne[2];
+        GGML_ASSERT(k->ne[3] == 1);
+        ggml_tensor * ids   = ggml_arange(ctx0, 0.0f, (float) n_kv, 1.0f);
+        ggml_tensor * fills = gather(ids, ids);
+        ggml_tensor * kv_k = ggml_view_4d(ctx0, k_rows, k->ne[0], k->ne[1], n_kv, 1, k_rows->nb[1], k_rows->nb[2], ggml_nbytes(k_rows), 0);
+        ggml_tensor * kv_v = ggml_view_4d(ctx0, v_rows, v->ne[0], v->ne[1], n_kv, 1, v_rows->nb[1], v_rows->nb[2], ggml_nbytes(v_rows), 0);
+        return std::make_tuple(kv_k, kv_v, fills);
+    };
+
+    ggml_tensor * cur = nullptr;
+    if (sel_rows) {
+        // one slice per group of tokens over the group's list of cells, K/V are shared by the slices
+        const int64_t n_group  = sel->ne[1]/sel_rows->ne[1];
+        const int64_t n_tokens = q->ne[2];
+        GGML_ASSERT(k->ne[3] == 1 && sel->ne[1] == n_group*sel_rows->ne[1]);
+        sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], n_group, 1, sel_rows->ne[1]);
+        cb(sel, "kq_mask_qsa", il);
+
+        // pad the queries to whole groups, the padding rows see no cells and are dropped
+        // decode pads by 0 rows: every graph then has the nodes of the reserved prompt graph and reuses its allocation,
+        // where a view of q in place of the pad would let q's memory be reused before the attention reads it
+        q = ggml_pad(ctx0, q, 0, 0, n_group*sel_rows->ne[1] - n_tokens, 0);
+        cb(q, "q_qsa", il);
+
+        const int64_t n_list = sel_rows->ne[0]*sel_rows->ne[1];
+        if (k_rows && n_group == 1 && n_list <= k_rows->ne[2]) {
+            // decode: only the listed cells, row i of k_rows holds list entry i, -1 stays -1
+            ggml_tensor * dst_f = ggml_arange(ctx0, 0.0f, (float) n_list, 1.0f);
+            ggml_tensor * src_f = ggml_cast(ctx0, ggml_reshape_1d(ctx0, sel_rows, n_list), GGML_TYPE_F32);
+            ggml_tensor * fills = gather(dst_f, src_f);
+
+            ggml_tensor * dst_r = ggml_cast(ctx0, ggml_view_1d(ctx0, fills, n_list, 0), GGML_TYPE_F32);
+            ggml_tensor * src_r = ggml_cast(ctx0, ggml_view_1d(ctx0, fills, n_list, n_list*ggml_element_size(fills)), GGML_TYPE_F32);
+            ggml_tensor * live  = ggml_clamp(ctx0, ggml_scale_bias(ctx0, src_r, 1.0f, 1.0f), 0.0f, 1.0f);
+            ggml_tensor * rows  = ggml_scale_bias(ctx0, ggml_mul(ctx0, ggml_scale_bias(ctx0, dst_r, 1.0f, 1.0f), live), 1.0f, -1.0f);
+            sel_rows = ggml_reshape_2d(ctx0, ggml_cast(ctx0, rows, GGML_TYPE_I32), sel_rows->ne[0], sel_rows->ne[1]);
+
+            k = ggml_view_4d(ctx0, k_rows, k_rows->ne[0], k_rows->ne[1], n_list, 1, k_rows->nb[1], k_rows->nb[2], ggml_nbytes(k_rows), 0);
+            v = ggml_view_4d(ctx0, v_rows, v_rows->ne[0], v_rows->ne[1], n_list, 1, v_rows->nb[1], v_rows->nb[2], ggml_nbytes(v_rows), 0);
+        } else if (k_rows && kv_prefetch_il == il) {
+            // prompt: the older cells were copied ahead, the cells of this ubatch are written from k_cur / v_cur
+            // the dependency on the copy makes the writes wait for it
+            ggml_tensor * dep = ggml_scale(ctx0, ggml_cast(ctx0, ggml_view_1d(ctx0, kv_prefetch, 1, 0), GGML_TYPE_F32), 0.0f);
+            const int64_t n_kv = k->ne[2];
+            ggml_tensor * kv[2] = { nullptr, nullptr };
+            ggml_tensor * idxs[2] = { inp->get_k_idxs(), inp->get_v_idxs() };
+            ggml_tensor * curs[2] = { k_cur, v_cur };
+            ggml_tensor * dsts[2] = { k_rows, v_rows };
+            for (int i = 0; i < 2; ++i) {
+                ggml_tensor * src = ggml_reshape_2d(ctx0, curs[i], curs[i]->ne[0]*curs[i]->ne[1], curs[i]->ne[2]);
+                src = ggml_add(ctx0, src, dep);
+                ggml_tensor * dst = ggml_view_2d(ctx0, dsts[i], dsts[i]->ne[0]*dsts[i]->ne[1], n_kv, dsts[i]->nb[2], 0);
+                kv[i] = ggml_set_rows(ctx0, dst, src, idxs[i]);
+                kv[i] = ggml_reshape_4d(ctx0, kv[i], dsts[i]->ne[0], dsts[i]->ne[1], n_kv, 1);
+            }
+            k = kv[0];
+            v = kv[1];
+            kv_prefetch    = nullptr;
+            kv_prefetch_il = -1;
+        } else if (k_rows) {
+            // prompt: the whole cache, the lists keep their cells; the lists follow the copies
+            auto [kv_k, kv_v, fills] = stage();
+            ggml_tensor * dep = ggml_scale(ctx0, ggml_cast(ctx0, ggml_view_1d(ctx0, fills, 1, 0), GGML_TYPE_F32), 0.0f);
+            sel = ggml_add(ctx0, sel, ggml_cast(ctx0, dep, sel->type));
+            k = kv_k;
+            v = kv_v;
+        }
+
+        cur = build_attn_mha(q, k, v, sel, sel_rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
+        cur = ggml_view_2d(ctx0, cur, cur->ne[0], n_tokens, cur->nb[1], 0);
+
+        // prompt: copy the cache of the next QSA layer while the layers before it run
+        if (k_rows && n_group > 1) {
+            int il_next = -1;
+            for (int j = il + 1; j < (int) hparams.n_layer(); ++j) {
+                if (!hparams.is_recr(j) && mctx_cur->get_k_rows(j) == k_rows) {
+                    il_next = j;
+                    break;
+                }
+            }
+            if (il_next >= 0) {
+                ggml_build_forward_expand(gf, cur);
+                ggml_tensor * k_next = mctx_cur->get_k(ctx0, il_next);
+                ggml_tensor * v_next = mctx_cur->get_v(ctx0, il_next);
+                const int64_t n_kv = k_next->ne[2];
+                ggml_tensor * ids   = ggml_arange(ctx0, 0.0f, (float) n_kv, 1.0f);
+                ggml_tensor * fills = ggml_cast(ctx0, ggml_concat(ctx0, ggml_reshape_2d(ctx0, ids, n_kv, 1), ggml_reshape_2d(ctx0, ids, n_kv, 1), 1), GGML_TYPE_I32);
+                for (auto [rows, src] : { std::pair{ v_rows, v_next }, std::pair{ k_rows, k_next } }) {
+                    GGML_ASSERT(rows->nb[2] == src->nb[2] && rows->type == src->type);
+                    ggml_tensor * args[1] = { rows };
+                    fills = ggml_custom_inplace(ctx0, fills, args, 1, nullptr, 1, const_cast<char *>("ggml_internal_cache_fill"));
+                    const int64_t addr = (intptr_t) src->view_src->data;
+                    memcpy(&fills->op_params[GGML_INTERNAL_OP_PARAMS], &addr, sizeof(addr));
+                    fills->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 2; // the cells are the rows
+                }
+                cb(fills, "kv_host_prefetch", il_next);
+                ggml_build_forward_expand(gf, fills);
+                kv_prefetch    = fills;
+                kv_prefetch_il = il_next;
+            }
+        }
+    } else {
+        if (k_rows) {
+            auto [kv_k, kv_v, fills] = stage();
+            ggml_tensor * dep = ggml_scale(ctx0, ggml_cast(ctx0, ggml_view_1d(ctx0, fills, 1, 0), GGML_TYPE_F32), 0.0f);
+            sel = ggml_add(ctx0, sel, ggml_cast(ctx0, dep, sel->type));
+            k = kv_k;
+            v = kv_v;
+        }
+
+        // the selection replaces the kq_mask: split it into the streams of the K view
+        const int64_t n_stream = k->ne[3];
+        GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
+        sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
+        cb(sel, "kq_mask_qsa", il);
+
+        cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
+    }
+    cb(cur, "kqv_out", il);
+
+    // the rotation is its own inverse, so undo it on the value side of the output
+    if (inp->self_v_rot[il]) {
+        cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot[il]);
+    }
+
+    return cur;
+}

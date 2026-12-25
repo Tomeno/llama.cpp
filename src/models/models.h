@@ -36,6 +36,60 @@ struct llm_build_delta_net_base : public llm_graph_context {
 
     virtual ~llm_build_delta_net_base() = default;
 
+    // length of the cell lists in whole flash attention tiles: n_group times one token's selection, which bounds the
+    // union of the group's picked blocks plus each token's own tail. a list then takes the same bytes at every group
+    // size, so the prompt-size reserve graph covers them all
+    static uint32_t n_sel_rows(uint32_t n_sel, uint32_t n_group) {
+        return n_group*GGML_PAD(n_sel, 256);
+    }
+
+    // tokens per cell list, 0 for the n_kv-wide mask: flash attention reads only the listed rows, so the other
+    // sequences of a unified cache cost nothing
+    // with few tokens per sequence (decode, drafts) each token has its own list, a prompt shares one list per 8 tokens,
+    // the query tile of the flash attention kernels
+    // every graph takes the lists, at any cache size: a graph of another shape replaces the reserved allocation, and
+    // the growing graphs of a prompt then re-plan it at every ubatch
+    static uint32_t sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch) {
+        if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
+            return 0;
+        }
+        return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
+    }
+
+    ggml_tensor * build_range_mask(ggml_tensor * range, int64_t n_pool);
+
+    ggml_tensor * build_sel_rows(
+            ggml_tensor *  q,
+            ggml_tensor *  keys,
+            ggml_tensor *  weights,
+            ggml_tensor *  range,
+            ggml_tensor *  mask,
+            ggml_tensor *  blocks,
+            ggml_tensor *  extra,
+            int64_t        n_top,
+            int64_t        n_kv,
+            int64_t        n_res,
+            int64_t        n_group,
+            ggml_tensor ** sel_rows,
+            int            il);
+
+    // prompt with the KV cache in host memory: the whole-cache copy of the next QSA layer, issued after the
+    // attention of the previous one so that it runs next to the layers between them
+    ggml_tensor * kv_prefetch    = nullptr;
+    int           kv_prefetch_il = -1;
+
+    // dense self-attention over the cells the QSA mask keeps, or over the per-token lists of sel_rows
+    ggml_tensor * build_attn_qsa(
+    llm_graph_input_attn_kv * inp,
+                ggml_tensor * q_cur,
+                ggml_tensor * k_cur,
+                ggml_tensor * v_cur,
+                ggml_tensor * sel,
+                ggml_tensor * sel_rows,
+                    int64_t   n_sel,
+                      float   kq_scale,
+                        int   il);
+
     // returns pair of output and new state
     std::pair<ggml_tensor *, ggml_tensor *> build_delta_net(
                 ggml_tensor * q,
@@ -1838,6 +1892,15 @@ struct llama_model_nemochonk : public llama_model_base {
         ggml_tensor * build_moe(ggml_tensor * x, ggml_tensor * routed, int il);
         // the cells picked by the indexer, nullptr while the whole cache fits in top_k
         ggml_tensor * build_indexer_top_k(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
+
+        // the picked cells as one list per group of tokens in sel_rows, returns the mask over the lists
+        ggml_tensor * build_indexer_rows(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, ggml_tensor ** sel_rows, int il);
+        void build_indexer_store(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
+        std::pair<ggml_tensor *, ggml_tensor *> build_indexer_query(ggml_tensor * x, int64_t streams, int il);
+
+        // the visible cells of each token, shared by the attention layers
+        class llm_graph_input_cells;
+        llm_graph_input_cells * inp_cells = nullptr;
         ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il);
     };
 };
@@ -3412,23 +3475,6 @@ struct llama_model_qwen4exp : public llama_model_base {
           llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
-                            int   il);
-
-        // prompt with the KV cache in host memory: the whole-cache copy of the next QSA layer, issued after the
-        // attention of the previous one so that it runs next to the layers between them
-        ggml_tensor * kv_prefetch    = nullptr;
-        int           kv_prefetch_il = -1;
-
-        // dense self-attention over the cells the QSA mask keeps, or over the per-token lists of sel_rows
-        ggml_tensor * build_attn_qsa(
-        llm_graph_input_attn_kv * inp,
-                    ggml_tensor * q_cur,
-                    ggml_tensor * k_cur,
-                    ggml_tensor * v_cur,
-                    ggml_tensor * sel,
-                    ggml_tensor * sel_rows,
-                        int64_t   n_sel,
-                          float   kq_scale,
                             int   il);
 
         // the QSA layers share one set of k-pool inputs, see llama_memory_hybrid_idx
