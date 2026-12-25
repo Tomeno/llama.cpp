@@ -3,23 +3,13 @@
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_control_flow_attributes : enable
 
-layout (push_constant) uniform parameter
-{
-    uint ne;
-    uint ne00; uint ne01; uint ne02; uint ne03; uint nb00; uint nb01; uint nb02; uint nb03;
-    uint ne10; uint ne11; uint ne12; uint ne13; uint nb10; uint nb11; uint nb12; uint nb13;
-    uint ne20; uint ne21; uint ne22; uint ne23; uint nb20; uint nb21; uint nb22; uint nb23;
-    uint misalign_offsets;
-    float param1; float param2; int param3;
-} p;
+#include "types.glsl"
+#include "generic_binary_head.glsl"
 
-layout (binding = 0) readonly buffer A {float data_a[];};
-layout (binding = 1) readonly buffer B {float data_b[];};
-layout (binding = 2) writeonly buffer D {float data_d[];};
-
-uint get_aoffset() { return p.misalign_offsets >> 16; }
-uint get_boffset() { return (p.misalign_offsets >> 8) & 0xFF; }
-uint get_doffset() { return p.misalign_offsets & 0xFF; }
+// main() sets d_element to the element's offset in data_d
+uint d_element;
+#define STORE_DEFAULT(idx, value) data_d[d_element] = D_TYPE(value)
+#include "store_hook.glsl"
 
 // dst[i0, i1] = sum_k a[i0, k] * b[i1, k] (k = dim 1 of a and b), per (i2, i3) slice with a broadcast over them.
 // One workgroup computes a BM x BN tile of dst, each thread TM x TN of its elements (strided by the thread grid, so
@@ -106,7 +96,8 @@ void main() {
         [[unroll]] for (uint c = 0; c < TN; c++) {
             const uint gn = n0 + ty + c*TY;
             if (gm < p.ne20 && gn < p.ne21) {
-                data_d[d_base + gn*p.nb21 + gm*p.nb20] = acc[r][c];
+                d_element = d_base + gn*p.nb21 + gm*p.nb20;
+                store_result(((i3*p.ne22 + i2)*p.ne21 + gn)*p.ne20 + gm, acc[r][c]);
             }
         }
     }
