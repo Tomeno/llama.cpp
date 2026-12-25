@@ -690,8 +690,7 @@ llama_context::llama_context(
         if (std::getenv("LLAMA_LOD") && cparams.offload_kqv) {
             // the attention layers with their own KV cache (not recurrent, not SWA), on their layer's device
             for (uint32_t il = 0; il < model.hparams.n_layer(); ++il) {
-                const auto & hp = model.hparams;
-                const bool lod_layer = hp.n_head_kv(il) > 0 && !hp.is_recr(il) && !hp.is_swa(il) && hp.has_kv(il);
+                const bool lod_layer = llama_lod_layer_ok(model.hparams, il);
                 ggml_backend_dev_t dev = lod_layer ? model.dev_layer(il) : nullptr;
                 lod_buft.push_back(dev ? ggml_backend_dev_buffer_type(dev) : nullptr);
             }

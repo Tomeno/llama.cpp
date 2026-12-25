@@ -181,7 +181,7 @@ llama_kv_cache::llama_kv_cache(
         if (lp.parse(lod_env, err)) {
             std::vector<bool> attn(hparams.n_layer());
             for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
-                attn[il] = hparams.n_head_kv(il) > 0 && !hparams.is_recr(il) && !hparams.is_swa(il) && hparams.has_kv(il);
+                attn[il] = llama_lod_layer_ok(hparams, il);
             }
             const std::vector<bool> on = llama_lod_layers_on(lp, attn);
             if (std::strstr(lod_env, "kv=host")) {

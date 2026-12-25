@@ -37,6 +37,7 @@
 #include <vector>
 
 struct llama_ubatch;
+struct llama_hparams;
 
 struct llama_lod_params {
     int32_t chunk_size         = 256;   // state update interval
@@ -219,6 +220,10 @@ private:
     void update_gpu();
     void rebalance_gpu();
 };
+
+// whether layer il can use LoD: attention with its own KV cache (not recurrent, not SWA)
+// models with a sparse attention indexer select the keys themselves, their layers are left alone
+bool llama_lod_layer_ok(const llama_hparams & hparams, uint32_t il);
 
 // returns nullptr when LLAMA_LOD is not set
 // layer_buft: see llama_lod::llama_lod; used when impl resolves to gpu (auto: any LoD layer has a non-host buffer type)

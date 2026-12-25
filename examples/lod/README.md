@@ -160,6 +160,8 @@ required (`-fa on`). On the CPU path a ubatch must not cross a chunk boundary
 uses the coverage of its first token, so larger ubatches see a wider exact
 window (lower KL). A KV cache rotation (quantized KV) is
 fine: q and k share it. The GPU path supports `route_count` up to 128.
+With more than 8 query heads per KV head the GPU path turns `group_union`, `tile_union` and `pages` off.
+Models with a sparse attention indexer (Qwen4 QSA, NemoChonk) keep their own attention, LoD does not apply to them.
 
 GPU prompt ubatches (>= 16 tokens, Ampere+) with `group_union=1` (or one query head per KV head) and `route_count` <= 32
 use a fused path: no score tensors, the op routes from the region tables and adds the closed summaries itself, and

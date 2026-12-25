@@ -1,4 +1,5 @@
 #include "llama-lod.h"
+#include "llama-hparams.h"
 
 #include "llama-batch.h"
 #include "llama-impl.h"
@@ -431,9 +432,23 @@ struct llama_lod::impl {
     }
 };
 
-llama_lod::llama_lod(const llama_lod_params & params, int n_layer, int n_head, int n_head_kv, int head_dim_k, int head_dim_v,
+// the grouped kernels take at most 8 query heads per kv head (LOD_GMAX of lod-attn.cu)
+static const int LOD_MAX_GROUP = 8;
+
+static llama_lod_params lod_fit_params(llama_lod_params params, int n_head, int n_head_kv, bool gpu) {
+    if (gpu && n_head > LOD_MAX_GROUP * n_head_kv && (params.group_union || params.tile_union || params.pages > 0)) {
+        LLAMA_LOG_WARN("%s: LoD gpu: %d query heads per kv head (max %d), group_union, tile_union and pages are off\n",
+                       __func__, n_head / n_head_kv, LOD_MAX_GROUP);
+        params.group_union = false;
+        params.tile_union  = false;
+        params.pages       = 0;
+    }
+    return params;
+}
+
+llama_lod::llama_lod(const llama_lod_params & params_in, int n_layer, int n_head, int n_head_kv, int head_dim_k, int head_dim_v,
                      int64_t n_ctx, const std::vector<ggml_backend_buffer_type_t> & layer_buft, ggml_type type_k, ggml_type type_v)
-    : params(params), n_layer(n_layer), n_head(n_head), n_head_kv(n_head_kv), dk(head_dim_k), dv(head_dim_v),
+    : params(lod_fit_params(params_in, n_head, n_head_kv, !layer_buft.empty())), n_layer(n_layer), n_head(n_head), n_head_kv(n_head_kv), dk(head_dim_k), dv(head_dim_v),
       pimpl(std::make_unique<impl>()) {
     if (!layer_buft.empty()) {
         // GPU implementation: persistent state tensors, one buffer per buffer type
@@ -2799,7 +2814,7 @@ ggml_tensor * llama_lod::build_attn_gpu(ggml_context * ctx, ggml_tensor * q, ggm
         }
     }
     // decode: the op adds the closed summaries' values itself (one read of the mean values per kv group)
-    const bool sumv = n_q == 1 && dv % 32 == 0;
+    const bool sumv = n_q == 1 && dv % 32 == 0 && n_g <= LOD_MAX_GROUP;
     ggml_tensor * args[] = { q, ka, va, c, cv, G.meta, G.dyn, kord, vord };
     ggml_tensor * out = ggml_custom_4d(ctx, GGML_TYPE_F32, row, n_q, H, 1, args, 9, nullptr, 1,
                                        (void *) "ggml_internal_lod_attn");
@@ -2828,6 +2843,10 @@ ggml_tensor * llama_lod::build_attn_gpu(ggml_context * ctx, ggml_tensor * q, ggm
     ggml_tensor * res   = ggml_div(ctx, acc, den); // [dv, n_q, H]
     res = ggml_cont(ctx, ggml_permute(ctx, res, 0, 2, 1, 3));           // [dv, H, n_q]
     return ggml_reshape_2d(ctx, res, dv * H, n_q);
+}
+
+bool llama_lod_layer_ok(const llama_hparams & hparams, uint32_t il) {
+    return hparams.n_head_kv(il) > 0 && !hparams.is_recr(il) && !hparams.is_swa(il) && hparams.has_kv(il) && hparams.indexer_top_k == 0;
 }
 
 std::vector<bool> llama_lod_layers_on(const llama_lod_params & params, const std::vector<bool> & attn) {
@@ -2869,7 +2888,7 @@ std::unique_ptr<llama_lod> llama_lod_from_env(int n_layer, int n_head, int n_hea
     }
     const std::vector<bool> on = llama_lod_layers_on(params, attn);
     if (std::count(on.begin(), on.end(), true) == 0) {
-        LLAMA_LOG_WARN("%s: LLAMA_LOD: no layer uses LoD\n", __func__);
+        LLAMA_LOG_WARN("%s: LLAMA_LOD: no layer uses LoD (only dense attention layers can)\n", __func__);
         return nullptr;
     }
     params.layers.clear();
