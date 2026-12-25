@@ -169,7 +169,9 @@ static __global__ void top_k_radix_select(
 
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
-    if (states[row].compact) {
+    // read before the barriers: the owner thread of the bin overwrites it at the end
+    top_k_radix_state state = states[row];
+    if (state.compact) {
         return;
     }
     const int nbins = 1 << bits;
@@ -201,7 +203,6 @@ static __global__ void top_k_radix_select(
     }
     const int above = suffix[tid] - own;
 
-    top_k_radix_state state = states[row];
     const int lo = tid * per;
     const int hi = min((tid + 1) * per, nbins);
     // the owner thread of the bin: the bins above hold fewer than rank keys, the bins down to its last bin hold enough.
