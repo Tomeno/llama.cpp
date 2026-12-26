@@ -2755,6 +2755,22 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 2;
     }
 
+    if (ggml_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR }) &&
+        ggml_cuda_can_fuse(cgraph, i,     { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_TANH }) &&
+        ggml_cuda_can_fuse(cgraph, i + 3, { GGML_OP_UNARY, GGML_OP_SQR }, { GGML_UNARY_OP_RELU })) {
+        const ggml_tensor * src = node->src[0];
+        ggml_tensor       * out = cgraph->nodes[i + 4];
+
+        // the kernel can run in place, but not with a partial overlap
+        const char * s = (const char *) src->data;
+        const char * d = (const char *) out->data;
+        const bool overlap = s != d && s < d + ggml_nbytes(out) && d < s + ggml_nbytes(src);
+        if (!overlap && out->type == GGML_TYPE_F32 && ggml_is_contiguous(out)) {
+            ggml_cuda_op_softcap(*cuda_ctx, cgraph->nodes[i + 2], node, out);
+            return 4;
+        }
+    }
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_TANH })) {
         ggml_cuda_op_softcap(*cuda_ctx, cgraph->nodes[i + 2], node);
         return 2;
