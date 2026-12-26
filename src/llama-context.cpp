@@ -3841,6 +3841,14 @@ uint32_t llama_context::graph_max_nodes() const {
         res += 16u*model.hparams.n_layer_all;
     }
 
+    // sparse attention scores the ubatch in chunks of up to 256 MiB, with up to 16 tensors per chunk and layer, see build_sel_rows
+    if (model.hparams.indexer_top_k > 0) {
+        const uint64_t n_chunks = (uint64_t) cparams.n_ubatch*cparams.n_ctx_seq*sizeof(float)/(256ull*1024*1024) + 1;
+        for (uint32_t il = 0; il < model.hparams.n_layer_all; ++il) {
+            res += model.hparams.is_recr(il) ? 0 : 16u*n_chunks;
+        }
+    }
+
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
     for (const auto & [seq_id, sampler] : sampling.samplers) {
         res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;
