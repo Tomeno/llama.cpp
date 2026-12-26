@@ -1340,6 +1340,9 @@ struct llm_graph_context {
        llm_ffn_gate_type   type_gate,
                      int   il) const;
 
+    // if set, build_moe_ffn calls it between the lookup and the experts: nodes added there run while missing experts are copied
+    std::function<void()> moe_after_lookup;
+
     // build MoE FFN without bias tensors
     ggml_tensor * build_moe_ffn(
              ggml_tensor * cur,
