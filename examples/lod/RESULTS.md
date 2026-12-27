@@ -1069,4 +1069,46 @@ Same setup, KV in host memory, whole-prompt speed on real text. Each row adds on
 - Range mask and chunking: bit-identical to the full mask; chunked vs unchunked selection KL 8e-6 (top-k ties).
 - KV prefetch: bit-identical. Top-k: the same picks (checked against a lowest-column tie rule on causal, tie-heavy data, and all CUDA op tests), but a different list order: KL 0.0010 vs before, 99.3% same top token.
 - At 400K depth (ub 4096, before the last row) one ubatch took ~2.4 s: expert uploads ~0.5 s of H2D per ubatch on the main stream, MoE mmq ~0.45 s, host KV copy ~0.22 s with nothing overlapping it, top-k ~0.28 s, indexer ~0.16 s, FA ~0.15 s, row lists ~0.07 s.
-- Memory: a 513K run keeps ~8 GB of 64 GB free with the 31 GB model in page cache; anything that pushes the model out of the cache (KL runs with large logits files, builds) makes the next run read experts from the HDD. Warm with `cat` and check with `fincore` right before a run.
+- Memory: a 513K run keeps ~8 GB of 64 GB free with the 31 GB model in page cache; anything that pushes the model out of the cache (KL runs with large logits files, builds) makes the next run read experts from the HDD. Warm it and check with `fincore` right before a run. A plain `cat` can fail when memory is fragmented (8 MB read-ahead wants large free blocks, kswapd evicts the file while it is read): use queued `posix_fadvise(WILLNEED)` after `FADV_RANDOM`, or load with `-lm dio`.
+- Top-k race: the radix top-k of 2026-12-19 (370a3634c) could pick wrong cells and gave different results between equal runs. Fixed 2026-12-25 (b8c4d21ee). KL numbers of sparse attention models from the builds between are suspect, speed numbers are not.
+
+### Pinned experts and the expert cache at 512K (2026-12-26)
+
+Qwen4-35B-A3B-Chiseled IQ4_XS, llama-server, `-c 524288 -np 1 -b 8192 -ub 8192 -fa on -ngl 99 -ncmoe 99 -ctk q8_0 -ctv q8_0 -lm dio -lzm off --cache-ram 0`, RTX A4000 (also drives the display, VRAM is the whole GPU), one run per cell, prompt / decode t/s:
+
+| KV | `--moe-cache-mib` | 19K prompt | 124K prompt | 500K prompt | VRAM peak |
+|---|---|---|---|---|---|
+| host | 6300 | 2765 / 69.5 | 2538 / 61.6 | 2051 / 47.4 | 15.0 GB |
+| host | 7000 | 2563 / 69.9 | 2613 / 63.5 | 2107 / 48.0 | 15.8 GB |
+| VRAM | 1900 | 2567 / 60.6 | 2493 / 54.1 | 2084 / 44.1 | 15.8 GB |
+| VRAM | 2500 | 2608 / 63.0 | 2557 / 58.6 | out of memory | |
+
+- Same output text in all setups at each length. Recall of four codes placed in the prompt: 4/4 at 124K, 3/4 at 500K (the one at 30% depth is missing with both KV placements).
+- `-lm dio` puts the CPU experts in pinned RAM, which the in-graph expert cache lookup needs. With mmap they are never pinned on this machine: 1293 t/s prompt, 55-62 decode against 2350 / 77 (32K context, ub 4096, cache 6000).
+- `-lzm off` keeps the 11.5 GB per-layer embedding table in RAM, else it is read from disk on demand.
+- Built-in MTP (`--spec-type draft-mtp --spec-draft-n-max N`), 32K context, ub 4096, cache 8500, code / math / prose decode t/s: none 86 / 86 / 86, N=1 105 / 108 / 96, N=2 126 / 119 / 97, N=3 124 / 122 / 91, N=4 128 / 123 / 83. Not tested at 512K.
+- The upstream merge of 2026-12-25 did not change the output: KL 0.000000 against the build before it, same top token on 4096 positions of an agent transcript (context 4096).
+
+## NemoChonk Nano 95B-A7B (2026-12-25, 2026-12-26)
+
+40 layers, 8 of them with attention (16 query heads per KV head). Past 2048 tokens these layers use the model's own top-2048 sparse selection, so LoD is off for this model (5d9f6a049). `LLAMA_KV_SPARSE_HOST=1` works like for Qwen4: K/V in pinned host memory (about 8 KB per token in f16, 4 GB at 512K), the GPU gathers the selected cells. The selection uses row lists instead of masks as wide as the context. It needs `-np 1`; more slots use the old path. `LLAMA_KV_ROWS_DISABLE=1` forces the old path.
+
+Full 512K context, KV in host memory, `-c 524288 -np 1 -fa on -ngl 99 -ncmoe 40`, 517K-token prompt, all four codes recalled in every run:
+
+| file | setup | prompt t/s | decode t/s | VRAM peak |
+|---|---|---|---|---|
+| IQ2_S | mmap, ub 2048, cache 7600 | 764 | 37.2 | 15.8 GB |
+| IQ2_S | `-lm dio`, ub 8192, cache 4300 | 982 | 42.2 | 15.3 GB |
+| IQ3_XXS | `-lm dio`, ub 8192, cache 4300 | 1011 | 41.1 | 14.3 GB |
+| IQ3_XXS | `-lm dio`, ub 4096, cache 2400, MTP N=1 | 893 | 45.6 | 15.4 GB |
+
+- Recommended: the IQ3_XXS row without MTP. At this length MTP pays back its slower prompt only after about 28K generated tokens.
+- MTP with a 16K context (IQ3_XXS, draft file on the GPU, ub 2048, cache 5900): 70 / 71 / 64 t/s code / math / prose with N=1. On IQ2_S 71 / 71 / 65 against 60 / 60 / 60 without MTP (cache 9000). N >= 2 is slower: small batches cost too much.
+- K/V in host memory is bit-identical to K/V in VRAM. Row lists against the old masks: KL 0.06, the same as a change of the batch size. This model is very sensitive to rounding, so small KL differences say little.
+- Expert copies that start before the mixer (f7d92f2e4): same output, 1-2% faster decode. Fused softcap (d3a6a0e13): same output, prompt 1330 -> 1377 t/s (IQ2_S, 32K context, ub 8192).
+- IQ1_M MMQ kernel (2472e0015): IQ2_S has one IQ1_M tensor, which used a fallback with 1.6 GB of scratch memory at ub 8192 that `--moe-cache-fit` did not count. With the kernel 1390 t/s and 13.9 GB instead of 1377 and 15.1 GB. KL to the old path 0.0647, against 0.0638 for a change of the batch size. `--moe-cache-fit` now works at 512K but peaks at 15.7 GB.
+- ub 8192 at 512K ran out of graph nodes (score chunks), fixed in a48d9aff0.
+
+### Open: compute buffer grows in the middle of a prompt
+
+The compute buffer is reserved for a full context, but some partly filled contexts need more. Seen: NemoChonk +433 MiB (ub 4096, MTP), Qwen4 +479 MiB (ub 8192). With little free VRAM the run fails in the middle of the prompt (NemoChonk with MTP and cache 3000, Qwen4 with K/V in VRAM and cache 2500). Workaround: a smaller `--moe-cache-mib`, with about 0.5 GB left free after load. The likely cause is the packing of tensors of different sizes. A constant size of the score chunks did not help (same buffer size, prompt 1375 -> 1171 t/s) and was reverted. Not tried: reserve at several fill levels.
